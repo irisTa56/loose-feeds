@@ -1,8 +1,12 @@
 __pycache__/
+.coverage
+.coverage.*
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
 .venv/
 *.db
 *.lance
+coverage.xml
 data/
+htmlcov/

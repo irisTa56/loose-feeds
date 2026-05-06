@@ -49,4 +49,15 @@ root = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-ra"
+addopts = "-ra --cov=loose_feeds --cov-report=term-missing --cov-fail-under=80"
+
+[tool.coverage.run]
+source = ["src/loose_feeds"]
+branch = true
+
+[tool.coverage.report]
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "\\.\\.\\.",
+]

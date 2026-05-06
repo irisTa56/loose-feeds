@@ -146,7 +146,7 @@ The same URL submitted twice does not create a duplicate row; deduplication uses
 - **LLM providers**: OpenAI is excluded.
   - Embeddings: pluggable `Embedder` interface. Phase 1 ships two local options: [BGE-M3](https://huggingface.co/BAAI/bge-m3) as the default (multilingual, 1024-dim, ~568M params) and [multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base) as a lighter-RAM fallback (768-dim, ~278M params). Cloud providers (Google, Cohere, etc.) are out of scope for Phase 1 — local-first keeps API-key handling, cost, and network dependency out of the runtime, and BGE-M3 is competitive on multilingual benchmarks.
   - Selector-inference LLM (Phase 2, one-shot per site): Anthropic Claude / Google Gemini / Ollama, configurable.
-- **Language**: Python — best library coverage for the required stack (`sentence-transformers`, LanceDB, `feedparser` / `httpx` / [`trafilatura`](https://github.com/adbar/trafilatura) / `selectolax`, FastAPI for HTMX, [FastMCP](https://github.com/jlowin/fastmcp) for stdio).
+- **Language**: Python — best library coverage for the required stack (`sentence-transformers`, LanceDB, `feedparser` / `httpx` / [`trafilatura`](https://github.com/adbar/trafilatura) / `selectolax`, FastAPI for HTMX, [FastMCP](https://github.com/PrefectHQ/fastmcp) for stdio).
 - **Size estimate**: ~1,500 LOC core, ~2,000 LOC including config, tests, and migrations.
 
 ## 7. Quality Monitoring

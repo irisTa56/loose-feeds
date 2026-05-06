@@ -238,7 +238,7 @@ Each test ships in the same phase as its implementation (CON-003). `mise run pre
 
 - [`docs/prd.md`](../docs/prd.md) — Loose Feeds PRD (parent spec for this plan)
 - [trafilatura](https://github.com/adbar/trafilatura) — Content extraction
-- [FastMCP](https://github.com/jlowin/fastmcp) — MCP stdio server
+- [FastMCP](https://github.com/PrefectHQ/fastmcp) — MCP stdio server
 - [LanceDB](https://lancedb.github.io/lancedb/) — Vector store
 - [BGE-M3](https://huggingface.co/BAAI/bge-m3) — Phase 1 default embedding model (multilingual, 1024-dim)
 - [multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base) — Lighter-RAM fallback embedding model

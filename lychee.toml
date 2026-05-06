@@ -1,0 +1,3 @@
+# Skip Jinja2 templates: hrefs are runtime expressions like
+# `{{ a.canonical_url }}` that lychee resolves as nonexistent local files.
+exclude_path = ["src/loose_feeds/web/templates"]

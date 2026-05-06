@@ -1,0 +1,241 @@
+---
+goal: Loose Feeds project setup and PRD Phase 1 (MVP) implementation
+version: 1.1
+date_created: 2026-05-06
+last_updated: 2026-05-06
+owner: irisTa56
+status: 'Planned'
+tags: [feature, mvp, setup, architecture]
+---
+
+# Introduction
+
+![Status: Planned](https://img.shields.io/badge/status-Planned-blue)
+
+This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope:
+
+- Python project setup (uv-managed, directory layout, pre-commit integration)
+- RSS ingest + lightweight direct scraping
+- Embedding generation + LanceDB persistence, SQLite metadata
+- HTMX card stack UI (3 actions), HTTP API with `status` filter
+- MCP minimal toolset (`prefilter_strategy="none"`), launchd-resident
+- Implement features and unit tests in the same phase; pre-commit lint/format/test must pass
+
+## 1. Requirements & Constraints
+
+### Functional Requirements (from PRD)
+
+- **REQ-001**: §5.1 ingest job — Async job triggered by `POST /api/jobs/ingest` plus a fixed-interval schedule. Flow: fetch RSS feeds → extract content → embed → persist to LanceDB (vectors) + SQLite (metadata) with `status=pending`
+- **REQ-002**: §5.1 deduplication — Use canonical URL (with `utm_*` / `fbclid` / `gclid` and similar tracking parameters stripped) as the unique key
+- **REQ-003**: §5.2 Phase 1 prefilter — Implement only `prefilter_strategy="none"`; return all pending items
+- **REQ-004**: §5.3 state machine — Implement `pending|recommended|rejected|read|stocked|archived` and accept only allowed transitions; reject others with HTTP 409
+- **REQ-005**: §5.4 MCP stdio — Provide `list_pending_articles` / `get_article_content` / `get_user_history` / `mark_recommended` / `mark_rejected` / `search_articles` / `stack_url`. No score parameter
+- **REQ-006**: §5.5 HTTP API — Provide `POST /api/stack` / `GET /api/articles` / `POST /api/articles/<id>/status` / `POST /api/jobs/ingest`
+- **REQ-007**: HTMX card UI — Show only `status=recommended` cards with three actions (*Not interested* / *Read* / *Stock*). Phase 1 uses ingest order with no time decay
+- **REQ-008**: §4.1 direct URL add — Allow ingest as `stocked` from share sheets / agents (both HTTP and MCP)
+- **REQ-009**: §4.1 semantic search — Provide vector similarity search across articles in any state
+- **REQ-010**: §4.1 launchd resident — Crash-recoverable; the process must not exit when `sites.toml` is missing or malformed
+
+### Non-Functional Requirements
+
+- **NFR-001**: §6 Runtime — macOS (Apple Silicon), launchd-resident; do not assume continuous 24/7 operation
+- **NFR-002**: §6 Storage — LanceDB (vectors) + SQLite (metadata / state / history)
+- **NFR-003**: §6 LLM providers — Exclude OpenAI. Embeddings are pluggable via the `Embedder` interface; the Phase 1 default is configurable between [Ruri v3-310m](https://huggingface.co/cl-nagoya/ruri-v3-310m) (local) and Google `text-embedding-004`
+- **NFR-004**: §6 Language — Python. Use `sentence-transformers`, `lancedb`, `feedparser`, `httpx`, `trafilatura`, `selectolax`, `fastapi`, `fastmcp`, `pydantic`, `apscheduler`/`anyio`, etc.
+- **NFR-005**: §6 Access control — Bind to `127.0.0.1` by default. Assume access via a private network like Tailscale; no authentication is implemented
+
+### Constraints / Guidelines / Patterns
+
+- **CON-001**: Manage Python dependencies with `uv`; pin the runtime in [`mise.toml`](../mise.toml)
+- **CON-002**: The existing `pre-commit` task in [`mise.toml`](../mise.toml) depends on `qa:*`. Add new tasks under the `qa:` prefix
+- **CON-003**: Each feature implementation must include corresponding unit tests in the same PR. Phases cannot be marked complete without tests
+- **CON-004**: Passing `pre-commit` is the absolute completion criterion for every phase
+- **CON-005**: When `sites.toml` parsing fails, log an error and fall back; do not crash the server process
+- **CON-006**: Phase 1 does not implement LLM selector inference / Playwright / time decay / hybrid prefilter (deferred to Phase 2+)
+- **GUD-001**: Split packages by feature boundary: `ingest`, `embed`, `store`, `api`, `mcp`, `web`, `config`, `scheduler`
+- **GUD-002**: Access vector and metadata stores through abstract interfaces (`VectorStore`, `MetadataStore`) so implementations can be swapped
+- **PAT-001**: Route all state transitions through a single `transition(article_id, to_state, actor)` function with a data-driven allow-table
+- **PAT-002**: Both the HTTP and MCP "stack URL" paths delegate to the same `stack_url(url, source_hint)` domain function
+- **PAT-003**: Tests use `pytest` + `pytest-asyncio`. Inject fakes for external I/O (HTTP / embedding model) via interfaces
+- **PAT-004**: Article ID is the first 32 hex characters of `SHA-256(canonical_url)`. This makes deduplication on re-ingest and key matching between LanceDB and SQLite deterministic
+- **PAT-005**: Vector search retrieves candidate IDs from LanceDB, then post-filters by `status` on the SQLite side. Do not duplicate `status` into LanceDB records — avoids sync cost and consistency drift across state transitions
+
+## 2. Implementation Steps
+
+### Implementation Phase 1: Project foundation and pre-commit
+
+- GOAL-001: Scaffold the Python project so that lint / format / test run via pre-commit
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-001 | Create `pyproject.toml` (`[project]` name=`loose-feeds`, requires-python=`>=3.12`) and configure `[tool.uv]`. Minimal runtime deps: `fastapi`, `httpx`, `feedparser`, `trafilatura`, `selectolax`, `lancedb`, `sentence-transformers`, `fastmcp`, `pydantic`, `apscheduler`, `python-multipart`, `jinja2`. Read `sites.toml` with the standard-library `tomllib`. Dev deps: `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `mypy` | | |
+| TASK-002 | Add `python = "3.12"`, `uv = "latest"` under `[tools]` in [`mise.toml`](../mise.toml). Add `[tasks]`: `qa:py:lint` (`uv run ruff check .`), `qa:py:fmt` (`uv run ruff format --check .`), `qa:py:type` (`uv run mypy src`), `qa:py:test` (`uv run pytest -q`). The existing `pre-commit` task depends on `qa:*`, so additions run via pre-commit automatically | | |
+| TASK-003 | Create directories: `src/loose_feeds/{__init__.py,config,ingest,embed,store,api,mcp,web,scheduler,domain}/__init__.py`, `tests/`, `templates/`, `static/`, `scripts/` | | |
+| TASK-004 | Configure `ruff.toml` (or `[tool.ruff]` in pyproject): `line-length=100`, `select=["E","F","I","UP","B","SIM","N"]`, `target-version="py312"` | | |
+| TASK-005 | Configure `[tool.mypy]` in pyproject: `strict=true`, `python_version="3.12"`, `mypy_path="src"`. Relax test files with `disallow_untyped_defs=false` | | |
+| TASK-006 | Add `[tool.pytest.ini_options]` in pyproject: `testpaths=["tests"]`, `asyncio_mode="auto"`, `addopts="-ra"` | | |
+| TASK-007 | Add a smoke test (`def test_import(): import loose_feeds`) at `tests/test_smoke.py` and verify `mise run pre-commit` passes locally | | |
+| TASK-008 | Add `.venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `data/`, `*.db`, `*.lance` to `.gitignore` | | |
+| TASK-008b | Place a `FakeEmbedder` (fixed dimension, deterministic vector derived from input length) and `tmp_metadata_store` / `tmp_vector_store` pytest fixtures in `tests/conftest.py` so all Phase 2+ tests can share them (PAT-003, RISK-001) | | |
+
+Completion criterion: `mise run pre-commit` succeeds.
+
+### Implementation Phase 2: Config / persistence layer + state machine
+
+- GOAL-002: Implement `sites.toml` loading, the SQLite schema and `MetadataStore`, the LanceDB-backed `VectorStore`, and state-transition domain logic
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-009 | Define `AppSettings` based on `pydantic.BaseSettings` in `src/loose_feeds/config/settings.py`. Fields: `data_dir` (default `~/Library/Application Support/loose-feeds`), `host` (`127.0.0.1`), `port` (`8765`), `ingest_interval_sec` (`1800`), `embedder` (`"ruri-v3-310m" \| "google-text-embedding-004"`), `sites_toml_path` (default `<data_dir>/sites.toml`). Env-var prefix is `LOOSE_FEEDS_` | | |
+| TASK-010 | Implement `load_sites(path) -> list[SiteConfig]` in `src/loose_feeds/config/sites.py`, reading `sites.toml` via `tomllib`. `SiteConfig` carries `id, name, feed_url, css_selectors?, half_life_days=14`. On missing file or parse error, emit `logger.error` and return `[]` (REQ-010, CON-005) | | |
+| TASK-011 | Unit tests for TASK-010 in `tests/config/test_sites.py`: 4 cases — valid toml / missing file / malformed toml / extra fields | | |
+| TASK-012 | Implement SQLite connection and startup migration in `src/loose_feeds/store/sqlite.py`. Tables: `articles(id TEXT PRIMARY KEY, canonical_url TEXT UNIQUE NOT NULL, source_id TEXT, title TEXT, content TEXT, fetched_at INTEGER, status TEXT NOT NULL, summary TEXT, reason TEXT, updated_at INTEGER)` (`id` per PAT-004 is the first 32 hex chars of SHA-256(canonical_url)); `history(id INTEGER PK, article_id TEXT, from_status TEXT, to_status TEXT, actor TEXT, at INTEGER)`; `feeds(site_id TEXT PRIMARY KEY, etag TEXT, last_modified TEXT, last_fetched_at INTEGER)` (for the conditional GET in TASK-023). The `MetadataStore` class implements CRUD, `transition` updates, and `feeds` get/upsert | | |
+| TASK-013 | Unit tests for TASK-012 in `tests/store/test_sqlite.py`: with a `:memory:` DB, verify insert / get / update / `canonical_url` UNIQUE violation / history append | | |
+| TASK-014 | Implement the allow-table and `transition(store, article_id, to_state, actor) -> Result` in `src/loose_feeds/domain/state_machine.py`. Allow-table per §5.3 (PAT-001): `pending→recommended\|rejected` (actor=`recommender`), `recommended→rejected\|read\|stocked` (actor=`user`), `stocked→archived` (actor=`consumer`). Violations raise `IllegalTransition` | | |
+| TASK-015 | Unit tests for TASK-014 in `tests/domain/test_state_machine.py`: cover all allowed transitions plus representative forbidden ones (`pending→read`, `read→stocked`, `archived→*`) | | |
+| TASK-016 | Define the `VectorStore` interface and a LanceDB implementation in `src/loose_feeds/store/vector.py`. Schema: `id: str, vector: list[float], fetched_at: int` (`status` is owned solely by SQLite, PAT-005). API: `upsert(id, vector, fetched_at)`, `search(query_vec, k=20) -> list[(id, score)]`, `delete(id)`. Status filtering happens at the caller by joining SQLite | | |
+| TASK-017 | Unit tests for TASK-016 in `tests/store/test_vector.py`: against a tmp-directory LanceDB, verify upsert / search (with `k`) / delete and that re-upsert does not create duplicates | | |
+| TASK-018 | Implement `canonicalize(url) -> str` in `src/loose_feeds/domain/url.py`. Strip `utm_*`, `fbclid`, `gclid`, `mc_eid`, `ref`, `ref_src`, `igshid`. Drop fragments, lowercase the host, normalize trailing slashes (REQ-002) | | |
+| TASK-019 | Unit tests for TASK-018 in `tests/domain/test_url.py`: at least 5 cases (multiple params / mixed case / fragment / already clean / no query) | | |
+
+Completion criterion: `mise run pre-commit` succeeds.
+
+### Implementation Phase 3: Embedding + ingest pipeline
+
+- GOAL-003: Complete the async pipeline from RSS → content extraction → embedding → persistence
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-020 | Define the `Embedder` Protocol in `src/loose_feeds/embed/base.py` (`embed(texts: list[str]) -> list[list[float]]`, `dim: int`) (NFR-003) | | |
+| TASK-021 | Implement Ruri v3-310m via `sentence-transformers` in `src/loose_feeds/embed/ruri.py`, and Google `text-embedding-004` via `httpx` in `src/loose_feeds/embed/google.py`. Branch the factory on `AppSettings.embedder` | | |
+| TASK-022 | Unit tests for TASK-020/021 in `tests/embed/test_factory.py`: monkeypatch each backend constructor with a fake `Embedder` and verify the factory selects the correct backend per `AppSettings.embedder`. Loading the real model is out of scope (avoid CI bloat) | | |
+| TASK-023 | Implement `fetch_feed(site)` in `src/loose_feeds/ingest/rss.py`: enumerate entries from feed URLs via `feedparser`, persist ETag / Last-Modified to `MetadataStore`, and issue conditional GETs | | |
+| TASK-024 | Implement `src/loose_feeds/ingest/extract.py`: fetch HTML via `httpx.AsyncClient` and extract main content with `trafilatura.extract` (CSS selectors are deferred to Phase 2; Phase 1 uses trafilatura alone). Fall back to title + summary on failure | | |
+| TASK-025 | Implement `run_ingest(stores, embedder, sites) -> IngestReport` in `src/loose_feeds/ingest/pipeline.py`. Flow: feed fetch → entry enumeration → dedupe via `canonicalize` → content extraction → embedding → `MetadataStore.insert(status="pending")` + `VectorStore.upsert`. Re-ingest of the same URL is a no-op (REQ-002) | | |
+| TASK-026 | Unit tests for TASK-023/024/025 in `tests/ingest/test_pipeline.py`: inject a fake feed (static RSS XML string) / fake `httpx` transport / fake Embedder; verify 2 new + 1 duplicate → 2 DB rows and 2 vectors, and that a re-run does not increase counts | | |
+| TASK-027 | Implement `src/loose_feeds/scheduler/runner.py`: invoke `run_ingest` at an interval of `ingest_interval_sec` seconds via APScheduler's `AsyncIOScheduler`. Start/stop within the FastAPI lifespan | | |
+
+Completion criterion: `mise run pre-commit` succeeds.
+
+### Implementation Phase 4: HTTP API + HTMX UI
+
+- GOAL-004: Serve the API with FastAPI and implement the HTMX card-stack UI
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-028 | Construct the `FastAPI` instance in `src/loose_feeds/api/app.py` with DI: hold `MetadataStore`, `VectorStore`, `Embedder`, `AppSettings` in `app.state`. Start the scheduler in `lifespan` (REQ-001) | | |
+| TASK-029 | Implement `GET /api/articles?status=` (REQ-006) in `src/loose_feeds/api/routes_articles.py`. Return a JSON array of `id, canonical_url, title, status, summary, fetched_at` | | |
+| TASK-030 | Implement `POST /api/articles/{id}/status` (REQ-004, REQ-006) with body `{"to": <state>, "actor": "user"\|"consumer"}`. Call `domain.state_machine.transition`; on violation respond with HTTP 409 | | |
+| TASK-031 | Implement `POST /api/stack` (REQ-008) in `src/loose_feeds/api/routes_stack.py` with body `{"url": str, "source_hint": str?}`. Delegate to the `stack_url` domain function (PAT-002) and synchronously fetch content, embed, and persist with `status="stocked"` | | |
+| TASK-032 | Implement `POST /api/jobs/ingest` (REQ-001) in `src/loose_feeds/api/routes_jobs.py`. Run `run_ingest` as a background task and return `{"started": true}` | | |
+| TASK-033 | Unit tests for TASK-029/030/031/032 in `tests/api/test_routes.py`: drive every endpoint via `httpx.ASGITransport`. Verify 409 on illegal transitions and that re-posting the same URL to `POST /api/stack` keeps a single row | | |
+| TASK-034 | Implement HTMX card UI (REQ-007) in `src/loose_feeds/web/routes.py` and `templates/cards.html`. `GET /` renders `status=recommended` articles in ingest order (no time decay in Phase 1). Each card has *Not interested* / *Read* / *Stock* buttons; clicking calls `POST /api/articles/{id}/status` and removes the card via `hx-swap="outerHTML"` | | |
+| TASK-035 | Unit tests for TASK-034 in `tests/web/test_cards.py`: 1) `GET /` renders only `recommended`, 2) hitting an action via HTMX removes the card and transitions DB state | | |
+
+Completion criterion: `mise run pre-commit` succeeds.
+
+### Implementation Phase 5: MCP server + semantic search
+
+- GOAL-005: Stand up the FastMCP stdio server and expose recommender-facing tools plus search
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-036 | Implement `search_articles(query, status_filter=None, k=20)` in `src/loose_feeds/domain/search.py`. Embed the query → fetch a wider candidate set via `VectorStore.search(k * 4)` → join `id` against `MetadataStore` and post-filter by `status_filter` (PAT-005) → return the top `k`. Returned fields: `id, canonical_url, title, status, summary, score` (REQ-009) | | |
+| TASK-037 | Unit tests for TASK-036 in `tests/domain/test_search.py`: with fake Embedder + tmp LanceDB, ingest 3 items and verify the status filter applies | | |
+| TASK-038 | Construct the `FastMCP` instance in `src/loose_feeds/mcp/server.py`. Tool definitions (REQ-005): `list_pending_articles(limit:int=50, since:int\|None=None, prefilter_strategy:Literal["none"]="none")` (Phase 1 accepts only `"none"`; in addition to the `Literal` annotation, add a runtime guard `if prefilter_strategy != "none": raise ValueError(...)` in the function body); `get_article_content(id)`; `get_user_history(status, limit=50)`; `mark_recommended(id, summary, reason)` (`pending→recommended`); `mark_rejected(id, reason)` (`pending→rejected`); `search_articles(query, status_filter=None)`; `stack_url(url, source_hint=None)`. The `list_pending_articles` response is `{"items": [...], "current_recommended_count": int}` (PRD §5.4) | | |
+| TASK-039 | Implement `main()` in `loose_feeds/mcp/server.py` and register it in `pyproject.toml` `[project.scripts]` as `loose-feeds-mcp = "loose_feeds.mcp.server:main"`. Do not create `scripts/run_mcp.py` (the entry-point alone suffices) | | |
+| TASK-040 | Unit tests for TASK-038 in `tests/mcp/test_tools.py`: invoke tools directly via FastMCP's in-process API. Verify that `mark_recommended` transitions state and that `prefilter_strategy="vector_topk"` is rejected | | |
+
+Completion criterion: `mise run pre-commit` succeeds.
+
+### Implementation Phase 6: launchd resident + startup scripts + docs
+
+- GOAL-006: Set up launchd-resident config and write README + operations docs
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-041 | Implement a `uvicorn.run(...)`-based server entry in `src/loose_feeds/__main__.py`. Register `loose-feeds = "loose_feeds.__main__:main"` in `pyproject.toml` `[project.scripts]` | | |
+| TASK-042 | Place a launchd plist template at `scripts/loose-feeds.plist.template`. Make `Label` a `{{LABEL}}` placeholder; `scripts/install_launchd.sh` substitutes via the `LOOSE_FEEDS_LABEL` env var (default `local.loose-feeds`). RunAtLoad=true, KeepAlive=true; StandardOutPath / StandardErrorPath point at the log directory; ProgramArguments is the equivalent of `uv run loose-feeds`. `install_launchd.sh` installs to `~/Library/LaunchAgents/` and runs `launchctl load` | | |
+| TASK-043 | Add startup crash recovery to `src/loose_feeds/__main__.py`: scan `pending` rows in `MetadataStore` whose body is missing and emit a startup-log warning. A missing `sites.toml` is warning-only (REQ-010) | | |
+| TASK-044 | Unit tests for TASK-043 in `tests/test_startup.py`: `create_app()` completes without exceptions when `sites.toml` is missing, and a warning appears in the startup log | | |
+| TASK-045 | Update [`README.md`](../README.md): setup steps (`mise install`, `uv sync`, `mise run pre-commit`), local startup (`uv run loose-feeds`), launchd registration, and MCP stdio client integration (`uv run loose-feeds-mcp`) | | |
+| TASK-046 | Create `docs/operations.md`: log paths, data-directory layout, rebuild procedure, troubleshooting (e.g., how to inspect `sites.toml` parse errors) | | |
+
+Completion criterion: `mise run pre-commit` succeeds. MVP acceptance: 1) Adding any RSS feed to `sites.toml` triggers ingest; 2) `mark_recommended` via MCP is reflected in the UI; 3) The three UI actions transition state correctly; 4) `POST /api/stack` lands a URL directly in `stocked`; 5) launchd keeps the service resident and auto-recovers after re-login.
+
+## 3. Alternatives
+
+- **ALT-001**: Use Node/TypeScript as the runtime — Rejected. Library coverage for `sentence-transformers` / `trafilatura` / `feedparser` equivalents is thinner, and PRD §6 specifies Python
+- **ALT-002**: Consolidate metadata into LanceDB as a single store — Rejected. SQLite is more stable for state-transition / history consistency, JOINs, and transactional requirements
+- **ALT-003**: Replace `apscheduler` with `asyncio.create_task` + a hand-rolled loop — Rejected. The library leaves room for future persistence and additional scheduled events
+- **ALT-004**: Manage pre-commit via the `pre-commit` framework — Rejected. Aligning with the existing `mise generate git-pre-commit` pipeline in [`mise.toml`](../mise.toml) keeps tooling consistent
+- **ALT-005**: Defer all tests to a final phase — Rejected per user requirement. Tests ship with each feature in the same phase
+
+## 4. Dependencies
+
+- **DEP-001**: Runtime — Python 3.12, `uv`, `mise`
+- **DEP-002**: Web/HTTP — `fastapi`, `uvicorn`, `httpx`, `python-multipart`, `jinja2` (HTMX templates)
+- **DEP-003**: Ingest/Parse — `feedparser`, `trafilatura`, `selectolax`
+- **DEP-004**: Embedding — `sentence-transformers` (Ruri v3-310m), Google `text-embedding-004` (via REST)
+- **DEP-005**: Storage — `lancedb`, standard-library `sqlite3`
+- **DEP-006**: Scheduling — `apscheduler`
+- **DEP-007**: MCP — `fastmcp`
+- **DEP-008**: Dev — `pytest`, `pytest-asyncio`, `ruff`, `mypy`
+- **DEP-009**: Existing tooling in [`mise.toml`](../mise.toml): `gitleaks`, `lychee`, `rumdl`
+
+## 5. Files
+
+- **FILE-001**: `pyproject.toml` — Python project definition (deps, scripts, lint/format/test config)
+- **FILE-002**: [`mise.toml`](../mise.toml) — Add Python/uv tools and `qa:py:*` tasks
+- **FILE-003**: `src/loose_feeds/config/{settings.py,sites.py}` — Settings and `sites.toml` loader
+- **FILE-004**: `src/loose_feeds/store/{sqlite.py,vector.py}` — `MetadataStore`, `VectorStore`
+- **FILE-005**: `src/loose_feeds/domain/{state_machine.py,url.py,search.py}` — State transitions, URL canonicalization, search domain
+- **FILE-006**: `src/loose_feeds/embed/{base.py,ruri.py,google.py}` — Embedder interface and implementations
+- **FILE-007**: `src/loose_feeds/ingest/{rss.py,extract.py,pipeline.py}` — Feed fetch, content extraction, pipeline
+- **FILE-008**: `src/loose_feeds/scheduler/runner.py` — APScheduler runner
+- **FILE-009**: `src/loose_feeds/api/{app.py,routes_articles.py,routes_stack.py,routes_jobs.py}` — FastAPI routes
+- **FILE-010**: `src/loose_feeds/web/routes.py`, `templates/cards.html`, `static/` — HTMX card UI
+- **FILE-011**: `src/loose_feeds/mcp/server.py` — FastMCP stdio server (`main()` registered as `loose-feeds-mcp`)
+- **FILE-012**: `src/loose_feeds/__main__.py` — uvicorn startup entry
+- **FILE-013**: `scripts/loose-feeds.plist.template`, `scripts/install_launchd.sh` — launchd integration (`Label` is placeholder-substituted)
+- **FILE-014**: `tests/**` — Unit tests paired with each feature
+- **FILE-015**: [`README.md`](../README.md), `docs/operations.md` — Setup and operations documentation
+
+## 6. Testing
+
+Each test ships in the same phase as its implementation (CON-003). `mise run pre-commit` (which includes `qa:py:test`) must pass to complete a phase (CON-004).
+
+- **TEST-001**: `tests/test_smoke.py` — Package import (Phase 1)
+- **TEST-002**: `tests/config/test_sites.py` — `sites.toml` loader (valid / missing / malformed) (Phase 2)
+- **TEST-003**: `tests/store/test_sqlite.py` — `MetadataStore` CRUD and UNIQUE constraint (Phase 2)
+- **TEST-004**: `tests/domain/test_state_machine.py` — All allowed transitions + representative forbidden ones (Phase 2)
+- **TEST-005**: `tests/store/test_vector.py` — LanceDB upsert/search/delete (Phase 2)
+- **TEST-006**: `tests/domain/test_url.py` — URL canonicalization (Phase 2)
+- **TEST-007**: `tests/embed/test_factory.py` — Embedder factory branching (Phase 3)
+- **TEST-008**: `tests/ingest/test_pipeline.py` — RSS → extract → embed → persist + dedupe (Phase 3)
+- **TEST-009**: `tests/api/test_routes.py` — All HTTP API endpoints and 409 (Phase 4)
+- **TEST-010**: `tests/web/test_cards.py` — HTMX card UI flow (Phase 4)
+- **TEST-011**: `tests/domain/test_search.py` — Semantic search (Phase 5)
+- **TEST-012**: `tests/mcp/test_tools.py` — MCP tools (Phase 5)
+- **TEST-013**: `tests/test_startup.py` — Tolerant startup with missing `sites.toml` (Phase 6)
+
+## 7. Risks & Assumptions
+
+- **RISK-001**: First-time Ruri v3-310m load inflates test runtime and memory use — Standardize on fake-Embedder injection in tests; loading the real model is out of CI scope (TASK-022)
+- **RISK-002**: LanceDB schema evolution can be breaking — Document a migration strategy (rebuild script) in the README during Phase 1 (consistent with PRD §9)
+- **RISK-003**: HTMX UI tests can be brittle — Verify response JSON / state-transition postconditions rather than DOM string matching
+- **RISK-004**: Duplicate startup of `apscheduler` and FastAPI lifespan — Add a config guard so the scheduler does not start under `--reload`
+- **RISK-005**: `POST /api/stack` fetches arbitrary URLs, opening SSRF surface — Acceptable in Phase 1 under the `127.0.0.1` bind + private-network assumption; introduce an allow/deny list rejecting loopback / link-local / private IP ranges in Phase 2 (NFR-005, ASSUMPTION-002)
+- **RISK-006**: The synchronous flow in `POST /api/stack` (fetch + embed) can incur multi-second response latency — Acceptable for the MVP; consider moving it to a background task in Phase 2
+- **ASSUMPTION-001**: The user's machine is Apple Silicon + macOS 14+ with Python 3.12 available via `mise`
+- **ASSUMPTION-002**: Remote access is reached via a private network such as Tailscale; Phase 1 implements no authentication (NFR-005)
+- **ASSUMPTION-003**: Phase 1 does not need Playwright / LLM selector inference / time decay / hybrid prefilter (deferred to PRD §8 Phase 2)
+
+## 8. Related Specifications / Further Reading
+
+- [`docs/prd.md`](../docs/prd.md) — Loose Feeds PRD (parent spec for this plan)
+- [trafilatura](https://github.com/adbar/trafilatura) — Content extraction
+- [FastMCP](https://github.com/jlowin/fastmcp) — MCP stdio server
+- [LanceDB](https://lancedb.github.io/lancedb/) — Vector store
+- [Ruri v3-310m](https://huggingface.co/cl-nagoya/ruri-v3-310m) — Default embedding model candidate
+- [oksskolten](https://github.com/babarot/oksskolten) — Reference implementation for non-RSS fallback (used in Phase 2)

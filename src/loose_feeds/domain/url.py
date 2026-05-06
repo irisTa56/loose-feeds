@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 DROP_PARAMS_EXACT: frozenset[str] = frozenset(

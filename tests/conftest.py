@@ -22,6 +22,9 @@ class FakeEmbedder:
             out.append(vec)
         return out
 
+    def embed_query(self, texts: list[str]) -> list[list[float]]:
+        return self.embed(texts)
+
 
 @pytest.fixture
 def fake_embedder() -> FakeEmbedder:

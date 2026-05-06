@@ -4,7 +4,7 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-EmbedderName = Literal["ruri-v3-310m", "google-text-embedding-004"]
+EmbedderName = Literal["bge-m3", "multilingual-e5-base"]
 
 
 def _default_data_dir() -> Path:
@@ -22,7 +22,11 @@ class AppSettings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     ingest_interval_sec: int = 1800
-    embedder: EmbedderName = "ruri-v3-310m"
+    # Disable in dev when running uvicorn --reload (the reloader spawns the
+    # app in both supervisor and worker, so the scheduler would start twice
+    # and trigger duplicate ingest jobs). RISK-004 in plan/feature-mvp-1.md.
+    scheduler_enabled: bool = True
+    embedder: EmbedderName = "bge-m3"
     sites_toml_path: Path | None = None
 
     @property

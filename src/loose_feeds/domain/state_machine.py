@@ -1,9 +1,6 @@
-from __future__ import annotations
+from typing import Literal
 
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.sqlite import MetadataStore
 
 Status = Literal["pending", "recommended", "rejected", "read", "stocked", "archived"]
 Actor = Literal["recommender", "user", "consumer"]

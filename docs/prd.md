@@ -144,7 +144,7 @@ The same URL submitted twice does not create a duplicate row; deduplication uses
 - **Storage**: a few GB locally — LanceDB for vectors, SQLite for metadata, state, history, and recommender-written summaries / reasons.
 - **Access control**: private network only (e.g. Tailscale Personal); not publicly exposed.
 - **LLM providers**: OpenAI is excluded.
-  - Embeddings: pluggable `Embedder` interface; default candidates [Ruri v3-310m](https://huggingface.co/cl-nagoya/ruri-v3-310m) (local) or [Google `text-embedding-004`](https://ai.google.dev/gemini-api/docs/embeddings).
+  - Embeddings: pluggable `Embedder` interface. Phase 1 ships two local options: [BGE-M3](https://huggingface.co/BAAI/bge-m3) as the default (multilingual, 1024-dim, ~568M params) and [multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base) as a lighter-RAM fallback (768-dim, ~278M params). Cloud providers (Google, Cohere, etc.) are out of scope for Phase 1 — local-first keeps API-key handling, cost, and network dependency out of the runtime, and BGE-M3 is competitive on multilingual benchmarks.
   - Selector-inference LLM (Phase 2, one-shot per site): Anthropic Claude / Google Gemini / Ollama, configurable.
 - **Language**: Python — best library coverage for the required stack (`sentence-transformers`, LanceDB, `feedparser` / `httpx` / [`trafilatura`](https://github.com/adbar/trafilatura) / `selectolax`, FastAPI for HTMX, [FastMCP](https://github.com/jlowin/fastmcp) for stdio).
 - **Size estimate**: ~1,500 LOC core, ~2,000 LOC including config, tests, and migrations.
@@ -172,7 +172,7 @@ Heavier evaluation is out of scope unless a regression forces it.
 - **Selector drift.** A site redesign silently breaks an inferred selector; the empty-extraction alarm and the bypass-sampling rule (§7) are the safety nets.
 - **Embedding-model migration.** Switching embedder invalidates the vector store and history centroids; design a rebuild path before swapping.
 - **Recommended-backlog blindness.** If the user stops triaging, recommended cards pile up while the recommender keeps adding more; mitigated by surfacing `current_recommended_count` in the `list_pending_articles` response so the recommender prompt can raise its bar when the backlog is large.
-- **Open: embedding model.** Ruri v3 vs. Google `text-embedding-004` — settle empirically in Phase 1.
+- **Open: embedding model.** BGE-M3 (default) vs. multilingual-e5-base (lighter fallback) — settle empirically in Phase 1 against the operator's actual feed mix. Cloud embedders are deferred until a concrete quality gap is observed.
 - **Open: pre-filter activation.** How many history items before vector pre-filtering becomes useful, and how to set top-N.
 - **Open: half-life defaults.** Starting points: breaking news 1–3 d, product release 7 d, technical explainer 30 d, deep-dive 60–90 d. Refine in operation.
 

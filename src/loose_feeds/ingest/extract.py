@@ -12,20 +12,24 @@ async def fetch_and_extract(
     client: httpx.AsyncClient,
     fallback_title: str | None = None,
     fallback_summary: str | None = None,
+    propagate_http_error: bool = False,
 ) -> str:
     """Fetch a URL and return main-content text extracted via trafilatura.
 
-    On any failure (HTTP error, empty extraction) falls back to the feed
-    `title + summary` so downstream embedding still receives non-empty text.
-    Returns an empty string only when both extraction and fallback are empty —
-    callers treat that as a non-embeddable item. Phase 1 uses trafilatura
-    alone; CSS selectors are deferred to Phase 2.
+    On HTTP failure the default behavior (used by the ingest pipeline) is to
+    swallow the error and fall back to the feed `title + summary` so
+    downstream embedding still receives non-empty text. Callers without a
+    feed-side fallback (notably `stack_url`) pass `propagate_http_error=True`
+    so they can surface a precise `fetch failed` reason instead of the
+    misleading `no extractable content`.
     """
     try:
         resp = await client.get(url, follow_redirects=True)
         resp.raise_for_status()
         html = resp.text
     except httpx.HTTPError as exc:
+        if propagate_http_error:
+            raise
         logger.warning("content fetch failed for %s: %s", url, exc)
         return _fallback(fallback_title, fallback_summary)
 

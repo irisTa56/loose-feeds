@@ -3,6 +3,8 @@ import sqlite3
 import time
 from dataclasses import dataclass
 
+import httpx
+
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.ingest.extract import fetch_and_extract
@@ -42,8 +44,10 @@ async def stack_url(
         return StackResult(article_id=existing.id, canonical_url=canon, created=False)
 
     try:
-        text = await fetch_and_extract(url, client=components.http_client)
-    except Exception as exc:  # noqa: BLE001
+        text = await fetch_and_extract(
+            url, client=components.http_client, propagate_http_error=True
+        )
+    except httpx.HTTPError as exc:
         raise StackError(f"fetch failed for {url}") from exc
     if not text.strip():
         raise StackError(f"no extractable content at {url}")

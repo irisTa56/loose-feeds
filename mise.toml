@@ -1,7 +1,9 @@
 [tools]
 gitleaks = "8"
 lychee = "0.24"
+python = "3.13"
 rumdl = "0.1"
+uv = "latest"
 
 [hooks]
 postinstall = """
@@ -28,3 +30,19 @@ run = "gitleaks git --staged -v"
 [tasks."qa:md"]
 description = "Lint markdown files"
 run = "rumdl check"
+
+[tasks."qa:py:lint"]
+description = "Lint Python files"
+run = "uv run ruff check ."
+
+[tasks."qa:py:fmt"]
+description = "Check Python formatting"
+run = "uv run ruff format --check ."
+
+[tasks."qa:py:type"]
+description = "Type-check Python sources"
+run = "uv run ty check src"
+
+[tasks."qa:py:test"]
+description = "Run Python unit tests"
+run = "uv run pytest -q"

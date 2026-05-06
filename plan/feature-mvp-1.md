@@ -1,16 +1,16 @@
 ---
 goal: Loose Feeds project setup and PRD Phase 1 (MVP) implementation
-version: 1.1
+version: 1.2
 date_created: 2026-05-06
 last_updated: 2026-05-06
 owner: irisTa56
-status: 'Planned'
+status: 'In Progress'
 tags: [feature, mvp, setup, architecture]
 ---
 
 # Introduction
 
-![Status: Planned](https://img.shields.io/badge/status-Planned-blue)
+![Status: In Progress](https://img.shields.io/badge/status-In_Progress-yellow)
 
 This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope:
 
@@ -46,7 +46,7 @@ This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope
 
 ### Constraints / Guidelines / Patterns
 
-- **CON-001**: Manage Python dependencies with `uv`; pin the runtime in [`mise.toml`](../mise.toml)
+- **CON-001**: Manage Python dependencies with `uv`; pin the runtime (Python 3.13+) in [`mise.toml`](../mise.toml)
 - **CON-002**: The existing `pre-commit` task in [`mise.toml`](../mise.toml) depends on `qa:*`. Add new tasks under the `qa:` prefix
 - **CON-003**: Each feature implementation must include corresponding unit tests in the same PR. Phases cannot be marked complete without tests
 - **CON-004**: Passing `pre-commit` is the absolute completion criterion for every phase
@@ -68,15 +68,15 @@ This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-001 | Create `pyproject.toml` (`[project]` name=`loose-feeds`, requires-python=`>=3.12`) and configure `[tool.uv]`. Minimal runtime deps: `fastapi`, `httpx`, `feedparser`, `trafilatura`, `selectolax`, `lancedb`, `sentence-transformers`, `fastmcp`, `pydantic`, `apscheduler`, `python-multipart`, `jinja2`. Read `sites.toml` with the standard-library `tomllib`. Dev deps: `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `mypy` | | |
-| TASK-002 | Add `python = "3.12"`, `uv = "latest"` under `[tools]` in [`mise.toml`](../mise.toml). Add `[tasks]`: `qa:py:lint` (`uv run ruff check .`), `qa:py:fmt` (`uv run ruff format --check .`), `qa:py:type` (`uv run mypy src`), `qa:py:test` (`uv run pytest -q`). The existing `pre-commit` task depends on `qa:*`, so additions run via pre-commit automatically | | |
-| TASK-003 | Create directories: `src/loose_feeds/{__init__.py,config,ingest,embed,store,api,mcp,web,scheduler,domain}/__init__.py`, `tests/`, `templates/`, `static/`, `scripts/` | | |
-| TASK-004 | Configure `ruff.toml` (or `[tool.ruff]` in pyproject): `line-length=100`, `select=["E","F","I","UP","B","SIM","N"]`, `target-version="py312"` | | |
-| TASK-005 | Configure `[tool.mypy]` in pyproject: `strict=true`, `python_version="3.12"`, `mypy_path="src"`. Relax test files with `disallow_untyped_defs=false` | | |
-| TASK-006 | Add `[tool.pytest.ini_options]` in pyproject: `testpaths=["tests"]`, `asyncio_mode="auto"`, `addopts="-ra"` | | |
-| TASK-007 | Add a smoke test (`def test_import(): import loose_feeds`) at `tests/test_smoke.py` and verify `mise run pre-commit` passes locally | | |
-| TASK-008 | Add `.venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `data/`, `*.db`, `*.lance` to `.gitignore` | | |
-| TASK-008b | Place a `FakeEmbedder` (fixed dimension, deterministic vector derived from input length) and `tmp_metadata_store` / `tmp_vector_store` pytest fixtures in `tests/conftest.py` so all Phase 2+ tests can share them (PAT-003, RISK-001) | | |
+| TASK-001 | Create `pyproject.toml` (`[project]` name=`loose-feeds`, requires-python=`>=3.13`). Minimal runtime deps: `fastapi`, `uvicorn`, `httpx`, `feedparser`, `trafilatura`, `selectolax`, `lancedb`, `sentence-transformers`, `fastmcp`, `pydantic`, `pydantic-settings`, `apscheduler`, `python-multipart`, `jinja2`. Read `sites.toml` with the standard-library `tomllib`. Dev deps via `[dependency-groups].dev`: `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `ty`. `[project.scripts]` is intentionally deferred to Phase 5/6 (the entry callables do not yet exist) | ✅ | 2026-05-06 |
+| TASK-002 | Add `python = "3.13"`, `uv = "latest"` under `[tools]` in [`mise.toml`](../mise.toml). Add `[tasks]`: `qa:py:lint` (`uv run ruff check .`), `qa:py:fmt` (`uv run ruff format --check .`), `qa:py:type` (`uv run ty check src`), `qa:py:test` (`uv run pytest -q`). The existing `pre-commit` task depends on `qa:*`, so additions run via pre-commit automatically | ✅ | 2026-05-06 |
+| TASK-003 | Create directories: `src/loose_feeds/{__init__.py,config,ingest,embed,store,api,mcp,web,scheduler,domain}/__init__.py`, `tests/`, `templates/`, `static/`, `scripts/`. Place a `.gitkeep` in any directory that would otherwise be empty so git tracks it | ✅ | 2026-05-06 |
+| TASK-004 | Configure `[tool.ruff]` in pyproject: `line-length=100`, `target-version="py313"`, `[tool.ruff.lint] extend-select=["I","UP","B","SIM","N"]` (extend-select keeps the default `E`/`F` rules) | ✅ | 2026-05-06 |
+| TASK-005 | Configure `[tool.ty.environment]` in pyproject: `root=["src"]`. Use [astral-sh/ty](https://github.com/astral-sh/ty) instead of mypy for faster type-checking | ✅ | 2026-05-06 |
+| TASK-006 | Add `[tool.pytest.ini_options]` in pyproject: `testpaths=["tests"]`, `asyncio_mode="auto"`, `addopts="-ra"` | ✅ | 2026-05-06 |
+| TASK-007 | Add a smoke test (`def test_import(): import loose_feeds`) at `tests/test_smoke.py` and verify `mise run pre-commit` passes locally | ✅ | 2026-05-06 |
+| TASK-008 | Add `.venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `data/`, `*.db`, `*.lance` to `.gitignore` | ✅ | 2026-05-06 |
+| TASK-008b | Place a `FakeEmbedder` (fixed dimension, deterministic vector derived from input hash) and `tmp_metadata_store` / `tmp_vector_store` pytest fixtures in `tests/conftest.py` so all Phase 2+ tests can share them (PAT-003, RISK-001). The store fixtures use `pytest.importorskip` so Phase 1 collection succeeds even before the Phase 2 store modules exist | ✅ | 2026-05-06 |
 
 Completion criterion: `mise run pre-commit` succeeds.
 
@@ -173,14 +173,14 @@ Completion criterion: `mise run pre-commit` succeeds. MVP acceptance: 1) Adding 
 
 ## 4. Dependencies
 
-- **DEP-001**: Runtime — Python 3.12, `uv`, `mise`
+- **DEP-001**: Runtime — Python 3.13+, `uv`, `mise`
 - **DEP-002**: Web/HTTP — `fastapi`, `uvicorn`, `httpx`, `python-multipart`, `jinja2` (HTMX templates)
 - **DEP-003**: Ingest/Parse — `feedparser`, `trafilatura`, `selectolax`
 - **DEP-004**: Embedding — `sentence-transformers` (Ruri v3-310m), Google `text-embedding-004` (via REST)
 - **DEP-005**: Storage — `lancedb`, standard-library `sqlite3`
 - **DEP-006**: Scheduling — `apscheduler`
 - **DEP-007**: MCP — `fastmcp`
-- **DEP-008**: Dev — `pytest`, `pytest-asyncio`, `ruff`, `mypy`
+- **DEP-008**: Dev — `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `ty`
 - **DEP-009**: Existing tooling in [`mise.toml`](../mise.toml): `gitleaks`, `lychee`, `rumdl`
 
 ## 5. Files
@@ -227,7 +227,7 @@ Each test ships in the same phase as its implementation (CON-003). `mise run pre
 - **RISK-004**: Duplicate startup of `apscheduler` and FastAPI lifespan — Add a config guard so the scheduler does not start under `--reload`
 - **RISK-005**: `POST /api/stack` fetches arbitrary URLs, opening SSRF surface — Acceptable in Phase 1 under the `127.0.0.1` bind + private-network assumption; introduce an allow/deny list rejecting loopback / link-local / private IP ranges in Phase 2 (NFR-005, ASSUMPTION-002)
 - **RISK-006**: The synchronous flow in `POST /api/stack` (fetch + embed) can incur multi-second response latency — Acceptable for the MVP; consider moving it to a background task in Phase 2
-- **ASSUMPTION-001**: The user's machine is Apple Silicon + macOS 14+ with Python 3.12 available via `mise`
+- **ASSUMPTION-001**: The user's machine is Apple Silicon + macOS 14+ with Python 3.13 available via `mise`
 - **ASSUMPTION-002**: Remote access is reached via a private network such as Tailscale; Phase 1 implements no authentication (NFR-005)
 - **ASSUMPTION-003**: Phase 1 does not need Playwright / LLM selector inference / time decay / hybrid prefilter (deferred to PRD §8 Phase 2)
 

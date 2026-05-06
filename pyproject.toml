@@ -1,0 +1,52 @@
+[project]
+name = "loose-feeds"
+version = "0.1.0"
+description = "Personal RSS/feed aggregator with embeddings, MCP, and HTMX UI"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "feedparser",
+    "trafilatura",
+    "selectolax",
+    "lancedb",
+    "sentence-transformers",
+    "fastmcp",
+    "pydantic",
+    "pydantic-settings",
+    "apscheduler",
+    "python-multipart",
+    "jinja2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loose_feeds"]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "pytest-cov",
+    "ruff",
+    "ty>=0.0.34",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B", "SIM", "N"]
+
+[tool.ty.environment]
+root = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra"

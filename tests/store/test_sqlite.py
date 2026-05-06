@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -7,8 +8,12 @@ from loose_feeds.store.sqlite import MetadataStore, StaleStateError
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> MetadataStore:
-    return MetadataStore(tmp_path / "meta.db")
+def store(tmp_path: Path) -> Iterator[MetadataStore]:
+    s = MetadataStore(tmp_path / "meta.db")
+    try:
+        yield s
+    finally:
+        s.close()
 
 
 def test_insert_and_get(store: MetadataStore) -> None:

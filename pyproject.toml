@@ -50,6 +50,9 @@ root = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-ra --cov=loose_feeds --cov-report=term-missing --cov-fail-under=80"
+# Promote ResourceWarning to error so leaked sqlite/lance/file handles fail
+# loudly instead of surfacing as cryptic GC-time warnings during collection.
+filterwarnings = ["error::ResourceWarning"]
 
 [tool.coverage.run]
 source = ["src/loose_feeds"]

@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,12 @@ from loose_feeds.store.sqlite import MetadataStore
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> MetadataStore:
-    return MetadataStore(tmp_path / "m.db")
+def store(tmp_path: Path) -> Iterator[MetadataStore]:
+    s = MetadataStore(tmp_path / "m.db")
+    try:
+        yield s
+    finally:
+        s.close()
 
 
 def _seed(store: MetadataStore, status: str, aid: str = "a" * 32) -> str:

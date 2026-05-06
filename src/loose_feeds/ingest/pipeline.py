@@ -1,3 +1,4 @@
+import enum
 import hashlib
 import logging
 import sqlite3
@@ -10,7 +11,7 @@ from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.embed.base import Embedder
 from loose_feeds.ingest.extract import fetch_and_extract
-from loose_feeds.ingest.rss import fetch_feed
+from loose_feeds.ingest.rss import FeedEntry, fetch_feed
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import VectorStore
 
@@ -30,6 +31,22 @@ class IngestReport:
     failed: int
 
 
+class _Outcome(enum.Enum):
+    NEW = enum.auto()
+    DUPLICATE = enum.auto()
+    FAILED = enum.auto()
+
+
+@dataclass
+class _Context:
+    """Bundle of dependencies threaded through the per-entry pipeline."""
+
+    meta: MetadataStore
+    vector: VectorStore
+    embedder: Embedder
+    http_client: httpx.AsyncClient
+
+
 async def run_ingest(
     meta: MetadataStore,
     vector: VectorStore,
@@ -42,97 +59,136 @@ async def run_ingest(
     extract -> embed -> persist (status="pending"). Re-ingest of the same
     canonical URL is a no-op (REQ-002).
     """
-    fetched = 0
-    new_count = 0
-    dup = 0
-    failed = 0
-
     owns_http = http_client is None
     if http_client is None:
         http_client = httpx.AsyncClient(timeout=30.0)
+    ctx = _Context(meta=meta, vector=vector, embedder=embedder, http_client=http_client)
 
+    fetched = 0
+    counts = dict.fromkeys(_Outcome, 0)
     try:
         for site in sites:
             entries = await fetch_feed(site, meta, client=http_client)
             fetched += len(entries)
             for entry in entries:
-                canon = canonicalize(entry.url)
-                if meta.get_by_canonical_url(canon) is not None:
-                    dup += 1
-                    continue
-                try:
-                    text = await fetch_and_extract(
-                        entry.url,
-                        client=http_client,
-                        fallback_title=entry.title,
-                        fallback_summary=entry.summary,
-                    )
-                except Exception:  # noqa: BLE001 — never let one entry kill the loop
-                    logger.exception("extract failed for %s", entry.url)
-                    failed += 1
-                    continue
-
-                if not text.strip():
-                    # Both extraction and feed metadata were empty. Embedding the
-                    # canonical URL alone yields a meaningless vector that would
-                    # pollute similarity search and history centroids, so drop
-                    # the entry rather than persist a junk vector.
-                    logger.warning("no embeddable text for %s; skipping", entry.url)
-                    failed += 1
-                    continue
-
-                try:
-                    [vec] = embedder.embed([text])
-                except Exception:  # noqa: BLE001
-                    logger.exception("embed failed for %s", entry.url)
-                    failed += 1
-                    continue
-
-                aid = article_id_for(canon)
-                # `or` would fall through when published_at == 0 (epoch); use
-                # explicit None check so a legitimate UTC-0 timestamp survives.
-                fetched_at = (
-                    entry.published_at if entry.published_at is not None else int(time.time())
-                )
-                try:
-                    meta.insert_article(
-                        id=aid,
-                        canonical_url=canon,
-                        status="pending",
-                        source_id=site.id,
-                        title=entry.title,
-                        content=text,
-                        fetched_at=fetched_at,
-                        summary=entry.summary,
-                    )
-                except sqlite3.IntegrityError:
-                    # Concurrent ingest landed the same canonical URL first.
-                    # Any other sqlite error (NOT NULL, disk full, schema)
-                    # propagates as `failed` so it does not silently masquerade
-                    # as a duplicate.
-                    logger.info("duplicate insert for %s", entry.url)
-                    dup += 1
-                    continue
-                except sqlite3.Error:
-                    logger.exception("insert failed for %s", entry.url)
-                    failed += 1
-                    continue
-
-                try:
-                    vector.upsert(aid, vec, fetched_at)
-                except Exception:  # noqa: BLE001
-                    logger.exception("vector upsert failed for %s", entry.url)
-                    failed += 1
-                    continue
-
-                new_count += 1
+                outcome = await _process_entry(ctx, site, entry)
+                counts[outcome] += 1
     finally:
         if owns_http:
             await http_client.aclose()
 
     return IngestReport(
         fetched_entries=fetched,
-        new_articles=new_count,
-        skipped_duplicates=dup,
-        failed=failed,
+        new_articles=counts[_Outcome.NEW],
+        skipped_duplicates=counts[_Outcome.DUPLICATE],
+        failed=counts[_Outcome.FAILED],
     )
+
+
+async def _process_entry(
+    ctx: _Context,
+    site: SiteConfig,
+    entry: FeedEntry,
+) -> _Outcome:
+    """Dedupe, extract, embed, and persist a single feed entry.
+
+    Each helper either returns a result or raises; this function owns the
+    failure-handling policy so `run_ingest` stays a clean orchestration loop.
+    """
+    canon = canonicalize(entry.url)
+    if ctx.meta.get_by_canonical_url(canon) is not None:
+        return _Outcome.DUPLICATE
+
+    text = await _safe_extract(entry, ctx.http_client)
+    if text is None:
+        return _Outcome.FAILED
+    if not text.strip():
+        # Both extraction and feed metadata were empty. Embedding the canonical
+        # URL alone yields a meaningless vector that would pollute similarity
+        # search and history centroids, so drop the entry.
+        logger.warning("no embeddable text for %s; skipping", entry.url)
+        return _Outcome.FAILED
+
+    vec = _safe_embed(ctx.embedder, text, entry.url)
+    if vec is None:
+        return _Outcome.FAILED
+
+    aid = article_id_for(canon)
+    fetched_at = entry.published_at if entry.published_at is not None else int(time.time())
+
+    insert_outcome = _safe_insert(ctx.meta, aid, canon, site, entry, text, fetched_at)
+    if insert_outcome is not _Outcome.NEW:
+        return insert_outcome
+
+    if not _safe_vector_upsert(ctx.vector, aid, vec, fetched_at, entry.url):
+        return _Outcome.FAILED
+    return _Outcome.NEW
+
+
+async def _safe_extract(entry: FeedEntry, client: httpx.AsyncClient) -> str | None:
+    try:
+        return await fetch_and_extract(
+            entry.url,
+            client=client,
+            fallback_title=entry.title,
+            fallback_summary=entry.summary,
+        )
+    except Exception:  # noqa: BLE001 — never let one entry kill the loop
+        logger.exception("extract failed for %s", entry.url)
+        return None
+
+
+def _safe_embed(embedder: Embedder, text: str, url: str) -> list[float] | None:
+    try:
+        [vec] = embedder.embed([text])
+    except Exception:  # noqa: BLE001
+        logger.exception("embed failed for %s", url)
+        return None
+    return vec
+
+
+def _safe_insert(
+    meta: MetadataStore,
+    aid: str,
+    canon: str,
+    site: SiteConfig,
+    entry: FeedEntry,
+    text: str,
+    fetched_at: int,
+) -> _Outcome:
+    try:
+        meta.insert_article(
+            id=aid,
+            canonical_url=canon,
+            status="pending",
+            source_id=site.id,
+            title=entry.title,
+            content=text,
+            fetched_at=fetched_at,
+            summary=entry.summary,
+        )
+    except sqlite3.IntegrityError:
+        # Concurrent ingest landed the same canonical URL first. Any other
+        # sqlite error (NOT NULL, disk full, schema) is reported as `failed`
+        # so it does not silently masquerade as a duplicate.
+        logger.info("duplicate insert for %s", entry.url)
+        return _Outcome.DUPLICATE
+    except sqlite3.Error:
+        logger.exception("insert failed for %s", entry.url)
+        return _Outcome.FAILED
+    return _Outcome.NEW
+
+
+def _safe_vector_upsert(
+    vector: VectorStore,
+    aid: str,
+    vec: list[float],
+    fetched_at: int,
+    url: str,
+) -> bool:
+    try:
+        vector.upsert(aid, vec, fetched_at)
+    except Exception:  # noqa: BLE001
+        logger.exception("vector upsert failed for %s", url)
+        return False
+    return True

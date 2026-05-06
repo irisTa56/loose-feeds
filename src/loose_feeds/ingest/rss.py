@@ -7,7 +7,7 @@ import feedparser
 import httpx
 
 from loose_feeds.config.sites import SiteConfig
-from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.sqlite import FeedState, MetadataStore
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +22,9 @@ class FeedEntry:
 
 
 def _entry_published_at(entry: object) -> int | None:
-    # feedparser returns *_parsed as UTC time.struct_time. time.mktime()
-    # would interpret them as local time and shift the value by the host
-    # TZ offset, so use calendar.timegm to keep the UTC contract.
+    # feedparser returns *_parsed as UTC time.struct_time. time.mktime() would
+    # interpret them as local time and shift by the host TZ offset, so use
+    # calendar.timegm to keep the UTC contract.
     for key in ("published_parsed", "updated_parsed"):
         v = getattr(entry, key, None)
         if v:
@@ -33,6 +33,33 @@ def _entry_published_at(entry: object) -> int | None:
             except (TypeError, ValueError, OverflowError):
                 continue
     return None
+
+
+def _conditional_headers(state: FeedState | None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if state and state.etag:
+        headers["If-None-Match"] = state.etag
+    if state and state.last_modified:
+        headers["If-Modified-Since"] = state.last_modified
+    return headers
+
+
+def _parsed_to_entries(parsed: object, site_id: str) -> list[FeedEntry]:
+    out: list[FeedEntry] = []
+    for entry in getattr(parsed, "entries", []):
+        link = getattr(entry, "link", None)
+        if not link:
+            continue
+        out.append(
+            FeedEntry(
+                site_id=site_id,
+                url=str(link),
+                title=getattr(entry, "title", None) or None,
+                summary=getattr(entry, "summary", None) or None,
+                published_at=_entry_published_at(entry),
+            )
+        )
+    return out
 
 
 async def fetch_feed(
@@ -50,14 +77,12 @@ async def fetch_feed(
     ETag.
     """
     state = store.get_feed_state(site.id)
-    headers: dict[str, str] = {}
-    if state and state.etag:
-        headers["If-None-Match"] = state.etag
-    if state and state.last_modified:
-        headers["If-Modified-Since"] = state.last_modified
-
     try:
-        resp = await client.get(site.feed_url, headers=headers, follow_redirects=True)
+        resp = await client.get(
+            site.feed_url,
+            headers=_conditional_headers(state),
+            follow_redirects=True,
+        )
     except httpx.HTTPError as exc:
         logger.error("feed fetch failed for %s: %s", site.id, exc)
         return []
@@ -77,9 +102,7 @@ async def fetch_feed(
         return []
 
     parsed = feedparser.parse(resp.content)
-    if getattr(parsed, "bozo", False) and not parsed.entries:
-        # Malformed feed with no recoverable entries. Do not advance ETag /
-        # Last-Modified so the next run re-fetches the body unconditionally.
+    if getattr(parsed, "bozo", False) and not getattr(parsed, "entries", []):
         logger.error(
             "feed parse failed for %s: %s",
             site.id,
@@ -93,19 +116,4 @@ async def fetch_feed(
         last_modified=resp.headers.get("Last-Modified"),
         last_fetched_at=now,
     )
-
-    out: list[FeedEntry] = []
-    for entry in parsed.entries:
-        link = getattr(entry, "link", None)
-        if not link:
-            continue
-        out.append(
-            FeedEntry(
-                site_id=site.id,
-                url=str(link),
-                title=getattr(entry, "title", None) or None,
-                summary=getattr(entry, "summary", None) or None,
-                published_at=_entry_published_at(entry),
-            )
-        )
-    return out
+    return _parsed_to_entries(parsed, site.id)

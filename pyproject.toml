@@ -20,6 +20,9 @@ dependencies = [
     "jinja2",
 ]
 
+[project.scripts]
+loose-feeds-mcp = "loose_feeds.mcp.server:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

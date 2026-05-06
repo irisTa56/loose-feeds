@@ -153,14 +153,35 @@ class MetadataStore:
         row = cur.fetchone()
         return _row_to_article(row) if row else None
 
-    def list_by_status(self, status: str, limit: int | None = None) -> list[Article]:
-        sql = "SELECT * FROM articles WHERE status = ? ORDER BY created_at ASC, id ASC"
-        params: tuple[Any, ...] = (status,)
+    def list_by_status(
+        self,
+        status: str,
+        limit: int | None = None,
+        *,
+        since: int | None = None,
+    ) -> list[Article]:
+        """List articles with the given status, ordered by ingest order.
+
+        `since`, if provided, is interpreted as an inclusive lower bound on
+        `created_at` (epoch seconds, the same unit used everywhere else in
+        this store). Rows with `created_at >= since` are returned.
+        """
+        sql = "SELECT * FROM articles WHERE status = ?"
+        params: list[Any] = [status]
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY created_at ASC, id ASC"
         if limit is not None:
             sql += " LIMIT ?"
-            params = (status, limit)
+            params.append(limit)
         cur = self._conn.execute(sql, params)
         return [_row_to_article(r) for r in cur.fetchall()]
+
+    def count_by_status(self, status: str) -> int:
+        cur = self._conn.execute("SELECT COUNT(*) AS n FROM articles WHERE status = ?", (status,))
+        row = cur.fetchone()
+        return int(row["n"]) if row else 0
 
     def transition_status(
         self,

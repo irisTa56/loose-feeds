@@ -5,16 +5,9 @@ from typing import Protocol
 import lancedb
 import pyarrow as pa
 
+from loose_feeds.domain.ids import validate_article_id
+
 TABLE_NAME = "articles"
-
-# PAT-004: article id is the first 32 hex chars of SHA-256(canonical_url). Validate
-# at the boundary so id strings cannot leak into LanceDB filter expressions as SQL.
-_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
-
-
-def _validate_id(id: str) -> None:
-    if len(id) != 32 or not all(c in _HEX_CHARS for c in id):
-        raise ValueError(f"invalid article id (expected 32 lowercase hex chars): {id!r}")
 
 
 class VectorStore(Protocol):
@@ -51,7 +44,7 @@ class LanceVectorStore:
         pass
 
     def upsert(self, id: str, vector: Sequence[float], fetched_at: int) -> None:
-        _validate_id(id)
+        validate_article_id(id)
         if len(vector) != self.dim:
             raise ValueError(f"vector dim {len(vector)} != expected {self.dim}")
         record = {"id": id, "vector": list(vector), "fetched_at": int(fetched_at)}
@@ -69,7 +62,7 @@ class LanceVectorStore:
         return [(r["id"], float(r["_distance"])) for r in rows]
 
     def delete(self, id: str) -> None:
-        _validate_id(id)
+        validate_article_id(id)
         # id is now guaranteed to be lowercase hex; safe to interpolate.
         self._table.delete(f"id = '{id}'")
 

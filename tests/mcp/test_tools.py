@@ -1,0 +1,181 @@
+import time
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+from fastmcp import FastMCP
+
+from loose_feeds.domain.components import Components
+from loose_feeds.ingest.pipeline import article_id_for
+from loose_feeds.mcp.server import build_mcp_server, list_pending_articles_impl
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests.conftest import FakeEmbedder
+
+HTML_BODY = (
+    "<!doctype html><html><body><article><h1>Stacked</h1>"
+    "<p>plenty of stack body content for trafilatura to extract here</p>"
+    "</article></body></html>"
+)
+
+
+def _stack_transport() -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=HTML_BODY, headers={"Content-Type": "text/html"})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def components(tmp_path: Path) -> Iterator[Components]:
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=_stack_transport())
+    try:
+        yield Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client)
+    finally:
+        meta.close()
+        vector.close()
+
+
+@pytest.fixture
+async def server_and_components(
+    components: Components,
+) -> AsyncIterator[tuple[FastMCP, Components]]:
+    mcp = build_mcp_server(components)
+    try:
+        yield mcp, components
+    finally:
+        await components.http_client.aclose()
+
+
+def _seed_pending(components: Components, url: str, text: str = "body content") -> str:
+    aid = article_id_for(url)
+    [vec] = components.embedder.embed([text])
+    components.meta.insert_article(
+        id=aid,
+        canonical_url=url,
+        status="pending",
+        title="t",
+        content=text,
+        fetched_at=int(time.time()),
+    )
+    components.vector.upsert(aid, vec, int(time.time()))
+    return aid
+
+
+async def test_list_pending_articles_returns_envelope(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, components = server_and_components
+    _seed_pending(components, "https://example.com/x")
+    components.meta.insert_article(
+        id="b" * 32, canonical_url="https://example.com/r", status="recommended"
+    )
+    result = await mcp.call_tool("list_pending_articles", {})
+    payload = result.structured_content
+    assert payload is not None
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["status"] == "pending"
+    assert payload["current_recommended_count"] == 1
+
+
+async def test_list_pending_articles_schema_rejects_unsupported_strategy(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """Pydantic's `Literal["none"]` check rejects out-of-spec values at the
+    schema layer before the tool body runs. This is the path real MCP clients
+    will hit."""
+    mcp, _ = server_and_components
+    with pytest.raises(Exception, match="vector_topk"):  # noqa: B017,PT011
+        await mcp.call_tool("list_pending_articles", {"prefilter_strategy": "vector_topk"})
+
+
+def test_list_pending_articles_runtime_guard_rejects_unsupported_strategy(
+    components: Components,
+) -> None:
+    """If a client somehow bypasses schema validation, the in-body guard
+    must still reject it. Calling the impl directly skips Pydantic so we can
+    actually exercise that branch."""
+    with pytest.raises(ValueError, match="vector_topk"):
+        list_pending_articles_impl(components, prefilter_strategy="vector_topk")  # type: ignore[arg-type]
+
+
+async def test_mark_recommended_transitions_state(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/m")
+    await mcp.call_tool("mark_recommended", {"id": aid, "summary": "s", "reason": "r"})
+    art = components.meta.get_article(aid)
+    assert art is not None
+    assert art.status == "recommended"
+
+
+async def test_mark_recommended_rejects_invalid_id(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, _ = server_and_components
+    with pytest.raises(Exception, match="invalid article id"):  # noqa: B017,PT011
+        await mcp.call_tool("mark_recommended", {"id": "not-hex", "summary": "s", "reason": "r"})
+
+
+async def test_mark_rejected_transitions_state(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/r")
+    await mcp.call_tool("mark_rejected", {"id": aid, "reason": "noise"})
+    art = components.meta.get_article(aid)
+    assert art is not None
+    assert art.status == "rejected"
+
+
+async def test_get_article_content_returns_body(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/g", text="hello body")
+    result = await mcp.call_tool("get_article_content", {"id": aid})
+    payload = result.structured_content
+    assert payload is not None
+    assert payload["content"] == "hello body"
+
+
+async def test_search_articles_filters_by_status(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, components = server_and_components
+    _seed_pending(components, "https://example.com/s1", text="alpha bravo")
+    components.meta.insert_article(
+        id="c" * 32, canonical_url="https://example.com/s2", status="recommended"
+    )
+    [vec] = components.embedder.embed(["alpha bravo charlie"])
+    components.vector.upsert("c" * 32, vec, int(time.time()))
+
+    result = await mcp.call_tool(
+        "search_articles", {"query": "alpha bravo", "status_filter": "recommended"}
+    )
+    # FastMCP wraps non-dict structured returns under {"result": [...]} per
+    # its output-schema convention. Pin the exact shape so an upgrade that
+    # changes the wrapping fails loudly instead of silently passing an
+    # unwrap-or-fallback test.
+    assert result.structured_content is not None
+    items = result.structured_content["result"]
+    assert isinstance(items, list)
+    assert len(items) == 1
+    assert items[0]["status"] == "recommended"
+
+
+async def test_stack_url_creates_stocked(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, components = server_and_components
+    result = await mcp.call_tool("stack_url", {"url": "https://example.com/stacked"})
+    payload = result.structured_content
+    assert payload is not None
+    assert payload["created"] is True
+    art = components.meta.get_article(payload["id"])
+    assert art is not None
+    assert art.status == "stocked"

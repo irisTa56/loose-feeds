@@ -1,4 +1,15 @@
-import asyncio
+"""Scheduler tests.
+
+All tests here are `async def` even when they exercise only sync entry
+points (`IngestScheduler.__init__` / `.start()` / `.shutdown()`).
+Production always constructs the scheduler inside the FastAPI lifespan (an
+async context); the `AsyncIOScheduler` underneath calls
+`asyncio.get_event_loop()` eagerly and silently leaks the loop when no
+running loop exists. Running each test under pytest-asyncio's per-test
+loop matches the production calling pattern and avoids the ResourceWarning
+chain (socketpair + unclosed event loop).
+"""
+
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -36,7 +47,7 @@ async def test_make_ingest_job_skips_when_no_sites(
     assert meta.list_by_status("pending") == []
 
 
-def test_scheduler_start_and_shutdown(
+async def test_scheduler_start_and_shutdown(
     stores: tuple[MetadataStore, LanceVectorStore], tmp_path: Path
 ) -> None:
     meta, vec = stores
@@ -45,21 +56,17 @@ def test_scheduler_start_and_shutdown(
         ingest_interval_sec=3600,
         sites_toml_path=tmp_path / "missing.toml",
     )
-
-    async def run() -> None:
-        sched = IngestScheduler(settings, meta, vec, FakeEmbedder())
-        sched.start()
-        try:
-            assert sched._scheduler.get_job("ingest") is not None
-        finally:
-            sched.shutdown()
-            # second shutdown is a no-op
-            sched.shutdown()
-
-    asyncio.run(run())
+    sched = IngestScheduler(settings, meta, vec, FakeEmbedder())
+    sched.start()
+    try:
+        assert sched._scheduler.get_job("ingest") is not None
+    finally:
+        sched.shutdown()
+        # second shutdown is a no-op
+        sched.shutdown()
 
 
-def test_scheduler_disabled_does_not_start(
+async def test_scheduler_disabled_does_not_start(
     stores: tuple[MetadataStore, LanceVectorStore], tmp_path: Path
 ) -> None:
     meta, vec = stores

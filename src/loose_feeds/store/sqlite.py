@@ -178,6 +178,25 @@ class MetadataStore:
         cur = self._conn.execute(sql, params)
         return [_row_to_article(r) for r in cur.fetchall()]
 
+    def list_orphan_pending(self, limit: int | None = None) -> list[Article]:
+        """Articles in `pending` whose body never landed.
+
+        Indicates a previous ingest crashed between metadata insert and
+        content write. Schema knowledge stays here so RISK-007 migrations
+        do not leave a stale query in `__main__.py`.
+        """
+        sql = (
+            "SELECT * FROM articles "
+            "WHERE status = 'pending' AND (content IS NULL OR content = '') "
+            "ORDER BY created_at ASC, id ASC"
+        )
+        params: list[Any] = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        cur = self._conn.execute(sql, params)
+        return [_row_to_article(r) for r in cur.fetchall()]
+
     def count_by_status(self, status: str) -> int:
         cur = self._conn.execute("SELECT COUNT(*) AS n FROM articles WHERE status = ?", (status,))
         row = cur.fetchone()

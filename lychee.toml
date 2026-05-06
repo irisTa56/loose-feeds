@@ -1,3 +1,7 @@
 # Skip Jinja2 templates: hrefs are runtime expressions like
 # `{{ a.canonical_url }}` that lychee resolves as nonexistent local files.
 exclude_path = ["src/loose_feeds/web/templates"]
+
+# Loopback URLs documented in README / operations.md are reachable only when
+# the dev server is running; lychee should not try to fetch them.
+exclude = ["^http://127\\.0\\.0\\.1[:/]", "^http://localhost[:/]"]

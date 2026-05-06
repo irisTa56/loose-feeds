@@ -12,6 +12,7 @@ from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.embed.base import build_embedder
 from loose_feeds.scheduler.runner import IngestScheduler
+from loose_feeds.startup import run_startup_checks
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 
@@ -67,13 +68,27 @@ def create_app(
 
     owns_components = state is None
     if state is None:
+        # Resolve settings exactly once. The previous shape evaluated
+        # `settings or AppSettings()` twice and could bind two distinct
+        # instances to `state.settings` and `_build_default_components` —
+        # harmless today but a foot-gun once any non-deterministic field
+        # (e.g. a generated id, a randomized port) lands in AppSettings.
+        # Use `is None` rather than truthiness so a future falsy override
+        # (custom __bool__, all-default Pydantic model) cannot silently
+        # cause `AppSettings()` to be re-instantiated.
+        resolved = settings if settings is not None else AppSettings()
         state = AppState(
-            settings=settings or AppSettings(),
-            components=_build_default_components(settings or AppSettings()),
+            settings=resolved,
+            components=_build_default_components(resolved),
         )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Run startup checks inside the lifespan so the finally below
+        # closes meta / vector / http_client even if a check raises (the
+        # checks themselves swallow exceptions per REQ-010, but defense
+        # in depth is cheap here).
+        run_startup_checks(state.settings, state.components.meta)
         scheduler: IngestScheduler | None = None
         if state.settings.scheduler_enabled:
             scheduler = IngestScheduler(

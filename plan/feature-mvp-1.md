@@ -4,13 +4,13 @@ version: 1.2
 date_created: 2026-05-06
 last_updated: 2026-05-06
 owner: irisTa56
-status: 'In Progress'
+status: 'Completed'
 tags: [feature, mvp, setup, architecture]
 ---
 
 # Introduction
 
-![Status: In Progress](https://img.shields.io/badge/status-In_Progress-yellow)
+![Status: Completed](https://img.shields.io/badge/status-Completed-brightgreen)
 
 This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope:
 
@@ -155,12 +155,12 @@ Completion criterion: `mise run pre-commit` succeeds.
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-041 | Implement a `uvicorn.run(...)`-based server entry in `src/loose_feeds/__main__.py`. Register `loose-feeds = "loose_feeds.__main__:main"` in `pyproject.toml` `[project.scripts]` | | |
-| TASK-042 | Place a launchd plist template at `scripts/loose-feeds.plist.template`. Make `Label` a `{{LABEL}}` placeholder; `scripts/install_launchd.sh` substitutes via the `LOOSE_FEEDS_LABEL` env var (default `local.loose-feeds`). RunAtLoad=true, KeepAlive=true; StandardOutPath / StandardErrorPath point at the log directory; ProgramArguments is the equivalent of `uv run loose-feeds`. `install_launchd.sh` installs to `~/Library/LaunchAgents/` and runs `launchctl load` | | |
-| TASK-043 | Add startup crash recovery to `src/loose_feeds/__main__.py`: scan `pending` rows in `MetadataStore` whose body is missing and emit a startup-log warning. A missing `sites.toml` is warning-only (REQ-010) | | |
-| TASK-044 | Unit tests for TASK-043 in `tests/test_startup.py`: `create_app()` completes without exceptions when `sites.toml` is missing, and a warning appears in the startup log | | |
-| TASK-045 | Update [`README.md`](../README.md): setup steps (`mise install`, `uv sync`, `mise run pre-commit`), local startup (`uv run loose-feeds`), launchd registration, and MCP stdio client integration (`uv run loose-feeds-mcp`) | | |
-| TASK-046 | Create `docs/operations.md`: log paths, data-directory layout, rebuild procedure, troubleshooting (e.g., how to inspect `sites.toml` parse errors) | | |
+| TASK-041 | Implement a `uvicorn.run(...)`-based server entry in `src/loose_feeds/__main__.py`. Register `loose-feeds = "loose_feeds.__main__:main"` in `pyproject.toml` `[project.scripts]` | ✅ | 2026-05-06 |
+| TASK-042 | Place a launchd plist template at `scripts/loose-feeds.plist.template`. Make `Label` a `{{LABEL}}` placeholder; `scripts/install_launchd.sh` substitutes via the `LOOSE_FEEDS_LABEL` env var (default `local.loose-feeds`). RunAtLoad=true, KeepAlive=true; StandardOutPath / StandardErrorPath point at the log directory; ProgramArguments is the equivalent of `uv run loose-feeds`. `install_launchd.sh` installs to `~/Library/LaunchAgents/` and runs `launchctl load` | ✅ | 2026-05-06 |
+| TASK-043 | Add startup crash recovery to `src/loose_feeds/__main__.py`: scan `pending` rows in `MetadataStore` whose body is missing and emit a startup-log warning. A missing `sites.toml` is warning-only (REQ-010) | ✅ | 2026-05-06 |
+| TASK-044 | Unit tests for TASK-043 in `tests/test_startup.py`: `create_app()` completes without exceptions when `sites.toml` is missing, and a warning appears in the startup log | ✅ | 2026-05-06 |
+| TASK-045 | Update [`README.md`](../README.md): setup steps (`mise install`, `uv sync`, `mise run pre-commit`), local startup (`uv run loose-feeds`), launchd registration, and MCP stdio client integration (`uv run loose-feeds-mcp`) | ✅ | 2026-05-06 |
+| TASK-046 | Create `docs/operations.md`: log paths, data-directory layout, rebuild procedure, troubleshooting (e.g., how to inspect `sites.toml` parse errors) | ✅ | 2026-05-06 |
 
 Completion criterion: `mise run pre-commit` succeeds. MVP acceptance: 1) Adding any RSS feed to `sites.toml` triggers ingest; 2) `mark_recommended` via MCP is reflected in the UI; 3) The three UI actions transition state correctly; 4) `POST /api/stack` lands a URL directly in `stocked`; 5) launchd keeps the service resident and auto-recovers after re-login.
 

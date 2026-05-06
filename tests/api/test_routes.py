@@ -152,3 +152,71 @@ async def test_jobs_ingest_returns_started(client: httpx.AsyncClient) -> None:
     resp = await client.post("/api/jobs/ingest")
     assert resp.status_code == 200
     assert resp.json() == {"started": True}
+
+
+async def test_transition_stale_state_returns_409(
+    client: httpx.AsyncClient,
+    app_state: AppState,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`StaleStateError` from the store layer must be mapped to HTTP 409.
+
+    Scope: this is a pure mapping test. The "real" race that *produces*
+    StaleStateError lives in `MetadataStore.transition_status`'s guarded
+    UPDATE and is exercised in `tests/store/test_sqlite.py`. Here we just
+    raise it at the boundary and pin the HTTP code.
+    """
+    from loose_feeds.store.sqlite import StaleStateError
+
+    aid = "f" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/stale", status="recommended"
+    )
+
+    def fake(*args: object, **kwargs: object) -> None:
+        raise StaleStateError("simulated concurrent transition")
+
+    monkeypatch.setattr(app_state.components.meta, "transition_status", fake)
+
+    resp = await client.post(f"/api/articles/{aid}/status", json={"to": "read", "actor": "user"})
+    assert resp.status_code == 409
+
+
+async def test_stack_returns_502_on_stack_error(tmp_path: Path) -> None:
+    """A StackError (e.g. fetch failure) must surface as HTTP 502.
+
+    Builds a self-contained AppState with a transport that refuses
+    connections — does NOT mutate the shared `app_state` / `client`
+    fixtures, since the fixture owns its http_client's lifetime and a
+    cross-test swap would be fragile.
+    """
+
+    def boom(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("dead")
+
+    settings = AppSettings(
+        data_dir=tmp_path,
+        sites_toml_path=tmp_path / "sites.toml",
+        scheduler_enabled=False,
+    )
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    failing_client = httpx.AsyncClient(transport=httpx.MockTransport(boom))
+    state = AppState(
+        settings=settings,
+        components=Components(
+            meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=failing_client
+        ),
+    )
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/api/stack", json={"url": "https://example.com/dead"})
+    finally:
+        await failing_client.aclose()
+        meta.close()
+        vector.close()
+
+    assert resp.status_code == 502
+    assert "fetch failed" in resp.json()["detail"]

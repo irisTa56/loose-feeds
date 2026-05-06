@@ -5,6 +5,8 @@ from pathlib import Path
 import httpx
 import pytest
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import ValidationError
 
 from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import article_id_for
@@ -88,7 +90,7 @@ async def test_list_pending_articles_schema_rejects_unsupported_strategy(
     schema layer before the tool body runs. This is the path real MCP clients
     will hit."""
     mcp, _ = server_and_components
-    with pytest.raises(Exception, match="vector_topk"):  # noqa: B017,PT011
+    with pytest.raises(ValidationError, match="vector_topk"):
         await mcp.call_tool("list_pending_articles", {"prefilter_strategy": "vector_topk"})
 
 
@@ -117,7 +119,7 @@ async def test_mark_recommended_rejects_invalid_id(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:
     mcp, _ = server_and_components
-    with pytest.raises(Exception, match="invalid article id"):  # noqa: B017,PT011
+    with pytest.raises(ToolError, match="invalid article id"):
         await mcp.call_tool("mark_recommended", {"id": "not-hex", "summary": "s", "reason": "r"})
 
 
@@ -179,3 +181,103 @@ async def test_stack_url_creates_stocked(
     art = components.meta.get_article(payload["id"])
     assert art is not None
     assert art.status == "stocked"
+
+
+# --- Error-mapping coverage ------------------------------------------------
+#
+# Every MCP tool maps domain exceptions to ValueError so FastMCP returns a
+# clean error to the client. Without these tests the mappings can drift (e.g.
+# a refactor swapping `ArticleNotFoundError` for a different exception type)
+# without any signal — the happy-path tests above would still pass.
+
+
+async def test_get_article_content_unknown_id_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, _ = server_and_components
+    with pytest.raises(ToolError, match="not found"):
+        await mcp.call_tool("get_article_content", {"id": "a" * 32})
+
+
+async def test_mark_recommended_unknown_id_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, _ = server_and_components
+    with pytest.raises(ToolError, match="not found"):
+        await mcp.call_tool(
+            "mark_recommended",
+            {"id": "a" * 32, "summary": "s", "reason": "r"},
+        )
+
+
+async def test_mark_recommended_illegal_transition_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """Already-rejected articles cannot be re-recommended (state machine)."""
+    mcp, components = server_and_components
+    aid = "b" * 32
+    components.meta.insert_article(id=aid, canonical_url="https://example.com/b", status="rejected")
+    with pytest.raises(ToolError, match="illegal transition"):
+        await mcp.call_tool(
+            "mark_recommended",
+            {"id": aid, "summary": "s", "reason": "r"},
+        )
+
+
+async def test_mark_rejected_unknown_id_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, _ = server_and_components
+    with pytest.raises(ToolError, match="not found"):
+        await mcp.call_tool("mark_rejected", {"id": "a" * 32, "reason": "r"})
+
+
+async def test_mark_rejected_invalid_id_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    mcp, _ = server_and_components
+    with pytest.raises(ToolError, match="invalid article id"):
+        await mcp.call_tool("mark_rejected", {"id": "not-hex", "reason": "r"})
+
+
+async def test_get_user_history_returns_only_matching_status(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """`get_user_history` was previously uncovered end-to-end."""
+    mcp, components = server_and_components
+    aid_p = _seed_pending(components, "https://example.com/h-p")
+    components.meta.insert_article(
+        id="d" * 32, canonical_url="https://example.com/h-r", status="recommended"
+    )
+    result = await mcp.call_tool("get_user_history", {"status": "pending"})
+    assert result.structured_content is not None
+    items = result.structured_content["result"]
+    assert isinstance(items, list)
+    assert [i["id"] for i in items] == [aid_p]
+
+
+async def test_stack_url_propagates_stack_error(tmp_path: Path) -> None:
+    """A failing fetch must surface as a tool error with `fetch failed`.
+
+    Builds a self-contained `Components` with a refusing transport — does
+    NOT mutate `server_and_components`, since the shared fixture owns its
+    http_client and a cross-test swap is fragile.
+    """
+
+    def boom(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("nope")
+
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(boom))
+    components = Components(
+        meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
+    )
+    try:
+        mcp = build_mcp_server(components)
+        with pytest.raises(ToolError, match="fetch failed"):
+            await mcp.call_tool("stack_url", {"url": "https://example.com/never"})
+    finally:
+        await http_client.aclose()
+        meta.close()
+        vector.close()

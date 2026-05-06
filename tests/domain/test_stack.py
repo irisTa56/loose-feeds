@@ -1,0 +1,178 @@
+"""Failure paths and idempotency for `stack_url` (REQ-008, PAT-002).
+
+The happy path is exercised through the FastAPI route in `tests/api`; this
+suite focuses on the StackError branches and the concurrent-insert race so
+the user-visible 502 mapping has something to map from.
+"""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loose_feeds.domain.components import Components
+from loose_feeds.domain.stack import StackError, stack_url
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests.conftest import FakeEmbedder
+
+PAGE_HTML = (
+    "<!doctype html><html><body><article><h1>S</h1>"
+    "<p>real article body for stack test of decent length</p>"
+    "</article></body></html>"
+)
+
+
+def _ok_transport() -> httpx.MockTransport:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=PAGE_HTML, headers={"Content-Type": "text/html"})
+
+    return httpx.MockTransport(handler)
+
+
+def _fail_transport() -> httpx.MockTransport:
+    def handler(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route")
+
+    return httpx.MockTransport(handler)
+
+
+def _empty_transport() -> httpx.MockTransport:
+    def handler(_: httpx.Request) -> httpx.Response:
+        # Trafilatura extracts nothing from this and there is no fallback
+        # title/summary in the stack flow.
+        return httpx.Response(
+            200, text="<html><body></body></html>", headers={"Content-Type": "text/html"}
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _build_components(tmp_path: Path, transport: httpx.MockTransport) -> Components:
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=transport)
+    return Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client)
+
+
+@pytest.fixture
+def ok_components(tmp_path: Path) -> Iterator[Components]:
+    c = _build_components(tmp_path, _ok_transport())
+    try:
+        yield c
+    finally:
+        c.meta.close()
+        c.vector.close()
+
+
+async def test_stack_url_raises_when_fetch_fails(tmp_path: Path) -> None:
+    """Connect failure must surface as `fetch failed`, not `no extractable
+    content` — the stack flow opts into HTTPError propagation precisely so
+    users get an honest reason for a 502.
+    """
+    c = _build_components(tmp_path, _fail_transport())
+    try:
+        with pytest.raises(StackError, match="fetch failed"):
+            await stack_url("https://example.com/x", c)
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
+
+
+async def test_stack_url_raises_when_no_extractable_content(tmp_path: Path) -> None:
+    c = _build_components(tmp_path, _empty_transport())
+    try:
+        with pytest.raises(StackError, match="no extractable content"):
+            await stack_url("https://example.com/x", c)
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
+
+
+async def test_stack_url_raises_when_embedder_fails(tmp_path: Path) -> None:
+    class BadEmbedder:
+        dim = FakeEmbedder.dim
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("embedder offline")
+
+        def embed_query(self, texts: list[str]) -> list[list[float]]:
+            return self.embed(texts)
+
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=_ok_transport())
+    components = Components(
+        meta=meta, vector=vector, embedder=BadEmbedder(), http_client=http_client
+    )
+    try:
+        with pytest.raises(StackError, match="embed failed"):
+            await stack_url("https://example.com/x", components)
+    finally:
+        await http_client.aclose()
+        meta.close()
+        vector.close()
+
+
+async def test_stack_url_concurrent_insert_returns_existing_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Race: dedup-lookup misses, fetch+embed run, INSERT collides with a row
+    a parallel writer landed in the meantime — recovery must return the
+    winner's id from the *real* SQLite store, not raise.
+
+    We reproduce this against a real `MetadataStore` by:
+
+    1. Pre-seeding the winner row directly (it represents the parallel writer
+       who finished while our lookup was in flight).
+    2. Forcing `get_by_canonical_url` to return None **only on the first
+       call** (the dedup miss). The second call — the recovery path inside
+       the IntegrityError handler — runs unmodified against real SQLite and
+       must find the winner.
+    3. Letting real SQLite raise the real `sqlite3.IntegrityError` from the
+       UNIQUE constraint on `canonical_url`. No fake INSERT.
+
+    This way, if a future refactor changes the recovery strategy (e.g. swaps
+    the second lookup for an UPSERT or an id-based fetch) the test will fail
+    rather than pass for the wrong reason.
+    """
+    canon = "https://example.com/race"
+    winner_id = "f" * 32
+
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=_ok_transport())
+    components = Components(
+        meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
+    )
+    try:
+        # (1) Parallel writer's row already exists.
+        meta.insert_article(id=winner_id, canonical_url=canon, status="stocked", content="winner")
+
+        # (2) First dedup lookup misses; subsequent lookups hit real SQLite.
+        real_lookup = meta.get_by_canonical_url
+        calls = {"n": 0}
+
+        def first_call_misses(url: str):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None
+            return real_lookup(url)
+
+        monkeypatch.setattr(meta, "get_by_canonical_url", first_call_misses)
+
+        # (3) Real INSERT raises real IntegrityError; stack_url's recovery
+        #     path takes over.
+        result = await stack_url(canon, components)
+    finally:
+        await http_client.aclose()
+        meta.close()
+        vector.close()
+
+    assert result.created is False
+    assert result.article_id == winner_id
+    # Both the dedup-miss and the recovery lookup ran.
+    assert calls["n"] == 2

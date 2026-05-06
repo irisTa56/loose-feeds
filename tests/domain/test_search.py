@@ -59,3 +59,41 @@ async def test_search_filters_by_status(components: Components) -> None:
 
 async def test_search_returns_empty_for_zero_k(components: Components) -> None:
     assert search_articles("anything", components, k=0) == []
+
+
+async def test_search_skips_orphan_vector(components: Components) -> None:
+    """Vector hit pointing at a SQLite row that no longer exists is dropped.
+
+    The vector store and SQLite store can drift if a previous ingest crashed
+    between the two writes (RISK-007). Search must ignore such orphans rather
+    than raising or surfacing an empty/None article.
+    """
+    # Real article that should win.
+    _ingest(components, "https://example.com/real", "pending", "alpha bravo charlie")
+
+    # Orphan vector: write to Lance but NOT to SQLite.
+    orphan_id = "0" * 32
+    [vec] = components.embedder.embed(["alpha bravo charlie delta"])
+    components.vector.upsert(orphan_id, vec, int(time.time()))
+
+    hits = search_articles("alpha bravo", components, k=10)
+    assert orphan_id not in {h.id for h in hits}
+    # The real article still comes through.
+    assert any(h.canonical_url == "https://example.com/real" for h in hits)
+
+
+async def test_search_truncates_at_k(components: Components) -> None:
+    """The early-break-at-k branch fires when more candidates exist than k.
+
+    `k * 4` candidates are pulled from Lance; when all match the status
+    filter, the `len(hits) >= k` break must trigger.
+    """
+    for i in range(6):
+        _ingest(
+            components,
+            f"https://example.com/m{i}",
+            "pending",
+            f"alpha bravo charlie {i}",
+        )
+    hits = search_articles("alpha bravo", components, k=2)
+    assert len(hits) == 2

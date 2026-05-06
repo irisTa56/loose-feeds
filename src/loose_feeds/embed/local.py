@@ -31,7 +31,7 @@ class SentenceTransformersEmbedder:
             from sentence_transformers import SentenceTransformer
 
             model = SentenceTransformer(self.model_id)
-            raw_dim = model.get_sentence_embedding_dimension()
+            raw_dim = model.get_embedding_dimension()
             if raw_dim is None:
                 raise RuntimeError(f"failed to determine embedding dim for {self.model_id!r}")
             self._model = model

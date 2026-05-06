@@ -1,0 +1,98 @@
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loose_feeds.api.app import AppState, create_app
+from loose_feeds.config.settings import AppSettings
+from loose_feeds.domain.components import Components
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests.conftest import FakeEmbedder
+
+
+@pytest.fixture
+def app_state(tmp_path: Path) -> Iterator[AppState]:
+    settings = AppSettings(
+        data_dir=tmp_path,
+        sites_toml_path=tmp_path / "sites.toml",
+        scheduler_enabled=False,
+    )
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient()
+    components = Components(
+        meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
+    )
+    try:
+        yield AppState(settings=settings, components=components)
+    finally:
+        meta.close()
+        vector.close()
+
+
+@pytest.fixture
+async def client(app_state: AppState) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app(state=app_state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+    finally:
+        await app_state.components.http_client.aclose()
+
+
+async def test_index_renders_only_recommended(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    app_state.components.meta.insert_article(
+        id="a" * 32,
+        canonical_url="https://example.com/a",
+        status="pending",
+        title="Pending Title",
+    )
+    app_state.components.meta.insert_article(
+        id="b" * 32,
+        canonical_url="https://example.com/b",
+        status="recommended",
+        title="Rec Title",
+    )
+    resp = await client.get("/")
+    assert resp.status_code == 200
+    body = resp.text
+    assert "Rec Title" in body
+    assert "Pending Title" not in body
+    assert f"card-{'b' * 32}" in body
+
+
+async def test_action_transitions_state(client: httpx.AsyncClient, app_state: AppState) -> None:
+    aid = "c" * 32
+    app_state.components.meta.insert_article(
+        id=aid,
+        canonical_url="https://example.com/c",
+        status="recommended",
+        title="X",
+    )
+    resp = await client.post(f"/ui/articles/{aid}/read")
+    assert resp.status_code == 200
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None and art.status == "read"
+
+
+async def test_unknown_action_404(client: httpx.AsyncClient, app_state: AppState) -> None:
+    aid = "d" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/d", status="recommended"
+    )
+    resp = await client.post(f"/ui/articles/{aid}/explode")
+    assert resp.status_code == 404
+
+
+async def test_action_illegal_returns_409(client: httpx.AsyncClient, app_state: AppState) -> None:
+    aid = "e" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/e", status="pending"
+    )
+    resp = await client.post(f"/ui/articles/{aid}/read")
+    assert resp.status_code == 409

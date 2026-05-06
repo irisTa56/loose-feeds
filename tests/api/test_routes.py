@@ -1,0 +1,154 @@
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loose_feeds.api.app import AppState, create_app
+from loose_feeds.config.settings import AppSettings
+from loose_feeds.domain.components import Components
+from loose_feeds.domain.url import canonicalize
+from loose_feeds.ingest.pipeline import article_id_for
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests.conftest import FakeEmbedder
+
+HTML_BODY = (
+    "<!doctype html><html><body><article><h1>Hello</h1>"
+    "<p>some real article body content here that trafilatura can extract</p>"
+    "</article></body></html>"
+)
+
+
+def _stack_transport() -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=HTML_BODY, headers={"Content-Type": "text/html"})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def app_state(tmp_path: Path) -> Iterator[AppState]:
+    """Build an AppState whose resources the fixture owns end-to-end.
+
+    create_app sees `state` and so its lifespan does NOT close these resources;
+    the fixture's teardown is the single owner. This keeps construction and
+    destruction symmetrical and avoids cross-test interference.
+    """
+    settings = AppSettings(
+        data_dir=tmp_path,
+        sites_toml_path=tmp_path / "sites.toml",
+        scheduler_enabled=False,
+    )
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=_stack_transport())
+    components = Components(
+        meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
+    )
+    try:
+        yield AppState(settings=settings, components=components)
+    finally:
+        # AsyncClient.aclose is async; close the sync resources here and let
+        # the per-test event loop drive httpx cleanup via the client fixture.
+        meta.close()
+        vector.close()
+
+
+@pytest.fixture
+async def client(app_state: AppState) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app(state=app_state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+    finally:
+        await app_state.components.http_client.aclose()
+
+
+async def test_list_articles_filters_by_status(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    app_state.components.meta.insert_article(
+        id="a" * 32, canonical_url="https://example.com/a", status="pending"
+    )
+    app_state.components.meta.insert_article(
+        id="b" * 32, canonical_url="https://example.com/b", status="recommended"
+    )
+    resp = await client.get("/api/articles", params={"status": "recommended"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["canonical_url"] == "https://example.com/b"
+
+
+async def test_list_articles_requires_status(client: httpx.AsyncClient) -> None:
+    resp = await client.get("/api/articles")
+    assert resp.status_code == 400
+
+
+async def test_transition_legal(client: httpx.AsyncClient, app_state: AppState) -> None:
+    aid = "c" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/c", status="recommended"
+    )
+    resp = await client.post(f"/api/articles/{aid}/status", json={"to": "read", "actor": "user"})
+    assert resp.status_code == 200
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None and art.status == "read"
+
+
+async def test_transition_illegal_returns_409(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    aid = "d" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/d", status="pending"
+    )
+    resp = await client.post(f"/api/articles/{aid}/status", json={"to": "read", "actor": "user"})
+    assert resp.status_code == 409
+
+
+async def test_transition_missing_returns_404(client: httpx.AsyncClient) -> None:
+    resp = await client.post(
+        f"/api/articles/{'e' * 32}/status", json={"to": "read", "actor": "user"}
+    )
+    assert resp.status_code == 404
+
+
+async def test_stack_creates_stocked_article(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    url = "https://example.com/post"
+    resp = await client.post("/api/stack", json={"url": url})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["created"] is True
+    # Compare via the canonicalization pipeline rather than literal strings:
+    # HttpUrl + canonicalize() can normalize trailing slashes and host case.
+    expected_id = article_id_for(canonicalize(url))
+    assert body["id"] == expected_id
+    art = app_state.components.meta.get_article(expected_id)
+    assert art is not None
+    assert art.status == "stocked"
+
+
+async def test_stack_is_idempotent(client: httpx.AsyncClient, app_state: AppState) -> None:
+    url = "https://example.com/dup?utm_source=x"
+    r1 = await client.post("/api/stack", json={"url": url})
+    r2 = await client.post("/api/stack", json={"url": url})
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json()["created"] is True
+    assert r2.json()["created"] is False
+    assert len(app_state.components.meta.list_by_status("stocked")) == 1
+
+
+async def test_create_app_rejects_both_settings_and_state(app_state: AppState) -> None:
+    with pytest.raises(TypeError):
+        create_app(settings=app_state.settings, state=app_state)
+
+
+async def test_jobs_ingest_returns_started(client: httpx.AsyncClient) -> None:
+    resp = await client.post("/api/jobs/ingest")
+    assert resp.status_code == 200
+    assert resp.json() == {"started": True}

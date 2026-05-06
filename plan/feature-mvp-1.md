@@ -124,14 +124,14 @@ Completion criterion: `mise run pre-commit` succeeds.
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-028 | Construct the `FastAPI` instance in `src/loose_feeds/api/app.py` with DI: hold `MetadataStore`, `VectorStore`, `Embedder`, `AppSettings` in `app.state`. Start the scheduler in `lifespan` (REQ-001) | | |
-| TASK-029 | Implement `GET /api/articles?status=` (REQ-006) in `src/loose_feeds/api/routes_articles.py`. Return a JSON array of `id, canonical_url, title, status, summary, fetched_at` | | |
-| TASK-030 | Implement `POST /api/articles/{id}/status` (REQ-004, REQ-006) with body `{"to": <state>, "actor": "user"\|"consumer"}`. Call `domain.state_machine.transition`; on violation respond with HTTP 409 | | |
-| TASK-031 | Implement `POST /api/stack` (REQ-008) in `src/loose_feeds/api/routes_stack.py` with body `{"url": str, "source_hint": str?}`. Delegate to the `stack_url` domain function (PAT-002) and synchronously fetch content, embed, and persist with `status="stocked"` | | |
-| TASK-032 | Implement `POST /api/jobs/ingest` (REQ-001) in `src/loose_feeds/api/routes_jobs.py`. Run `run_ingest` as a background task and return `{"started": true}` | | |
-| TASK-033 | Unit tests for TASK-029/030/031/032 in `tests/api/test_routes.py`: drive every endpoint via `httpx.ASGITransport`. Verify 409 on illegal transitions and that re-posting the same URL to `POST /api/stack` keeps a single row | | |
-| TASK-034 | Implement HTMX card UI (REQ-007) in `src/loose_feeds/web/routes.py` and `templates/cards.html`. `GET /` renders `status=recommended` articles in ingest order (no time decay in Phase 1). Each card has *Not interested* / *Read* / *Stock* buttons; clicking calls `POST /api/articles/{id}/status` and removes the card via `hx-swap="outerHTML"` | | |
-| TASK-035 | Unit tests for TASK-034 in `tests/web/test_cards.py`: 1) `GET /` renders only `recommended`, 2) hitting an action via HTMX removes the card and transitions DB state | | |
+| TASK-028 | Construct the `FastAPI` instance in `src/loose_feeds/api/app.py` with DI: hold `MetadataStore`, `VectorStore`, `Embedder`, `AppSettings` in `app.state`. Start the scheduler in `lifespan` (REQ-001) | ✅ | 2026-05-06 |
+| TASK-029 | Implement `GET /api/articles?status=` (REQ-006) in `src/loose_feeds/api/routes_articles.py`. Return a JSON array of `id, canonical_url, title, status, summary, fetched_at` | ✅ | 2026-05-06 |
+| TASK-030 | Implement `POST /api/articles/{id}/status` (REQ-004, REQ-006) with body `{"to": <state>, "actor": "user"\|"consumer"}`. Call `domain.state_machine.transition`; on violation respond with HTTP 409 | ✅ | 2026-05-06 |
+| TASK-031 | Implement `POST /api/stack` (REQ-008) in `src/loose_feeds/api/routes_stack.py` with body `{"url": str, "source_hint": str?}`. Delegate to the `stack_url` domain function (PAT-002) and synchronously fetch content, embed, and persist with `status="stocked"` | ✅ | 2026-05-06 |
+| TASK-032 | Implement `POST /api/jobs/ingest` (REQ-001) in `src/loose_feeds/api/routes_jobs.py`. Run `run_ingest` as a background task and return `{"started": true}` | ✅ | 2026-05-06 |
+| TASK-033 | Unit tests for TASK-029/030/031/032 in `tests/api/test_routes.py`: drive every endpoint via `httpx.ASGITransport`. Verify 409 on illegal transitions and that re-posting the same URL to `POST /api/stack` keeps a single row | ✅ | 2026-05-06 |
+| TASK-034 | Implement HTMX card UI (REQ-007) in `src/loose_feeds/web/routes.py` and `templates/cards.html`. `GET /` renders `status=recommended` articles in ingest order (no time decay in Phase 1). Each card has *Not interested* / *Read* / *Stock* buttons; clicking calls `POST /api/articles/{id}/status` and removes the card via `hx-swap="outerHTML"` | ✅ | 2026-05-06 |
+| TASK-035 | Unit tests for TASK-034 in `tests/web/test_cards.py`: 1) `GET /` renders only `recommended`, 2) hitting an action via HTMX removes the card and transitions DB state | ✅ | 2026-05-06 |
 
 Completion criterion: `mise run pre-commit` succeeds.
 

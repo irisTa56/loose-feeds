@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>loose-feeds</title>
+  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+    .card h2 { margin: 0 0 .5rem 0; font-size: 1.1rem; }
+    .card a { color: #0366d6; text-decoration: none; }
+    .actions button { margin-right: .5rem; padding: .4rem .8rem; cursor: pointer; }
+    .empty { color: #888; text-align: center; padding: 3rem 0; }
+  </style>
+</head>
+<body>
+  <h1>Recommended</h1>
+  <div id="cards">
+    {% for a in articles %}
+      <div class="card" id="card-{{ a.id }}">
+        <h2><a href="{{ a.canonical_url }}" target="_blank" rel="noopener">{{ a.title or a.canonical_url }}</a></h2>
+        {% if a.summary %}<p>{{ a.summary }}</p>{% endif %}
+        <div class="actions">
+          <button hx-post="/ui/articles/{{ a.id }}/reject"
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Not interested</button>
+          <button hx-post="/ui/articles/{{ a.id }}/read"
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Read</button>
+          <button hx-post="/ui/articles/{{ a.id }}/stock"
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Stock</button>
+        </div>
+      </div>
+    {% else %}
+      <p class="empty">No recommended articles.</p>
+    {% endfor %}
+  </div>
+</body>
+</html>

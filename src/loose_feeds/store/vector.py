@@ -26,6 +26,8 @@ class VectorStore(Protocol):
 
     def delete(self, id: str) -> None: ...
 
+    def close(self) -> None: ...
+
 
 class LanceVectorStore:
     def __init__(self, path: str | Path, dim: int) -> None:

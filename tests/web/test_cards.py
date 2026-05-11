@@ -66,6 +66,28 @@ async def test_index_renders_only_recommended(
     assert f"card-{'b' * 32}" in body
 
 
+async def test_index_renders_two_action_buttons(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """REQ-004: each recommended card renders exactly the two-button signal
+    UI (`興味あり` / `興味なし`) and no leftover `Read` / `Stock` buttons from
+    the pre-refactor three-button layout."""
+    aid = "b" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/b", status="recommended", title="Rec"
+    )
+    resp = await client.get("/")
+    body = resp.text
+    assert body.count(f"/ui/articles/{aid}/interested") == 1
+    assert body.count(f"/ui/articles/{aid}/rejected") == 1
+    assert "興味あり" in body
+    assert "興味なし" in body
+    assert ">Read<" not in body
+    assert ">Stock<" not in body
+    assert f"/ui/articles/{aid}/read" not in body
+    assert f"/ui/articles/{aid}/stock" not in body
+
+
 async def test_action_transitions_state(client: httpx.AsyncClient, app_state: AppState) -> None:
     aid = "c" * 32
     app_state.components.meta.insert_article(
@@ -74,10 +96,10 @@ async def test_action_transitions_state(client: httpx.AsyncClient, app_state: Ap
         status="recommended",
         title="X",
     )
-    resp = await client.post(f"/ui/articles/{aid}/read")
+    resp = await client.post(f"/ui/articles/{aid}/interested")
     assert resp.status_code == 200
     art = app_state.components.meta.get_article(aid)
-    assert art is not None and art.status == "read"
+    assert art is not None and art.status == "interested"
 
 
 async def test_unknown_action_404(client: httpx.AsyncClient, app_state: AppState) -> None:
@@ -94,5 +116,5 @@ async def test_action_illegal_returns_409(client: httpx.AsyncClient, app_state: 
     app_state.components.meta.insert_article(
         id=aid, canonical_url="https://example.com/e", status="pending"
     )
-    resp = await client.post(f"/ui/articles/{aid}/read")
+    resp = await client.post(f"/ui/articles/{aid}/interested")
     assert resp.status_code == 409

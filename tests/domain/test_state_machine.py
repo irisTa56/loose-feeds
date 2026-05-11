@@ -42,43 +42,57 @@ def test_pending_to_rejected(store: MetadataStore) -> None:
     assert store.get_article(aid).status == "rejected"  # type: ignore[union-attr]
 
 
-@pytest.mark.parametrize("to_state", ["rejected", "read", "stocked"])
-def test_recommended_user_transitions(store: MetadataStore, to_state: str) -> None:
+def test_recommended_to_interested(store: MetadataStore) -> None:
     aid = _seed(store, "recommended")
-    transition(store, aid, to_state, "user")  # type: ignore[arg-type]
-    assert store.get_article(aid).status == to_state  # type: ignore[union-attr]
+    transition(store, aid, "interested", "user")
+    assert store.get_article(aid).status == "interested"  # type: ignore[union-attr]
 
 
-def test_stocked_to_archived(store: MetadataStore) -> None:
+def test_recommended_to_rejected(store: MetadataStore) -> None:
+    aid = _seed(store, "recommended")
+    transition(store, aid, "rejected", "user")
+    assert store.get_article(aid).status == "rejected"  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("to_state", ["read", "stocked"])
+def test_recommended_user_legacy_targets_forbidden(store: MetadataStore, to_state: str) -> None:
+    aid = _seed(store, "recommended")
+    with pytest.raises(IllegalTransitionError):
+        transition(store, aid, to_state, "user")  # type: ignore[arg-type]
+
+
+def test_stocked_to_archived_forbidden(store: MetadataStore) -> None:
+    # Seed a retired status directly — SQLite has no Python-level Literal
+    # check, so a leftover `stocked` row from a pre-refactor DB is physically
+    # representable. The transition lookup must still reject `stocked →
+    # archived`, which was the consumer-driven edge under the old contract.
     aid = _seed(store, "stocked")
-    transition(store, aid, "archived", "consumer")
-    assert store.get_article(aid).status == "archived"  # type: ignore[union-attr]
-
-
-def test_pending_to_read_forbidden(store: MetadataStore) -> None:
-    aid = _seed(store, "pending")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "read", "user")
+        transition(store, aid, "archived", "consumer")  # type: ignore[arg-type]
 
 
-def test_read_to_stocked_forbidden(store: MetadataStore) -> None:
-    aid = _seed(store, "read")
+def test_consumer_actor_rejected(store: MetadataStore) -> None:
+    aid = _seed(store, "recommended")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "stocked", "user")
+        transition(store, aid, "interested", "consumer")  # type: ignore[arg-type]
 
 
-def test_archived_terminal(store: MetadataStore) -> None:
-    aid = _seed(store, "archived")
-    with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "stocked", "user")
-
-
-def test_wrong_actor(store: MetadataStore) -> None:
+def test_user_actor_rejected_on_recommender_edges(store: MetadataStore) -> None:
     aid = _seed(store, "pending")
     with pytest.raises(IllegalTransitionError):
         transition(store, aid, "recommended", "user")
+    with pytest.raises(IllegalTransitionError):
+        transition(store, aid, "rejected", "user")
     # Rejected transitions must not append history.
     assert store.get_history(aid) == []
+
+
+def test_recommender_actor_rejected_on_user_edges(store: MetadataStore) -> None:
+    aid = _seed(store, "recommended")
+    with pytest.raises(IllegalTransitionError):
+        transition(store, aid, "interested", "recommender")
+    with pytest.raises(IllegalTransitionError):
+        transition(store, aid, "rejected", "recommender")
 
 
 def test_missing_article(store: MetadataStore) -> None:

@@ -1,25 +1,26 @@
-"""Failure paths and idempotency for `stack_url` (REQ-008, PAT-002).
+"""Happy path, failure paths, and idempotency for `submit_url` (PAT-002).
 
-The happy path is exercised through the FastAPI route in `tests/api`; this
-suite focuses on the StackError branches and the concurrent-insert race so
-the user-visible 502 mapping has something to map from.
+The end-to-end HTTP / MCP happy paths land in Phase 2 (`tests/api`,
+`tests/mcp`); this suite owns the domain-level happy path plus the
+SubmitError branches and the concurrent-insert race so the user-visible 502
+mapping has something to map from.
 """
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 import pytest
 
 from loose_feeds.domain.components import Components
-from loose_feeds.domain.stack import StackError, stack_url
+from loose_feeds.domain.submit import SubmitError, submit_url
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
 
 PAGE_HTML = (
     "<!doctype html><html><body><article><h1>S</h1>"
-    "<p>real article body for stack test of decent length</p>"
+    "<p>real article body for submit test of decent length</p>"
     "</article></body></html>"
 )
 
@@ -41,7 +42,7 @@ def _fail_transport() -> httpx.MockTransport:
 def _empty_transport() -> httpx.MockTransport:
     def handler(_: httpx.Request) -> httpx.Response:
         # Trafilatura extracts nothing from this and there is no fallback
-        # title/summary in the stack flow.
+        # title/summary in the submit flow.
         return httpx.Response(
             200, text="<html><body></body></html>", headers={"Content-Type": "text/html"}
         )
@@ -57,42 +58,59 @@ def _build_components(tmp_path: Path, transport: httpx.MockTransport) -> Compone
 
 
 @pytest.fixture
-def ok_components(tmp_path: Path) -> Iterator[Components]:
+async def ok_components(tmp_path: Path) -> AsyncIterator[Components]:
     c = _build_components(tmp_path, _ok_transport())
     try:
         yield c
     finally:
+        await c.http_client.aclose()
         c.meta.close()
         c.vector.close()
 
 
-async def test_stack_url_raises_when_fetch_fails(tmp_path: Path) -> None:
+async def test_submit_url_inserts_as_pending(ok_components: Components) -> None:
+    result = await submit_url("https://example.com/x", ok_components)
+    assert result.created is True
+    article = ok_components.meta.get_article(result.article_id)
+    assert article is not None
+    assert article.status == "pending"
+
+
+async def test_submit_url_duplicate_is_noop(ok_components: Components) -> None:
+    first = await submit_url("https://example.com/x", ok_components)
+    second = await submit_url("https://example.com/x", ok_components)
+    assert first.created is True
+    assert second.created is False
+    assert second.article_id == first.article_id
+
+
+async def test_submit_url_raises_when_fetch_fails(tmp_path: Path) -> None:
     """Connect failure must surface as `fetch failed`, not `no extractable
-    content` — the stack flow opts into HTTPError propagation precisely so
+    content` — the submit flow opts into HTTPError propagation precisely so
     users get an honest reason for a 502.
     """
     c = _build_components(tmp_path, _fail_transport())
     try:
-        with pytest.raises(StackError, match="fetch failed"):
-            await stack_url("https://example.com/x", c)
+        with pytest.raises(SubmitError, match="fetch failed"):
+            await submit_url("https://example.com/x", c)
     finally:
         await c.http_client.aclose()
         c.meta.close()
         c.vector.close()
 
 
-async def test_stack_url_raises_when_no_extractable_content(tmp_path: Path) -> None:
+async def test_submit_url_raises_when_no_extractable_content(tmp_path: Path) -> None:
     c = _build_components(tmp_path, _empty_transport())
     try:
-        with pytest.raises(StackError, match="no extractable content"):
-            await stack_url("https://example.com/x", c)
+        with pytest.raises(SubmitError, match="no extractable content"):
+            await submit_url("https://example.com/x", c)
     finally:
         await c.http_client.aclose()
         c.meta.close()
         c.vector.close()
 
 
-async def test_stack_url_raises_when_embedder_fails(tmp_path: Path) -> None:
+async def test_submit_url_raises_when_embedder_fails(tmp_path: Path) -> None:
     class BadEmbedder:
         dim = FakeEmbedder.dim
 
@@ -109,15 +127,15 @@ async def test_stack_url_raises_when_embedder_fails(tmp_path: Path) -> None:
         meta=meta, vector=vector, embedder=BadEmbedder(), http_client=http_client
     )
     try:
-        with pytest.raises(StackError, match="embed failed"):
-            await stack_url("https://example.com/x", components)
+        with pytest.raises(SubmitError, match="embed failed"):
+            await submit_url("https://example.com/x", components)
     finally:
         await http_client.aclose()
         meta.close()
         vector.close()
 
 
-async def test_stack_url_concurrent_insert_returns_existing_id(
+async def test_submit_url_concurrent_insert_returns_existing_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Race: dedup-lookup misses, fetch+embed run, INSERT collides with a row
@@ -150,7 +168,7 @@ async def test_stack_url_concurrent_insert_returns_existing_id(
     )
     try:
         # (1) Parallel writer's row already exists.
-        meta.insert_article(id=winner_id, canonical_url=canon, status="stocked", content="winner")
+        meta.insert_article(id=winner_id, canonical_url=canon, status="pending", content="winner")
 
         # (2) First dedup lookup misses; subsequent lookups hit real SQLite.
         real_lookup = meta.get_by_canonical_url
@@ -164,9 +182,9 @@ async def test_stack_url_concurrent_insert_returns_existing_id(
 
         monkeypatch.setattr(meta, "get_by_canonical_url", first_call_misses)
 
-        # (3) Real INSERT raises real IntegrityError; stack_url's recovery
+        # (3) Real INSERT raises real IntegrityError; submit_url's recovery
         #     path takes over.
-        result = await stack_url(canon, components)
+        result = await submit_url(canon, components)
     finally:
         await http_client.aclose()
         meta.close()

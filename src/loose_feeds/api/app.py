@@ -59,23 +59,12 @@ def create_app(
       the components and the lifespan owns their cleanup.
     - Tests: pass a pre-built `state` with fakes/tmp resources. The lifespan
       will NOT close those resources — the caller (fixture) owns them.
-
-    The split prevents the previous footgun where both args were silently
-    accepted and one was dropped.
     """
     if settings is not None and state is not None:
         raise TypeError("pass either `settings` or `state`, not both")
 
     owns_components = state is None
     if state is None:
-        # Resolve settings exactly once. The previous shape evaluated
-        # `settings or AppSettings()` twice and could bind two distinct
-        # instances to `state.settings` and `_build_default_components` —
-        # harmless today but a foot-gun once any non-deterministic field
-        # (e.g. a generated id, a randomized port) lands in AppSettings.
-        # Use `is None` rather than truthiness so a future falsy override
-        # (custom __bool__, all-default Pydantic model) cannot silently
-        # cause `AppSettings()` to be re-instantiated.
         resolved = settings if settings is not None else AppSettings()
         state = AppState(
             settings=resolved,
@@ -111,11 +100,11 @@ def create_app(
     app = FastAPI(title="loose-feeds", lifespan=lifespan)
     app.state.app_state = state
 
-    from loose_feeds.api import routes_articles, routes_jobs, routes_stack
+    from loose_feeds.api import routes_articles, routes_jobs, routes_submit
     from loose_feeds.web import routes as web_routes
 
     app.include_router(routes_articles.router)
-    app.include_router(routes_stack.router)
+    app.include_router(routes_submit.router)
     app.include_router(routes_jobs.router)
     app.include_router(web_routes.router)
 

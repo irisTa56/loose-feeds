@@ -19,9 +19,8 @@ router = APIRouter()
 # UI button label -> target state. Single source of truth so the template and
 # the action handler agree, and adding/removing actions is a one-line edit.
 ACTIONS: dict[str, Status] = {
-    "reject": "rejected",
-    "read": "read",
-    "stock": "stocked",
+    "interested": "interested",
+    "rejected": "rejected",
 }
 
 

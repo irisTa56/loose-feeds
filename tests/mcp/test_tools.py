@@ -16,13 +16,13 @@ from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
 
 HTML_BODY = (
-    "<!doctype html><html><body><article><h1>Stacked</h1>"
-    "<p>plenty of stack body content for trafilatura to extract here</p>"
+    "<!doctype html><html><body><article><h1>Submitted</h1>"
+    "<p>plenty of submit body content for trafilatura to extract here</p>"
     "</article></body></html>"
 )
 
 
-def _stack_transport() -> httpx.MockTransport:
+def _submit_transport() -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=HTML_BODY, headers={"Content-Type": "text/html"})
 
@@ -33,7 +33,7 @@ def _stack_transport() -> httpx.MockTransport:
 def components(tmp_path: Path) -> Iterator[Components]:
     meta = MetadataStore(tmp_path / "meta.db")
     vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
-    http_client = httpx.AsyncClient(transport=_stack_transport())
+    http_client = httpx.AsyncClient(transport=_submit_transport())
     try:
         yield Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client)
     finally:
@@ -170,17 +170,29 @@ async def test_search_articles_filters_by_status(
     assert items[0]["status"] == "recommended"
 
 
-async def test_stack_url_creates_stocked(
+async def test_submit_url_creates_pending(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:
     mcp, components = server_and_components
-    result = await mcp.call_tool("stack_url", {"url": "https://example.com/stacked"})
+    result = await mcp.call_tool("submit_url", {"url": "https://example.com/submitted"})
     payload = result.structured_content
     assert payload is not None
     assert payload["created"] is True
     art = components.meta.get_article(payload["id"])
     assert art is not None
-    assert art.status == "stocked"
+    assert art.status == "pending"
+
+
+async def test_tool_registry_replaces_stack_with_submit(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """`stack_url` must be gone from the public tool surface and `submit_url`
+    in its place — guards against a partial rename leaving both registered."""
+    mcp, _ = server_and_components
+    tools = await mcp.list_tools()
+    names = {t.name for t in tools}
+    assert "submit_url" in names
+    assert "stack_url" not in names
 
 
 # --- Error-mapping coverage ------------------------------------------------
@@ -240,6 +252,24 @@ async def test_mark_rejected_invalid_id_raises(
         await mcp.call_tool("mark_rejected", {"id": "not-hex", "reason": "r"})
 
 
+async def test_mark_rejected_illegal_transition_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """The `(IllegalTransitionError, StaleStateError)` mapping must surface as
+    a tool error. Parallel to `test_mark_recommended_illegal_transition_raises`
+    — without this case the error-mapping branch in `mark_rejected_impl` is
+    invisible to coverage and free to drift."""
+    mcp, components = server_and_components
+    aid = "e" * 32
+    # An already-recommended row cannot be recommender-rejected; the only
+    # valid recommender->rejected edge is from `pending`.
+    components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/e", status="recommended"
+    )
+    with pytest.raises(ToolError, match="illegal transition"):
+        await mcp.call_tool("mark_rejected", {"id": aid, "reason": "noise"})
+
+
 async def test_get_user_history_returns_only_matching_status(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:
@@ -256,7 +286,7 @@ async def test_get_user_history_returns_only_matching_status(
     assert [i["id"] for i in items] == [aid_p]
 
 
-async def test_stack_url_propagates_stack_error(tmp_path: Path) -> None:
+async def test_submit_url_propagates_submit_error(tmp_path: Path) -> None:
     """A failing fetch must surface as a tool error with `fetch failed`.
 
     Builds a self-contained `Components` with a refusing transport — does
@@ -276,7 +306,7 @@ async def test_stack_url_propagates_stack_error(tmp_path: Path) -> None:
     try:
         mcp = build_mcp_server(components)
         with pytest.raises(ToolError, match="fetch failed"):
-            await mcp.call_tool("stack_url", {"url": "https://example.com/never"})
+            await mcp.call_tool("submit_url", {"url": "https://example.com/never"})
     finally:
         await http_client.aclose()
         meta.close()

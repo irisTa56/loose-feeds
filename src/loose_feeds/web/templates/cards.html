@@ -21,12 +21,10 @@
         <h2><a href="{{ a.canonical_url }}" target="_blank" rel="noopener">{{ a.title or a.canonical_url }}</a></h2>
         {% if a.summary %}<p>{{ a.summary }}</p>{% endif %}
         <div class="actions">
-          <button hx-post="/ui/articles/{{ a.id }}/reject"
-                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Not interested</button>
-          <button hx-post="/ui/articles/{{ a.id }}/read"
-                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Read</button>
-          <button hx-post="/ui/articles/{{ a.id }}/stock"
-                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Stock</button>
+          <button hx-post="/ui/articles/{{ a.id }}/interested"
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">興味あり</button>
+          <button hx-post="/ui/articles/{{ a.id }}/rejected"
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">興味なし</button>
         </div>
       </div>
     {% else %}

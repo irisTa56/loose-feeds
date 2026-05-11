@@ -47,10 +47,10 @@ def _ingest(components: Components, url: str, status: str, text: str) -> str:
 async def test_search_filters_by_status(components: Components) -> None:
     _ingest(components, "https://example.com/a", "pending", "alpha bravo charlie")
     _ingest(components, "https://example.com/b", "recommended", "alpha bravo charlie delta")
-    _ingest(components, "https://example.com/c", "stocked", "totally unrelated text")
+    _ingest(components, "https://example.com/c", "interested", "totally unrelated text")
 
     all_hits = search_articles("alpha bravo", components, k=10)
-    assert {h.status for h in all_hits} >= {"pending", "recommended", "stocked"}
+    assert {h.status for h in all_hits} >= {"pending", "recommended", "interested"}
 
     only_pending = search_articles("alpha bravo", components, status_filter="pending", k=10)
     assert len(only_pending) == 1

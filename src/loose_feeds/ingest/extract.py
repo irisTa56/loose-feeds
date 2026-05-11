@@ -19,7 +19,7 @@ async def fetch_and_extract(
     On HTTP failure the default behavior (used by the ingest pipeline) is to
     swallow the error and fall back to the feed `title + summary` so
     downstream embedding still receives non-empty text. Callers without a
-    feed-side fallback (notably `stack_url`) pass `propagate_http_error=True`
+    feed-side fallback (notably `submit_url`) pass `propagate_http_error=True`
     so they can surface a precise `fetch failed` reason instead of the
     misleading `no extractable content`.
     """

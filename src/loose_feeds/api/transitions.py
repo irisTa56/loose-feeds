@@ -21,8 +21,9 @@ def apply_transition(
 ) -> None:
     """Run a state-machine transition and translate domain errors to HTTP.
 
-    Shared by the JSON API (`POST /api/articles/{id}/status`) and the HTMX
-    UI action endpoint so the two paths cannot drift on error mapping.
+    Shared by the JSON API (`POST /api/articles/{id}/interested` and
+    `.../rejected`) and the HTMX UI action endpoint so the two paths cannot
+    drift on error mapping.
     """
     try:
         transition(meta, article_id, to_state, actor, summary=summary, reason=reason)

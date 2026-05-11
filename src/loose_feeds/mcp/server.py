@@ -9,14 +9,14 @@ from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
 from loose_feeds.domain.search import search_articles
-from loose_feeds.domain.stack import StackError
-from loose_feeds.domain.stack import stack_url as stack_url_domain
 from loose_feeds.domain.state_machine import (
     ArticleNotFoundError,
     IllegalTransitionError,
     Status,
     transition,
 )
+from loose_feeds.domain.submit import SubmitError
+from loose_feeds.domain.submit import submit_url as submit_url_domain
 from loose_feeds.embed.base import build_embedder
 from loose_feeds.store.sqlite import Article, MetadataStore, StaleStateError
 from loose_feeds.store.vector import LanceVectorStore
@@ -142,12 +142,12 @@ def search_articles_impl(
     ]
 
 
-async def stack_url_impl(
+async def submit_url_impl(
     components: Components, url: str, source_hint: str | None = None
 ) -> dict[str, Any]:
     try:
-        result = await stack_url_domain(url, components, source_hint=source_hint)
-    except StackError as exc:
+        result = await submit_url_domain(url, components, source_hint=source_hint)
+    except SubmitError as exc:
         raise ValueError(str(exc)) from exc
     return {
         "id": result.article_id,
@@ -197,9 +197,9 @@ def build_mcp_server(components: Components) -> FastMCP:
     ) -> list[dict[str, Any]]:
         return search_articles_impl(components, query, status_filter, k)
 
-    @mcp.tool(name="stack_url")
-    async def stack_url_tool(url: str, source_hint: str | None = None) -> dict[str, Any]:
-        return await stack_url_impl(components, url, source_hint)
+    @mcp.tool(name="submit_url")
+    async def submit_url_tool(url: str, source_hint: str | None = None) -> dict[str, Any]:
+        return await submit_url_impl(components, url, source_hint)
 
     return mcp
 

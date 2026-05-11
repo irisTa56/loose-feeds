@@ -2,16 +2,14 @@ from typing import Literal
 
 from loose_feeds.store.sqlite import MetadataStore
 
-Status = Literal["pending", "recommended", "rejected", "read", "stocked", "archived"]
-Actor = Literal["recommender", "user", "consumer"]
+Status = Literal["pending", "recommended", "rejected", "interested"]
+Actor = Literal["recommender", "user"]
 
 ALLOWED_TRANSITIONS: dict[tuple[str, str], str] = {
     ("pending", "recommended"): "recommender",
     ("pending", "rejected"): "recommender",
+    ("recommended", "interested"): "user",
     ("recommended", "rejected"): "user",
-    ("recommended", "read"): "user",
-    ("recommended", "stocked"): "user",
-    ("stocked", "archived"): "consumer",
 }
 
 

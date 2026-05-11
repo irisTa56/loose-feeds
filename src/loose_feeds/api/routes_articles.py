@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -19,22 +19,16 @@ class ArticleOut(BaseModel):
     fetched_at: int | None
 
 
-class TransitionBody(BaseModel):
-    to: Status
-    actor: Literal["user", "consumer"]
-    summary: str | None = None
-    reason: str | None = None
-
-
 @router.get("/articles", response_model=list[ArticleOut])
 def list_articles(
     state: Annotated[AppState, Depends(get_state)],
-    status: Annotated[str | None, Query()] = None,
+    status: Annotated[Status | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[ArticleOut]:
     if status is None:
-        # Phase 1 spec only requires status-filtered listing; keep the unfiltered
-        # branch out of scope rather than hand-rolling unbounded queries.
+        # status-filtered listing is the only supported read shape; the
+        # unfiltered branch stays out of scope rather than hand-rolling
+        # unbounded queries.
         raise HTTPException(status_code=400, detail="status query parameter is required")
     rows = state.components.meta.list_by_status(status, limit=limit)
     return [
@@ -50,18 +44,19 @@ def list_articles(
     ]
 
 
-@router.post("/articles/{article_id}/status")
-def transition_article(
+@router.post("/articles/{article_id}/interested")
+def record_interest(
     article_id: str,
-    body: TransitionBody,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict[str, str]:
-    apply_transition(
-        state.components.meta,
-        article_id,
-        body.to,
-        body.actor,
-        summary=body.summary,
-        reason=body.reason,
-    )
-    return {"id": article_id, "to": body.to}
+    apply_transition(state.components.meta, article_id, "interested", "user")
+    return {"id": article_id, "to": "interested"}
+
+
+@router.post("/articles/{article_id}/rejected")
+def record_rejection(
+    article_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict[str, str]:
+    apply_transition(state.components.meta, article_id, "rejected", "user")
+    return {"id": article_id, "to": "rejected"}

@@ -20,7 +20,7 @@ HTML_BODY = (
 )
 
 
-def _stack_transport() -> httpx.MockTransport:
+def _submit_transport() -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=HTML_BODY, headers={"Content-Type": "text/html"})
 
@@ -42,7 +42,7 @@ def app_state(tmp_path: Path) -> Iterator[AppState]:
     )
     meta = MetadataStore(tmp_path / "meta.db")
     vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
-    http_client = httpx.AsyncClient(transport=_stack_transport())
+    http_client = httpx.AsyncClient(transport=_submit_transport())
     components = Components(
         meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
     )
@@ -87,40 +87,69 @@ async def test_list_articles_requires_status(client: httpx.AsyncClient) -> None:
     assert resp.status_code == 400
 
 
-async def test_transition_legal(client: httpx.AsyncClient, app_state: AppState) -> None:
+@pytest.mark.parametrize("retired", ["stocked", "archived", "read"])
+async def test_list_articles_rejects_retired_status(
+    client: httpx.AsyncClient, retired: str
+) -> None:
+    """REQ-008: the `Status` Literal narrowing means retired status strings
+    are rejected by FastAPI's query validation as HTTP 422, closing the read
+    path even if a pre-refactor row physically lingers in SQLite."""
+    resp = await client.get("/api/articles", params={"status": retired})
+    assert resp.status_code == 422
+
+
+async def test_interested_transitions_recommended_to_interested(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
     aid = "c" * 32
     app_state.components.meta.insert_article(
         id=aid, canonical_url="https://example.com/c", status="recommended"
     )
-    resp = await client.post(f"/api/articles/{aid}/status", json={"to": "read", "actor": "user"})
+    resp = await client.post(f"/api/articles/{aid}/interested")
     assert resp.status_code == 200
+    # Pin the response body shape so a future tightening (e.g. moving to 204)
+    # is a visible contract change rather than a silent one. Mirrors the
+    # `{id, to}` shape that the MCP `mark_*` tools return.
+    assert resp.json() == {"id": aid, "to": "interested"}
     art = app_state.components.meta.get_article(aid)
-    assert art is not None and art.status == "read"
+    assert art is not None and art.status == "interested"
 
 
-async def test_transition_illegal_returns_409(
+async def test_rejected_transitions_recommended_to_rejected(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    aid = "1" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/c2", status="recommended"
+    )
+    resp = await client.post(f"/api/articles/{aid}/rejected")
+    assert resp.status_code == 200
+    assert resp.json() == {"id": aid, "to": "rejected"}
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None and art.status == "rejected"
+
+
+async def test_interested_from_pending_returns_409(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
     aid = "d" * 32
     app_state.components.meta.insert_article(
         id=aid, canonical_url="https://example.com/d", status="pending"
     )
-    resp = await client.post(f"/api/articles/{aid}/status", json={"to": "read", "actor": "user"})
+    resp = await client.post(f"/api/articles/{aid}/interested")
     assert resp.status_code == 409
 
 
-async def test_transition_missing_returns_404(client: httpx.AsyncClient) -> None:
-    resp = await client.post(
-        f"/api/articles/{'e' * 32}/status", json={"to": "read", "actor": "user"}
-    )
+async def test_interested_unknown_id_returns_404(client: httpx.AsyncClient) -> None:
+    resp = await client.post(f"/api/articles/{'e' * 32}/interested")
     assert resp.status_code == 404
 
 
-async def test_stack_creates_stocked_article(
+async def test_submit_creates_pending_article(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
     url = "https://example.com/post"
-    resp = await client.post("/api/stack", json={"url": url})
+    resp = await client.post("/api/articles", json={"url": url})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["created"] is True
@@ -130,17 +159,17 @@ async def test_stack_creates_stocked_article(
     assert body["id"] == expected_id
     art = app_state.components.meta.get_article(expected_id)
     assert art is not None
-    assert art.status == "stocked"
+    assert art.status == "pending"
 
 
-async def test_stack_is_idempotent(client: httpx.AsyncClient, app_state: AppState) -> None:
+async def test_submit_is_idempotent(client: httpx.AsyncClient, app_state: AppState) -> None:
     url = "https://example.com/dup?utm_source=x"
-    r1 = await client.post("/api/stack", json={"url": url})
-    r2 = await client.post("/api/stack", json={"url": url})
+    r1 = await client.post("/api/articles", json={"url": url})
+    r2 = await client.post("/api/articles", json={"url": url})
     assert r1.status_code == 200 and r2.status_code == 200
     assert r1.json()["created"] is True
     assert r2.json()["created"] is False
-    assert len(app_state.components.meta.list_by_status("stocked")) == 1
+    assert len(app_state.components.meta.list_by_status("pending")) == 1
 
 
 async def test_create_app_rejects_both_settings_and_state(app_state: AppState) -> None:
@@ -178,12 +207,12 @@ async def test_transition_stale_state_returns_409(
 
     monkeypatch.setattr(app_state.components.meta, "transition_status", fake)
 
-    resp = await client.post(f"/api/articles/{aid}/status", json={"to": "read", "actor": "user"})
+    resp = await client.post(f"/api/articles/{aid}/interested")
     assert resp.status_code == 409
 
 
-async def test_stack_returns_502_on_stack_error(tmp_path: Path) -> None:
-    """A StackError (e.g. fetch failure) must surface as HTTP 502.
+async def test_submit_returns_502_on_submit_error(tmp_path: Path) -> None:
+    """A SubmitError (e.g. fetch failure) must surface as HTTP 502.
 
     Builds a self-contained AppState with a transport that refuses
     connections — does NOT mutate the shared `app_state` / `client`
@@ -212,7 +241,7 @@ async def test_stack_returns_502_on_stack_error(tmp_path: Path) -> None:
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-            resp = await c.post("/api/stack", json={"url": "https://example.com/dead"})
+            resp = await c.post("/api/articles", json={"url": "https://example.com/dead"})
     finally:
         await failing_client.aclose()
         meta.close()

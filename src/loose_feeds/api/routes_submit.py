@@ -4,36 +4,36 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, HttpUrl
 
 from loose_feeds.api.app import AppState, get_state
-from loose_feeds.domain.stack import StackError, stack_url
+from loose_feeds.domain.submit import SubmitError, submit_url
 
 router = APIRouter(prefix="/api")
 
 
-class StackBody(BaseModel):
+class ArticleSubmitBody(BaseModel):
     url: HttpUrl
     source_hint: str | None = None
 
 
-class StackResponse(BaseModel):
+class ArticleSubmitResponse(BaseModel):
     id: str
     canonical_url: str
     created: bool
 
 
-@router.post("/stack", response_model=StackResponse)
-async def post_stack(
-    body: StackBody,
+@router.post("/articles", response_model=ArticleSubmitResponse)
+async def post_article(
+    body: ArticleSubmitBody,
     state: Annotated[AppState, Depends(get_state)],
-) -> StackResponse:
+) -> ArticleSubmitResponse:
     try:
-        result = await stack_url(
+        result = await submit_url(
             str(body.url),
             state.components,
             source_hint=body.source_hint,
         )
-    except StackError as exc:
+    except SubmitError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return StackResponse(
+    return ArticleSubmitResponse(
         id=result.article_id,
         canonical_url=result.canonical_url,
         created=result.created,

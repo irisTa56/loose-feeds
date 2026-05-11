@@ -20,7 +20,7 @@ Single-test invocations go through `uv run` because the venv is uv-managed:
 
 ```sh
 uv run pytest tests/api/test_app.py::test_lifespan_starts_and_stops_scheduler -q
-uv run pytest -k stack -q
+uv run pytest -k submit -q
 uv run pytest --no-cov tests/path/to/file.py    # bypass --cov-fail-under during iteration
 ```
 
@@ -38,11 +38,12 @@ The codebase is split by feature boundary (GUD-001): `ingest`, `embed`, `store`,
 A few load-bearing patterns that are easy to miss reading one file at a time:
 
 - **`Components` bundle** ([`src/loose_feeds/domain/components.py`](src/loose_feeds/domain/components.py)) carries `meta` (SQLite), `vector` (LanceDB), `embedder`, and `http_client` together. Domain functions take `Components` rather than four positional args; tests build a `Components` with fakes.
-- **`stack_url` is shared** between `POST /api/stack` and the MCP `stack_url` tool (PAT-002). Any change to dedupe, fetch, or embed semantics belongs in [`src/loose_feeds/domain/stack.py`](src/loose_feeds/domain/stack.py), not at the boundaries.
-- **Single state-machine entry point** (PAT-001): all status changes go through `domain/state_machine.py::transition`. The HTTP layer maps `ArticleNotFoundError` / `IllegalTransitionError` / `StaleStateError` to 404/409/409 in `api/transitions.py`; the MCP layer maps the same set to `ValueError` in `mcp/server.py`. If you add a new error class, both mappings need updating.
+- **`submit_url` is shared** between `POST /api/articles` and the MCP `submit_url` tool (PAT-002). It inserts user-submitted URLs as `pending` so they flow through the same recommender pass as RSS-ingested rows. Any change to dedupe, fetch, or embed semantics belongs in [`src/loose_feeds/domain/submit.py`](src/loose_feeds/domain/submit.py), not at the boundaries.
+- **Single state-machine entry point** (PAT-001): all status changes go through `domain/state_machine.py::transition`. The allow-table is four edges (`pending → recommended | rejected` by `recommender`; `recommended → interested | rejected` by `user`). The HTTP layer exposes the two user edges as `POST /api/articles/{id}/interested` and `POST /api/articles/{id}/rejected` and maps `ArticleNotFoundError` / `IllegalTransitionError` / `StaleStateError` to 404/409/409 in `api/transitions.py`; the MCP layer maps the same set to `ValueError` in `mcp/server.py`. If you add a new error class, both mappings need updating.
+- **`Status` is a public schema, not just an internal enum** (REQ-006). The `get_user_history` MCP tool and `GET /api/articles?status=…` both type their `status` parameter as the same `Status` Literal, so narrowing `Status` narrows their accepted input — retired values (`stocked` / `archived` / `read`) now return a validation error rather than an empty result.
 - **Article id is `SHA-256(canonical_url)[:32]`** (PAT-004). This is what makes dedupe across re-ingest deterministic and what joins LanceDB and SQLite. Do not generate ids any other way.
 - **Status lives only in SQLite, never in LanceDB** (PAT-005). Search retrieves `k * 4` candidate ids from LanceDB and post-filters by status against SQLite. Adding `status` to the Lance schema would re-introduce sync drift across every state transition — don't.
-- **`fetch_and_extract` has two modes** ([`src/loose_feeds/ingest/extract.py`](src/loose_feeds/ingest/extract.py)). Default behavior swallows `httpx.HTTPError` and falls back to feed `title + summary` (used by the ingest pipeline, which has feed metadata). The stack flow passes `propagate_http_error=True` so a connect failure surfaces as `StackError("fetch failed for ...")` instead of the misleading `no extractable content`. If you add a third caller, decide which mode it needs.
+- **`fetch_and_extract` has two modes** ([`src/loose_feeds/ingest/extract.py`](src/loose_feeds/ingest/extract.py)). Default behavior swallows `httpx.HTTPError` and falls back to feed `title + summary` (used by the ingest pipeline, which has feed metadata). The submit flow passes `propagate_http_error=True` so a connect failure surfaces as `SubmitError("fetch failed for ...")` instead of the misleading `no extractable content`. If you add a third caller, decide which mode it needs.
 - **`create_app` is two-modal** ([`src/loose_feeds/api/app.py`](src/loose_feeds/api/app.py)). Pass `settings=` for production (lifespan owns component cleanup) or `state=` for tests (fixture owns cleanup). The two are mutually exclusive — `create_app` raises if both are given. `httpx.ASGITransport` does NOT run the lifespan; tests that need to exercise lifespan use `app.router.lifespan_context(app)` directly (see [`tests/api/test_app.py`](tests/api/test_app.py)).
 - **`MetadataStore` connection is shared** across the APScheduler ingest thread and FastAPI handlers via `check_same_thread=False`. Per-connection writes serialize through SQLite's lock; do not introduce a second `MetadataStore` instance pointing at the same DB.
 
@@ -57,9 +58,9 @@ What this floor will and will not catch:
 
 When adding tests, give priority to:
 
-1. **REQ / PAT / RISK-tagged behavior**. Comments in the source cite identifiers from [`plan/feature-mvp-1.md`](plan/feature-mvp-1.md). Each cited behavior should have at least one test that fails if the behavior breaks. Examples already in the suite: REQ-001 conditional GET ([`tests/ingest/test_rss.py`](tests/ingest/test_rss.py)), PAT-002 stack race ([`tests/domain/test_stack.py`](tests/domain/test_stack.py)), PAT-005 orphan vector ([`tests/domain/test_search.py`](tests/domain/test_search.py)).
+1. **REQ / PAT / RISK-tagged behavior**. Comments in the source cite identifiers from [`plan/feature-mvp-1.md`](plan/feature-mvp-1.md). Each cited behavior should have at least one test that fails if the behavior breaks. Examples already in the suite: REQ-001 conditional GET ([`tests/ingest/test_rss.py`](tests/ingest/test_rss.py)), PAT-002 submit race ([`tests/domain/test_submit.py`](tests/domain/test_submit.py)), PAT-005 orphan vector ([`tests/domain/test_search.py`](tests/domain/test_search.py)).
 2. **Error-mapping boundaries**. Every domain exception that gets translated to an HTTP status or an MCP tool error should be exercised end-to-end. Use `fastmcp.exceptions.ToolError` for tool-body errors and `pydantic.ValidationError` for schema-level rejections — never bare `Exception` with `match=`.
-3. **Race / concurrency paths**. Reproduce them against real stores when feasible (see the `IntegrityError` test in [`tests/domain/test_stack.py`](tests/domain/test_stack.py): pre-seed the winner row, force `get_by_canonical_url` to miss exactly once, let real SQLite raise the real `IntegrityError`). Scripted fakes that fake both sides of a race tend to pass for the wrong reason.
+3. **Race / concurrency paths**. Reproduce them against real stores when feasible (see the `IntegrityError` test in [`tests/domain/test_submit.py`](tests/domain/test_submit.py): pre-seed the winner row, force `get_by_canonical_url` to miss exactly once, let real SQLite raise the real `IntegrityError`). Scripted fakes that fake both sides of a race tend to pass for the wrong reason.
 
 Conventions that recur in the suite:
 

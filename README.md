@@ -1,8 +1,15 @@
 # Loose Feeds
 
-Personal RSS / feed aggregator that ingests articles, embeds them locally, and exposes both an HTMX card UI and an MCP server so a recommender agent can triage what is worth reading.
+Personal recommendation layer for RSS / scraped articles. Loose Feeds:
 
-The MVP scope and architectural choices are documented in [`docs/prd.md`](docs/prd.md) and [`plan/feature-mvp-1.md`](plan/feature-mvp-1.md).
+- ingests articles from RSS and direct scraping;
+- embeds them locally and persists vectors + metadata for an external recommender agent to score via MCP;
+- shows recommended cards in an HTMX UI with two signal buttons (*興味あり* / *興味なし*) that feed back to the recommender as positive / negative signals;
+- accepts user-submitted URLs (HTTP `POST /api/articles` and the MCP `submit_url` tool), inserting them as `pending` so they flow through the same recommender pass.
+
+Downstream readers and agents subscribe to recommended articles via the HTTP / MCP surfaces and own their own read / saved state — Loose Feeds is not a reading queue.
+
+The authoritative spec is [`docs/prd.md`](docs/prd.md); [`plan/feature-mvp-1.md`](plan/feature-mvp-1.md) records the original MVP plan and [`plan/refactor-recommendation-only-1.md`](plan/refactor-recommendation-only-1.md) records the refactor that narrowed the scope to recommendation-only.
 
 ## Setup
 
@@ -51,7 +58,7 @@ uv run loose-feeds-mcp
 
 This speaks JSON-RPC over stdio, so running it interactively just blocks on input. Wire it into an MCP-capable client by registering `uv run loose-feeds-mcp` as the launch command in the client's config.
 
-The seven tools registered by the server are listed in [`plan/feature-mvp-1.md`](plan/feature-mvp-1.md) under TASK-038.
+The MCP tool surface is documented in [`docs/prd.md`](docs/prd.md) §5.4.
 
 ## launchd (resident background service)
 
@@ -71,3 +78,14 @@ Logs land in `~/Library/Logs/loose-feeds/` unless `LOOSE_FEEDS_LOG_DIR` is set.
 Re-running the script reinstalls the agent, so it doubles as the upgrade path.
 
 For data layout, log paths, and recovery procedures see [`docs/operations.md`](docs/operations.md).
+
+## Resetting local state
+
+The recommendation-only refactor narrowed the state machine to `pending → {recommended, rejected, interested}` and removed `stocked` / `read` / `archived`. There is no migration script: operators of pre-refactor deployments must wipe the local SQLite database and LanceDB directory before the first run on the new code (NFR-001 in [`plan/refactor-recommendation-only-1.md`](plan/refactor-recommendation-only-1.md)).
+
+```sh
+rm -rf "$HOME/Library/Application Support/loose-feeds/loose-feeds.db" \
+       "$HOME/Library/Application Support/loose-feeds/vectors.lance"
+```
+
+Adjust the paths if `LOOSE_FEEDS_DATA_DIR` overrides the default.

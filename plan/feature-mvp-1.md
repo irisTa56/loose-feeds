@@ -4,13 +4,15 @@ version: 1.2
 date_created: 2026-05-06
 last_updated: 2026-05-06
 owner: irisTa56
-status: 'Completed'
+status: 'Superseded in part'
 tags: [feature, mvp, setup, architecture]
 ---
 
 # Introduction
 
-![Status: Completed](https://img.shields.io/badge/status-Completed-brightgreen)
+> **Superseded in part by [`plan/refactor-recommendation-only-1.md`](refactor-recommendation-only-1.md).** The stack / direct-add path, the three-action card UI, and the six-state lifecycle described below no longer reflect the codebase; the recommendation-only refactor collapsed the state machine to `pending → {recommended, rejected, interested}`, replaced `stack_url` with `submit_url`, and narrowed the UI to two buttons. The ingest, embedding, MCP, and infrastructure portions of this plan still hold.
+
+![Status: Superseded in part](https://img.shields.io/badge/status-Superseded%20in%20part-orange)
 
 This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope:
 

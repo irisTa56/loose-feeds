@@ -19,9 +19,9 @@ A self-hosted sidecar that ingests web articles, performs deterministic pre-filt
 
 ## 2. Background
 
-Loose Feeds sits between collection (RSS / scrape / direct add) and consumers.
-It owns ingestion, embedding, state, and UI; it does not know about any specific downstream system.
-Consumers read the resulting "stocked" list via HTTP API; Loose Feeds itself does not push to any external library.
+Loose Feeds sits between collection (RSS / scrape / direct add) and downstream readers / agents.
+It owns ingestion, embedding, state, and UI for the recommendation step; it does not know about any specific downstream system.
+Loose Feeds exposes the recommended list via HTTP and MCP; readers and agents own their own downstream state.
 
 The guiding principle: keep deterministic work out of the LLM, and reserve LLM calls for the one step that genuinely benefits from judgement — recommend / reject with a short rationale and excerpt.
 
@@ -34,9 +34,6 @@ The guiding principle: keep deterministic work out of the LLM, and reserve LLM c
 [External recommender (scheduled LLM task)]
   Pulls pending via MCP, marks recommended/rejected, writes summaries back
 
-[External consumers]
-  Read stocked list via HTTP API; report completion via status API
-
 [Access]
   Private network (e.g. Tailscale); not publicly exposed
 ```
@@ -45,8 +42,8 @@ The guiding principle: keep deterministic work out of the LLM, and reserve LLM c
 
 ### 4.1 In scope
 
-- Recommend-card UI showing only `status=recommended`, with three actions: *Not interested* → `rejected`, *Read* → `read`, *Stock* → `stocked`.
-- Direct-add of arbitrary URLs into `stocked` from share sheets or agents (HTTP and MCP).
+- Recommend-card UI showing only `status=recommended`, with two actions: *興味あり* → `interested`, *興味なし* → `rejected`.
+- Direct submission of arbitrary URLs as `pending` from share sheets or agents (HTTP and MCP), queued for the next recommender pass.
 - Semantic search across all ingested articles regardless of state.
 - Hands-off ingest: launchd-resident server with crash recovery and tolerant startup (missing or malformed `sites.toml` does not crash the process).
 
@@ -55,7 +52,8 @@ The guiding principle: keep deterministic work out of the LLM, and reserve LLM c
 - Reading experience: no in-app reader, no highlighting, no annotation.
 - Multi-user / multi-tenant operation, public exposure, or auth.
 - Long-term snapshot or full-article archival; extracted text is kept only for embedding and search.
-- Pushing items into any specific downstream system; that is the consumer's job.
+- Pushing items into any specific downstream system; readers / agents subscribe to recommended articles via HTTP / MCP and own their downstream state.
+- Tracking user-side post-recommendation state (read, saved, archived); the in-app signal captures only "interested" vs. "rejected" for the recommender.
 - Re-ranking after the recommender has decided; once an item is `recommended` or `rejected`, only the user moves it.
 
 ## 5. Functional Requirements
@@ -91,24 +89,21 @@ The LLM is not asked to reason about elapsed time.
 
 | state         | meaning                                                     | written by                                |
 |---------------|-------------------------------------------------------------|-------------------------------------------|
-| `pending`     | ingested, not yet evaluated                                 | ingest job                                |
+| `pending`     | ingested or user-submitted, not yet evaluated               | ingest job, or user submission (HTTP / MCP) |
 | `recommended` | recommender decided "worth reading" (shown in UI)           | recommender (MCP)                         |
 | `rejected`    | recommender or user decided "skip" (kept as negative signal)| recommender (MCP) or user (HTTP)          |
-| `read`        | user marked read (DB archive only, not forwarded anywhere)  | user (HTTP)                               |
-| `stocked`     | user marked to read later, or direct-add                    | user (HTTP) or direct-add (HTTP / MCP)    |
-| `archived`    | downstream consumer reported completion                     | consumer (HTTP)                           |
+| `interested`  | user signalled positive interest from the card UI           | user (HTTP)                               |
 
 Allowed transitions:
 
 - `pending → recommended | rejected` — recommender only.
-- `recommended → rejected | read | stocked` — user, from the card UI.
-- `stocked → archived` — consumer, after it has finished processing the item.
+- `recommended → interested | rejected` — user, from the card UI.
 - All other transitions are rejected.
 
 ### 5.4 MCP server (stdio)
 
-The MCP surface is for the recommender (LLM).
-User-driven and consumer-driven transitions go through the HTTP API in §5.5; MCP exposes only what the recommender needs.
+The MCP surface is for the recommender (LLM) and for agent-style URL submission.
+User-driven UI transitions go through the HTTP API in §5.5; MCP exposes the recommender toolset plus `submit_url`.
 
 | tool                                                          | purpose                                                          |
 |---------------------------------------------------------------|------------------------------------------------------------------|
@@ -118,24 +113,24 @@ User-driven and consumer-driven transitions go through the HTTP API in §5.5; MC
 | `mark_recommended(id, summary, reason)`                       | `pending → recommended`; persists summary and reason.            |
 | `mark_rejected(id, reason)`                                   | `pending → rejected`.                                            |
 | `search_articles(query, status_filter)`                       | Semantic search across all articles.                             |
-| `stack_url(url, source_hint)`                                 | Add a URL directly as `stocked`.                                 |
+| `submit_url(url, source_hint)`                                | Add a URL as `pending` for the next recommender pass.            |
 
 State transitions are explicit per-tool (no generic `set_status`).
 No score parameter — recommend / reject is binary, since absolute scores drift across models.
-Pushing to external systems is HTTP-only.
 
 ### 5.5 HTTP API
 
-The HTTP surface serves the card UI (user) and downstream consumers. The recommender does not use it.
+The HTTP surface serves the card UI (user) and external URL submitters. The recommender does not use it.
 
-| endpoint                       | method | purpose                                                        |
-|--------------------------------|--------|----------------------------------------------------------------|
-| `/api/stack`                   | POST   | Add a URL directly as `stocked` (share sheets, agents).        |
-| `/api/articles`                | GET    | List articles (filter by `status`).                            |
-| `/api/articles/<id>/status`    | POST   | Transition state. Allowed transitions per §5.3; others 409.    |
-| `/api/jobs/ingest`             | POST   | Manually trigger the ingest job.                               |
+| endpoint                              | method | purpose                                                        |
+|---------------------------------------|--------|----------------------------------------------------------------|
+| `/api/articles`                       | POST   | Submit a URL as `pending` (share sheets, agents).              |
+| `/api/articles`                       | GET    | List articles (filter by `status`).                            |
+| `/api/articles/<id>/interested`       | POST   | `recommended → interested`; 404 / 409 otherwise.               |
+| `/api/articles/<id>/rejected`         | POST   | `recommended → rejected`; 404 / 409 otherwise.                 |
+| `/api/jobs/ingest`                    | POST   | Manually trigger the ingest job.                               |
 
-Card-UI actions (*Not interested* / *Read* / *Stock*) and consumer completion reports both go through `/api/articles/<id>/status`.
+Card-UI actions are *興味あり* (`POST /api/articles/<id>/interested`) and *興味なし* (`POST /api/articles/<id>/rejected`); both delegate to the same state-machine entry point as the JSON endpoints.
 The same URL submitted twice does not create a duplicate row; deduplication uses the canonical URL produced by the tracking-parameter stripping described in §5.1.
 
 ## 6. Non-Functional Requirements
@@ -161,7 +156,7 @@ Heavier evaluation is out of scope unless a regression forces it.
 
 ## 8. Phasing
 
-- **Phase 1 — MVP.** RSS ingest + minimal direct scrape, embeddings + LanceDB, HTMX card stack with three actions (ingest-order, no decay), stocked-list HTTP API, MCP minimal toolset with `prefilter_strategy="none"`, launchd resident.
+- **Phase 1 — MVP.** RSS ingest + minimal direct scrape, embeddings + LanceDB, HTMX card stack with two actions (ingest-order, no decay), user URL submission path (HTTP and MCP), MCP minimal toolset with `prefilter_strategy="none"`, launchd resident.
 - **Phase 2 — Build-out.** Non-RSS 3-stage fallback, `vector_topk` / `hybrid` pre-filter, per-site time decay applied to card ordering, direct-add paths polished (e.g. Apple Shortcuts).
 - **Phase 3 — Tuning.** Recommender frequency tuning, observe Mac-off misses, signal-weight adjustments; optionally let the recommender return an `urgency_class` to dynamically adjust half-life.
 

@@ -163,11 +163,12 @@ Heavier evaluation is out of scope unless a regression forces it.
 - Track *user-override rate* (the share of `recommended` cards the user immediately moves to `rejected`) as a trend, not against a fixed threshold.
 - After enabling pre-filter (Phase 2), reserve a small random fraction of `pending` items to bypass it, so silent recall regressions are observable.
 - For selector inference, alarm on empty extractions per source — the sign that a site redesign broke an inferred selector.
+- **Feed stoppage detection (Phase 2).** The Phase 1 ingest layer logs fetch failures and parse failures at ERROR level but does not persist them, so a feed that has been 404 for a month is invisible without `grep`ing the logs. Phase 2 extends `feed_state` with `last_success_at`, `consecutive_failures`, and `last_entry_published_at`, and surfaces threshold breaches as a badge on the `/sites` page. Two failure modes to distinguish: (a) feed is dead (HTTP / DNS / TLS failure persists for N ticks) and (b) feed is up but stale (no new entries for `k × half_life_days`). This belongs with the empty-extraction alarm above — both are "sites that quietly broke" signals consumed in the same UI.
 
 ## 8. Phasing
 
 - **Phase 1 — MVP.** RSS ingest + minimal direct scrape, embeddings + LanceDB, HTMX card stack with two actions (ingest-order, no decay), user URL submission path (HTTP and MCP), MCP minimal toolset with `prefilter_strategy="none"`, launchd resident.
-- **Phase 2 — Build-out.** Non-RSS 3-stage fallback, `vector_topk` / `hybrid` pre-filter, per-site time decay applied to card ordering, direct-add paths polished (e.g. Apple Shortcuts).
+- **Phase 2 — Build-out.** Non-RSS 3-stage fallback, `vector_topk` / `hybrid` pre-filter, per-site time decay applied to card ordering, direct-add paths polished (e.g. Apple Shortcuts), site-health surface on `/sites` (selector empty-extraction alarm + feed stoppage detection per §7), "ありがちパス" heuristic appended to `discover_site` for sites without `<link rel="alternate">` (RISK-001).
 - **Phase 3 — Tuning.** Recommender frequency tuning, observe Mac-off misses, signal-weight adjustments; optionally let the recommender return an `urgency_class` to dynamically adjust half-life.
 
 ## 9. Risks and Open Questions

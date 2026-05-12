@@ -218,7 +218,13 @@ def main() -> None:
     embedder = build_embedder(settings)
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
     http_client = httpx.AsyncClient(timeout=30.0)
-    components = Components(meta=meta, vector=vector, embedder=embedder, http_client=http_client)
+    components = Components(
+        meta=meta,
+        vector=vector,
+        embedder=embedder,
+        http_client=http_client,
+        sites_toml_path=settings.resolved_sites_toml_path,
+    )
     server = build_mcp_server(components)
     try:
         server.run(transport="stdio")

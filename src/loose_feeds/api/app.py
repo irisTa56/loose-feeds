@@ -43,7 +43,13 @@ def _build_default_components(settings: AppSettings) -> Components:
     embedder = build_embedder(settings)
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
     http_client = httpx.AsyncClient(timeout=30.0)
-    return Components(meta=meta, vector=vector, embedder=embedder, http_client=http_client)
+    return Components(
+        meta=meta,
+        vector=vector,
+        embedder=embedder,
+        http_client=http_client,
+        sites_toml_path=settings.resolved_sites_toml_path,
+    )
 
 
 def create_app(

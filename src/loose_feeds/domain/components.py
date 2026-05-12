@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -20,3 +21,4 @@ class Components:
     vector: VectorStore
     embedder: Embedder
     http_client: httpx.AsyncClient
+    sites_toml_path: Path | None = None

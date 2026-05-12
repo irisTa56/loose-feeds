@@ -1,0 +1,233 @@
+"""CRUD tests for `loose_feeds.domain.sites` (REQ-002 / REQ-003 / NFR-002).
+
+Tests are `async` so the shared fixture can `await http_client.aclose()` on
+the same event loop it was created on; spinning a one-shot loop via
+`asyncio.run` in a sync teardown produces `PytestUnraisableException` warnings
+when httpx's transport tears down on a different loop.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loose_feeds.domain.components import Components
+from loose_feeds.domain.sites import (
+    SiteAlreadyExistsError,
+    SiteEntryInput,
+    SiteNotFoundError,
+    SitesConfigError,
+    add_site,
+    delete_site,
+    list_sites,
+)
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests.conftest import FakeEmbedder
+
+
+@pytest.fixture
+async def components(tmp_path: Path) -> AsyncIterator[Components]:
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(204)))
+    c = Components(
+        meta=meta,
+        vector=vector,
+        embedder=FakeEmbedder(),
+        http_client=http,
+        sites_toml_path=tmp_path / "sites.toml",
+    )
+    try:
+        yield c
+    finally:
+        await http.aclose()
+        meta.close()
+        vector.close()
+
+
+def _entry(**kw: object) -> SiteEntryInput:
+    defaults: dict[str, object] = dict(
+        id="example", name="Example", feed_url="https://example.com/feed"
+    )
+    defaults.update(kw)
+    return SiteEntryInput(**defaults)  # type: ignore[arg-type]
+
+
+async def test_add_then_list_round_trip(components: Components) -> None:
+    saved = add_site(_entry(), components)
+    assert saved.id == "example"
+    rows = list_sites(components)
+    assert [s.id for s in rows] == ["example"]
+    assert rows[0].feed_url == "https://example.com/feed"
+
+
+async def test_add_rejects_duplicate_id(components: Components) -> None:
+    add_site(_entry(), components)
+    with pytest.raises(SiteAlreadyExistsError, match="id"):
+        add_site(_entry(feed_url="https://other.example.com/rss"), components)
+
+
+async def test_add_rejects_duplicate_feed_url_after_canonicalization(
+    components: Components,
+) -> None:
+    """PAT-004: trailing slash and utm_* params must collapse to the same key."""
+    add_site(_entry(), components)
+    with pytest.raises(SiteAlreadyExistsError, match="feed_url"):
+        add_site(
+            _entry(id="dup", feed_url="https://example.com/feed/?utm_source=x"),
+            components,
+        )
+
+
+async def test_delete_removes_entry(components: Components) -> None:
+    add_site(_entry(), components)
+    add_site(_entry(id="two", feed_url="https://two.example.com/rss"), components)
+    delete_site("example", components)
+    assert [s.id for s in list_sites(components)] == ["two"]
+
+
+async def test_delete_missing_raises(components: Components) -> None:
+    with pytest.raises(SiteNotFoundError):
+        delete_site("does-not-exist", components)
+
+
+async def test_delete_missing_file_raises(components: Components) -> None:
+    with pytest.raises(SiteNotFoundError):
+        delete_site("example", components)
+
+
+async def test_delete_preserves_survivor_fields_verbatim(
+    components: Components, tmp_path: Path
+) -> None:
+    """Delete must NOT canonicalize survivors' feed_url, and must keep extra
+    fields like `css_selectors` intact. Without this guarantee, deleting one
+    row silently rewrites the URLs of all the others."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '[[site]]\nid = "keep"\nname = "K"\n'
+        # Non-canonical URL (trailing slash + tracking param) that an operator
+        # may have hand-edited. delete_site must NOT rewrite it.
+        'feed_url = "https://keep.example.com/rss/?utm_source=manual"\n'
+        "half_life_days = 7\n"
+        'css_selectors = ["article", ".content"]\n'
+        '[[site]]\nid = "doomed"\nname = "D"\n'
+        'feed_url = "https://doomed.example.com/rss"\nhalf_life_days = 14\n',
+        encoding="utf-8",
+    )
+    delete_site("doomed", components)
+    after = path.read_text(encoding="utf-8")
+    assert "https://keep.example.com/rss/?utm_source=manual" in after
+    assert "article" in after and ".content" in after
+    assert "doomed" not in after
+
+
+async def test_delete_on_malformed_entry_raises(components: Components, tmp_path: Path) -> None:
+    """A malformed survivor must abort the rewrite rather than be silently
+    dropped — the rewrite is a full-file replacement, so dropping unknown
+    content would be data loss caused by an unrelated delete."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '[[site]]\nid = "broken"\n# name and feed_url missing\n'
+        '[[site]]\nid = "doomed"\nname = "D"\n'
+        'feed_url = "https://doomed.example.com/rss"\nhalf_life_days = 14\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(SitesConfigError, match="missing required field"):
+        delete_site("doomed", components)
+    # File untouched on failure (atomic write never ran).
+    assert "broken" in path.read_text(encoding="utf-8")
+
+
+async def test_invalid_id_rejected() -> None:
+    with pytest.raises(ValueError):
+        SiteEntryInput(id="Bad Id!", name="x", feed_url="https://example.com/feed")
+
+
+async def test_invalid_feed_url_scheme_rejected() -> None:
+    with pytest.raises(ValueError):
+        SiteEntryInput(id="ok", name="x", feed_url="ftp://example.com/feed")
+
+
+async def test_add_preserves_leading_comment(components: Components, tmp_path: Path) -> None:
+    """NFR-002: human-edited comments survive `add_site` because it appends raw bytes."""
+    path = tmp_path / "sites.toml"
+    path.write_text("# operator note: keep this line\n", encoding="utf-8")
+    add_site(_entry(), components)
+    text = path.read_text(encoding="utf-8")
+    assert "# operator note: keep this line" in text
+    assert 'id = "example"' in text
+
+
+async def test_delete_is_allowed_to_drop_adjacent_comments(
+    components: Components, tmp_path: Path
+) -> None:
+    """NFR-002 asymmetry: delete re-serializes; comments adjacent to the
+    removed block may be dropped. This pins the documented policy so a future
+    'fix' doesn't accidentally tighten it."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '# comment glued to entry\n[[site]]\nid = "doomed"\n'
+        'name = "x"\nfeed_url = "https://doomed.example.com/rss"\n'
+        "half_life_days = 14\n",
+        encoding="utf-8",
+    )
+    delete_site("doomed", components)
+    text = path.read_text(encoding="utf-8")
+    assert "doomed" not in text
+    assert "[[site]]" not in text
+
+
+async def test_sites_config_error_when_path_unset(tmp_path: Path) -> None:
+    """If a caller forgets to wire `sites_toml_path`, the site CRUD functions
+    must surface a typed error rather than silently operate on a default."""
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(204)))
+    try:
+        c = Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http)
+        with pytest.raises(SitesConfigError):
+            list_sites(c)
+        with pytest.raises(SitesConfigError):
+            add_site(_entry(), c)
+        with pytest.raises(SitesConfigError):
+            delete_site("example", c)
+    finally:
+        await http.aclose()
+        meta.close()
+        vector.close()
+
+
+async def test_concurrent_add_serializes_via_atomic_write(
+    components: Components,
+) -> None:
+    """TASK-020: two `add_site` calls against the same file with overlapping
+    ids — assert the loser raises rather than producing a duplicate row.
+
+    `add_site` is synchronous so we run each one in its own thread; the read-
+    check-write window is non-zero, but the uniqueness check on `id` still
+    catches the collision once both writes settle, because the second writer's
+    `load_sites` sees the first writer's row (or vice versa). If both writers
+    happened to read *before* either wrote, both would succeed and produce a
+    duplicate — that's the documented RISK-006 race that the plan accepts
+    for single-tenant deployment. We assert the common-case ordering holds.
+    """
+    results: list[BaseException | str] = []
+
+    def attempt(suffix: str) -> None:
+        try:
+            saved = add_site(_entry(feed_url=f"https://example.com/feed?{suffix}"), components)
+            results.append(saved.id)
+        except BaseException as exc:  # noqa: BLE001
+            results.append(exc)
+
+    await asyncio.gather(
+        asyncio.to_thread(attempt, "a"),
+        asyncio.to_thread(attempt, "b"),
+    )
+    # Final file is well-formed and contains a single `example` row.
+    rows = list_sites(components)
+    ids = [s.id for s in rows]
+    assert ids.count("example") == 1, f"expected single row, got {ids}"

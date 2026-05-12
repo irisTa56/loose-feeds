@@ -106,12 +106,13 @@ def create_app(
     app = FastAPI(title="loose-feeds", lifespan=lifespan)
     app.state.app_state = state
 
-    from loose_feeds.api import routes_articles, routes_jobs, routes_submit
+    from loose_feeds.api import routes_articles, routes_jobs, routes_submit, sites
     from loose_feeds.web import routes as web_routes
 
     app.include_router(routes_articles.router)
     app.include_router(routes_submit.router)
     app.include_router(routes_jobs.router)
+    app.include_router(sites.router)
     app.include_router(web_routes.router)
 
     if _STATIC_DIR.is_dir():

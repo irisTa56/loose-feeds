@@ -1,0 +1,160 @@
+"""FastAPI router for site management (REQ-005).
+
+Wires the `domain/discover` + `domain/sites` functions to HTTP endpoints.
+`map_site_error` centralizes the domain-exception → HTTP-status mapping
+(PAT-002) and is reused by the HTMX layer in `web/routes.py` so the two
+surfaces cannot drift.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, HttpUrl
+
+from loose_feeds.api.app import AppState, get_state
+from loose_feeds.config.sites import SiteConfig
+from loose_feeds.domain.discover import (
+    DiscoveryError,
+    UnreachableURLError,
+    UnsafeURLError,
+    discover_site,
+)
+from loose_feeds.domain.sites import (
+    SiteAlreadyExistsError,
+    SiteEntryInput,
+    SiteNotFoundError,
+    add_site,
+    delete_site,
+    list_sites,
+)
+
+router = APIRouter(prefix="/api/sites")
+
+
+# Domain exception → HTTP status. Order matters: each entry is checked with
+# `isinstance` top-to-bottom, so the most-specific subclasses MUST come first.
+# A subclass added later that needs a different status must be inserted above
+# its parent — otherwise it silently inherits the parent's mapping.
+_SITE_ERROR_STATUS: tuple[tuple[type[Exception], int], ...] = (
+    (UnsafeURLError, 400),  # SEC-001: scheme / private-address refusal
+    (UnreachableURLError, 502),
+    (DiscoveryError, 502),
+    (SiteAlreadyExistsError, 409),
+    (SiteNotFoundError, 404),
+)
+
+
+def map_site_error(exc: Exception) -> HTTPException:
+    """Translate a domain exception into an `HTTPException` (PAT-002).
+
+    Returns the exception rather than raising — unlike
+    `api/transitions.py::apply_transition`, this helper is shared with the
+    HTMX layer (TASK-014) which needs the option of rendering an inline error
+    fragment instead of letting FastAPI handle the exception. The HTTP-side
+    callers wrap the return value in `raise ... from exc`.
+    """
+    for cls, status in _SITE_ERROR_STATUS:
+        if isinstance(exc, cls):
+            detail = f"discovery failed: {exc}" if isinstance(exc, DiscoveryError) else str(exc)
+            return HTTPException(status_code=status, detail=detail)
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+class DiscoverBody(BaseModel):
+    url: HttpUrl
+
+
+class DiscoveryCandidateOut(BaseModel):
+    feed_url: str
+    feed_type: str
+    title: str
+    entry_count: int
+    suggested_id: str
+    suggested_name: str
+
+
+class DiscoveryResultOut(BaseModel):
+    source_url: str
+    candidates: list[DiscoveryCandidateOut]
+
+
+class SiteOut(BaseModel):
+    id: str
+    name: str
+    feed_url: str
+    half_life_days: int
+
+
+class SiteListOut(BaseModel):
+    sites: list[SiteOut]
+
+
+def _site_to_out(s: SiteConfig) -> SiteOut:
+    return SiteOut(
+        id=s.id,
+        name=s.name,
+        feed_url=s.feed_url,
+        half_life_days=s.half_life_days,
+    )
+
+
+@router.post("/discover", response_model=DiscoveryResultOut)
+async def post_discover(
+    body: DiscoverBody,
+    state: Annotated[AppState, Depends(get_state)],
+) -> DiscoveryResultOut:
+    try:
+        result = await discover_site(str(body.url), state.components)
+    except DiscoveryError as exc:
+        raise map_site_error(exc) from exc
+    return DiscoveryResultOut(
+        source_url=result.source_url,
+        candidates=[
+            DiscoveryCandidateOut(
+                feed_url=c.feed_url,
+                feed_type=c.feed_type,
+                title=c.title,
+                entry_count=c.entry_count,
+                suggested_id=c.suggested_id,
+                suggested_name=c.suggested_name,
+            )
+            for c in result.candidates
+        ],
+    )
+
+
+@router.get("", response_model=SiteListOut)
+def get_sites(
+    state: Annotated[AppState, Depends(get_state)],
+) -> SiteListOut:
+    return SiteListOut(sites=[_site_to_out(s) for s in list_sites(state.components)])
+
+
+@router.post("", response_model=SiteOut, status_code=201)
+def post_site(
+    body: SiteEntryInput,
+    state: Annotated[AppState, Depends(get_state)],
+) -> SiteOut:
+    # `SiteEntryInput` is the domain validator; FastAPI runs it on the request
+    # body so a malformed `id` / `feed_url` becomes a standard 422 without a
+    # second validation pass here. The model's `feed_url` validator also
+    # canonicalizes the URL (PAT-004) so the value reaches `add_site` already
+    # normalized.
+    try:
+        site = add_site(body, state.components)
+    except SiteAlreadyExistsError as exc:
+        raise map_site_error(exc) from exc
+    return _site_to_out(site)
+
+
+@router.delete("/{site_id}", status_code=204)
+def delete_site_route(
+    site_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> None:
+    try:
+        delete_site(site_id, state.components)
+    except SiteNotFoundError as exc:
+        raise map_site_error(exc) from exc

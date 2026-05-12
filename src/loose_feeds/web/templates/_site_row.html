@@ -1,0 +1,13 @@
+<div class="site-row" id="site-{{ s.id }}">
+  <div>
+    <strong>{{ s.name }}</strong>
+    <div class="meta">
+      <code>{{ s.id }}</code> · <a href="{{ s.feed_url }}" target="_blank" rel="noopener">{{ s.feed_url }}</a>
+      · half-life {{ s.half_life_days }}d
+    </div>
+  </div>
+  <button hx-post="/ui/sites/{{ s.id }}/delete"
+          hx-target="#site-{{ s.id }}"
+          hx-swap="outerHTML"
+          hx-confirm="Delete site {{ s.id }}?">Delete</button>
+</div>

@@ -21,8 +21,19 @@ def make_ingest_job(
     vector: VectorStore,
     embedder: Embedder,
 ) -> Callable[[], Awaitable[None]]:
+    # Closure-local memo of the previous tick's site id set so the runner can
+    # log when operators add/remove entries between ticks (REQ-008). No
+    # caching of the parsed `sites.toml` itself — `load_sites` re-reads on
+    # every tick so the next ingest pass always picks up new entries.
+    previous_ids: set[str] = set()
+
     async def _job() -> None:
+        nonlocal previous_ids
         sites = load_sites(settings.resolved_sites_toml_path)
+        current_ids = {s.id for s in sites}
+        if current_ids != previous_ids:
+            logger.info("sites reloaded: %d entries", len(current_ids))
+            previous_ids = current_ids
         if not sites:
             logger.warning("ingest skipped: no sites configured")
             return

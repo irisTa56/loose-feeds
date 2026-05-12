@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>loose-feeds — sites</title>
+  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <!-- response-targets keeps non-2xx responses swappable so the same
+       `map_site_error` mapping the JSON API uses can render inline error
+       fragments here without dropping the response status code. -->
+  <script src="https://unpkg.com/htmx.org@1.9.12/dist/ext/response-targets.js"></script>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+    nav { margin-bottom: 1.5rem; }
+    nav a { color: #0366d6; text-decoration: none; margin-right: 1rem; }
+    h1 { margin-top: 0; }
+    h2 { font-size: 1.1rem; margin-top: 2rem; }
+    form.row { display: flex; gap: .5rem; align-items: center; }
+    form.row input[type="url"] { flex: 1; padding: .4rem; }
+    button { padding: .4rem .8rem; cursor: pointer; }
+    .candidate, .site-row { border: 1px solid #ddd; border-radius: 8px; padding: .8rem; margin-bottom: .8rem; }
+    .candidate dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .8rem; margin: .4rem 0; }
+    .candidate dt { color: #666; }
+    .candidate label { display: block; margin-top: .4rem; font-size: .9rem; color: #444; }
+    .candidate input[type="text"] { width: 100%; padding: .3rem; box-sizing: border-box; }
+    .site-row { display: flex; justify-content: space-between; align-items: center; }
+    .site-row .meta { font-size: .85rem; color: #666; }
+    .error { color: #b00020; background: #fdecea; padding: .6rem; border-radius: 6px; }
+    .empty { color: #888; text-align: center; padding: 1.5rem 0; }
+    .htmx-indicator { display: none; color: #888; margin-left: .5rem; }
+    .htmx-request .htmx-indicator { display: inline; }
+  </style>
+</head>
+<body hx-ext="response-targets">
+  <nav><a href="/">← Recommended</a></nav>
+  <h1>Sites</h1>
+
+  <h2>Add by URL</h2>
+  <form class="row"
+        hx-post="/ui/sites/discover"
+        hx-target="#discovery-result"
+        hx-swap="innerHTML">
+    <input type="url" name="url" required placeholder="https://example.com">
+    <button type="submit">Discover</button>
+    <span class="htmx-indicator">discovering…</span>
+  </form>
+  <div id="discovery-result"></div>
+
+  <h2>Registered</h2>
+  <div id="sites-table">
+    {% for s in sites %}
+      {% include "_site_row.html" %}
+    {% endfor %}
+  </div>
+</body>
+</html>

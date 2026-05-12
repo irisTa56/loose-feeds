@@ -44,6 +44,7 @@ The guiding principle: keep deterministic work out of the LLM, and reserve LLM c
 
 - Recommend-card UI showing only `status=recommended`, with two actions: *興味あり* → `interested`, *興味なし* → `rejected`.
 - Direct submission of arbitrary URLs as `pending` from share sheets or agents (HTTP and MCP), queued for the next recommender pass.
+- Site management surface (`/sites` HTMX page, `POST /api/sites/discover`, `/api/sites` CRUD, parallel MCP tools) for auto-discovering feeds from a site URL and persisting them to `sites.toml` without hand-editing. Phase 2's selector inference will extend the same `/sites` page rather than introduce a new surface.
 - Semantic search across all ingested articles regardless of state.
 - Hands-off ingest: launchd-resident server with crash recovery and tolerant startup (missing or malformed `sites.toml` does not crash the process).
 
@@ -114,6 +115,10 @@ User-driven UI transitions go through the HTTP API in §5.5; MCP exposes the rec
 | `mark_rejected(id, reason)`                                   | `pending → rejected`.                                            |
 | `search_articles(query, status_filter)`                       | Semantic search across all articles.                             |
 | `submit_url(url, source_hint)`                                | Add a URL as `pending` for the next recommender pass.            |
+| `discover_site(url)`                                          | Return RSS / Atom feed candidates discovered from a site URL.    |
+| `add_site(id, name, feed_url, half_life_days)`                | Persist a new site to `sites.toml`.                              |
+| `list_sites()`                                                | Read the current sites from `sites.toml`.                        |
+| `delete_site(site_id)`                                        | Remove a site from `sites.toml`.                                 |
 
 State transitions are explicit per-tool (no generic `set_status`).
 No score parameter — recommend / reject is binary, since absolute scores drift across models.
@@ -129,6 +134,11 @@ The HTTP surface serves the card UI (user) and external URL submitters. The reco
 | `/api/articles/<id>/interested`       | POST   | `recommended → interested`; 404 / 409 otherwise.               |
 | `/api/articles/<id>/rejected`         | POST   | `recommended → rejected`; 404 / 409 otherwise.                 |
 | `/api/jobs/ingest`                    | POST   | Manually trigger the ingest job.                               |
+| `/api/sites`                          | GET    | List configured sites.                                         |
+| `/api/sites`                          | POST   | Add a site to `sites.toml`.                                    |
+| `/api/sites/{id}`                     | DELETE | Remove a site.                                                 |
+| `/api/sites/discover`                 | POST   | Discover RSS / Atom feed candidates from a site URL.           |
+| `/sites`                              | GET    | HTMX site-management page (discovery + CRUD).                  |
 
 Card-UI actions are *興味あり* (`POST /api/articles/<id>/interested`) and *興味なし* (`POST /api/articles/<id>/rejected`); both delegate to the same state-machine entry point as the JSON endpoints.
 The same URL submitted twice does not create a duplicate row; deduplication uses the canonical URL produced by the tracking-parameter stripping described in §5.1.

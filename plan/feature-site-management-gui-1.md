@@ -4,13 +4,13 @@ version: 1.0
 date_created: 2026-05-12
 last_updated: 2026-05-12
 owner: irisTa56
-status: 'In progress'
+status: 'Completed'
 tags: [feature, ui, ingest, configuration]
 ---
 
 # Introduction
 
-![Status: Planned](https://img.shields.io/badge/status-Planned-blue)
+![Status: Completed](https://img.shields.io/badge/status-Completed-green)
 
 Adding RSS sources currently requires hand-editing `sites.toml` and restarting the process. This plan introduces a site management surface so an operator can paste a site URL, have the system auto-discover the feed, and persist it without touching files.
 
@@ -147,9 +147,9 @@ The discovery flow follows PAT-002: a single domain function is shared by HTTP, 
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-026 | Update `README.md` "Configuration": document that sites can now be added via `/sites` UI / `POST /api/sites` / MCP `add_site`, and that `sites.toml` is still the on-disk backend. Show the `/sites` URL alongside `/`. | | |
-| TASK-027 | Update `docs/prd.md` §4.1 / §5.5 to list the new HTTP routes and MCP tools. Note that selector inference (Phase 2) will extend the same `/sites` page rather than introduce a new surface. | | |
-| TASK-028 | This plan: flip the front-matter `status` to `Completed` and mark each TASK row's checkbox + date as the phases land. | | |
+| TASK-026 | Update `README.md` "Configuration": document that sites can now be added via `/sites` UI / `POST /api/sites` / MCP `add_site`, and that `sites.toml` is still the on-disk backend. Show the `/sites` URL alongside `/`. | ✅ | 2026-05-12 |
+| TASK-027 | Update `docs/prd.md` §4.1 / §5.5 to list the new HTTP routes and MCP tools. Note that selector inference (Phase 2) will extend the same `/sites` page rather than introduce a new surface. | ✅ | 2026-05-12 |
+| TASK-028 | This plan: flip the front-matter `status` to `Completed` and mark each TASK row's checkbox + date as the phases land. | ✅ | 2026-05-12 |
 
 ## 3. Alternatives
 

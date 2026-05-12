@@ -40,6 +40,18 @@ feed_url = "https://example.com/feed.xml"
 
 A missing or malformed `sites.toml` is logged as a warning and the server keeps running (REQ-010).
 
+### Managing sites at runtime
+
+`sites.toml` is still the on-disk backend, but sites can be added, listed, and removed without hand-editing it:
+
+- Open <http://127.0.0.1:8765/sites> for an HTMX page that auto-discovers RSS / Atom feeds from a pasted site URL and persists the selected candidate.
+- `GET /api/sites` / `POST /api/sites` / `DELETE /api/sites/{id}` for HTTP clients, plus `POST /api/sites/discover` for feed discovery.
+- MCP tools `discover_site`, `add_site`, `list_sites`, `delete_site` for agent-driven flows.
+
+Writes are atomic (temp file + `os.replace`). `add_site` appends a new `[[site]]` block as raw bytes so human-edited comments and ordering survive; `delete_site` re-serializes the remaining entries via `tomllib`, which may drop comments adjacent to the removed block (NFR-002). The scheduler reloads `sites.toml` on every tick, so a newly added site is picked up by the next ingest pass without restarting the server.
+
+The HTMX UI is unauthenticated and assumes the 127.0.0.1 / Tailscale deployment model (NFR-005). If you reverse-proxy the port to a wider network, put auth in front of it — otherwise `add_site` / `delete_site` are reachable without credentials.
+
 ## Running locally
 
 ```sh

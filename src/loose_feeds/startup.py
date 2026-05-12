@@ -13,6 +13,9 @@ import logging
 
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import VectorStore
+
+_ORPHAN_SCAN_LIMIT = 1000
 
 logger = logging.getLogger(__name__)
 
@@ -37,29 +40,43 @@ def warn_on_missing_sites(settings: AppSettings) -> bool:
     return True
 
 
-def warn_on_orphan_pending(meta: MetadataStore) -> int:
-    """Log articles in `pending` whose body never landed.
+def warn_on_orphan_pending(meta: MetadataStore, vector: VectorStore) -> int:
+    """Log articles in `pending` whose body never landed in LanceDB.
 
-    Indicates a previous ingest crashed between metadata insert and
-    content write. Phase 1 only surfaces a warning — repair (re-fetch /
-    delete) is left to the operator and the rebuild script flagged by
-    RISK-002.
+    Cross-store invariant (PAT-101): every SQLite article row must have a
+    corresponding LanceDB row carrying its body. A mismatch indicates a
+    previous ingest crashed between the SQLite insert and the LanceDB
+    upsert. Phase 1 only surfaces a warning — repair is left to the
+    operator and a future rebuild script.
 
-    Returns the orphan count so callers can aggregate (a future
-    `/health` route, a metric exporter) without re-running the query.
+    Scans up to `_ORPHAN_SCAN_LIMIT` pending rows, then asks LanceDB which
+    ids carry content in a single batch query (RISK-101 / RISK-102).
     """
-    rows = meta.list_orphan_pending()
-    if rows:
+    rows = meta.list_by_status("pending", limit=_ORPHAN_SCAN_LIMIT)
+    if not rows:
+        return 0
+    if len(rows) == _ORPHAN_SCAN_LIMIT:
+        # Silent truncation would defeat the point of an advisory check —
+        # surface the cap so the operator knows the count is a floor, not
+        # the truth.
+        logger.warning(
+            "orphan-pending scan hit the %d-row cap; counts below are a lower bound",
+            _ORPHAN_SCAN_LIMIT,
+        )
+    pending_ids = [r.id for r in rows]
+    resolved = vector.list_ids_with_content(pending_ids)
+    orphans = [r for r in rows if r.id not in resolved]
+    if orphans:
         logger.warning(
             "found %d pending article(s) with missing content (likely crashed mid-ingest); "
             "first=%s",
-            len(rows),
-            rows[0].canonical_url,
+            len(orphans),
+            orphans[0].canonical_url,
         )
-    return len(rows)
+    return len(orphans)
 
 
-def run_startup_checks(settings: AppSettings, meta: MetadataStore) -> None:
+def run_startup_checks(settings: AppSettings, meta: MetadataStore, vector: VectorStore) -> None:
     """Run all advisory checks. Never raises by design.
 
     Wrapped in a single try/except so a future schema change that breaks
@@ -69,7 +86,7 @@ def run_startup_checks(settings: AppSettings, meta: MetadataStore) -> None:
     """
     try:
         warn_on_missing_sites(settings)
-        warn_on_orphan_pending(meta)
+        warn_on_orphan_pending(meta, vector)
     except Exception:
         # Intentional broad except: REQ-010 mandates the process keeps
         # running. The traceback is captured for the operator.

@@ -10,7 +10,6 @@ CREATE TABLE IF NOT EXISTS articles (
     canonical_url TEXT UNIQUE NOT NULL,
     source_id TEXT,
     title TEXT,
-    content TEXT,
     fetched_at INTEGER,
     status TEXT NOT NULL,
     summary TEXT,
@@ -47,7 +46,6 @@ class Article:
     canonical_url: str
     source_id: str | None
     title: str | None
-    content: str | None
     fetched_at: int | None
     status: str
     summary: str | None
@@ -74,7 +72,6 @@ def _row_to_article(row: sqlite3.Row) -> Article:
         canonical_url=row["canonical_url"],
         source_id=row["source_id"],
         title=row["title"],
-        content=row["content"],
         fetched_at=row["fetched_at"],
         status=row["status"],
         summary=row["summary"],
@@ -111,7 +108,6 @@ class MetadataStore:
         status: str,
         source_id: str | None = None,
         title: str | None = None,
-        content: str | None = None,
         fetched_at: int | None = None,
         summary: str | None = None,
         reason: str | None = None,
@@ -121,16 +117,15 @@ class MetadataStore:
             self._conn.execute(
                 """
                 INSERT INTO articles
-                    (id, canonical_url, source_id, title, content, fetched_at,
+                    (id, canonical_url, source_id, title, fetched_at,
                      status, summary, reason, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     id,
                     canonical_url,
                     source_id,
                     title,
-                    content,
                     fetched_at,
                     status,
                     summary,
@@ -172,25 +167,6 @@ class MetadataStore:
             sql += " AND created_at >= ?"
             params.append(since)
         sql += " ORDER BY created_at ASC, id ASC"
-        if limit is not None:
-            sql += " LIMIT ?"
-            params.append(limit)
-        cur = self._conn.execute(sql, params)
-        return [_row_to_article(r) for r in cur.fetchall()]
-
-    def list_orphan_pending(self, limit: int | None = None) -> list[Article]:
-        """Articles in `pending` whose body never landed.
-
-        Indicates a previous ingest crashed between metadata insert and
-        content write. Schema knowledge stays here so RISK-007 migrations
-        do not leave a stale query in `__main__.py`.
-        """
-        sql = (
-            "SELECT * FROM articles "
-            "WHERE status = 'pending' AND (content IS NULL OR content = '') "
-            "ORDER BY created_at ASC, id ASC"
-        )
-        params: list[Any] = []
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)

@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from loose_feeds import startup as startup_mod
 from loose_feeds.api.app import AppState, create_app
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
@@ -97,27 +98,31 @@ def test_warn_on_missing_sites_quiet_when_present(
     ]
 
 
-async def test_warn_on_orphan_pending_detects_missing_content(
+async def test_warn_on_orphan_pending_detects_missing_lance_row(
     app_state: AppState, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """PAT-101: orphan = SQLite pending row whose id is not in LanceDB."""
     meta = app_state.components.meta
+    vector = app_state.components.vector
+    [vec] = app_state.components.embedder.embed(["seed"])
+    # SQLite-only (orphan).
     meta.insert_article(
         id="a" * 32,
         canonical_url="https://example.com/a",
         status="pending",
-        content=None,
         fetched_at=int(time.time()),
     )
+    # SQLite + LanceDB with content (healthy).
     meta.insert_article(
         id="b" * 32,
         canonical_url="https://example.com/b",
         status="pending",
-        content="real body",
         fetched_at=int(time.time()),
     )
+    vector.upsert("b" * 32, vec, int(time.time()), content="real body")
 
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        n = warn_on_orphan_pending(meta)
+        n = warn_on_orphan_pending(meta, vector)
 
     assert n == 1
     record = next(r for r in caplog.records if r.name == LOGGER_NAME)
@@ -132,22 +137,54 @@ async def test_warn_on_orphan_pending_quiet_when_clean(
     """The common production state: no orphans, no log noise.
 
     Guards against a future edit that lifts the warning out of the
-    `if rows:` branch and starts paging the operator on every boot.
+    `if orphans:` branch and starts paging the operator on every boot.
     """
     meta = app_state.components.meta
+    vector = app_state.components.vector
+    [vec] = app_state.components.embedder.embed(["seed"])
     meta.insert_article(
         id="c" * 32,
         canonical_url="https://example.com/c",
         status="pending",
-        content="real body",
         fetched_at=int(time.time()),
     )
+    vector.upsert("c" * 32, vec, int(time.time()), content="real body")
 
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        n = warn_on_orphan_pending(meta)
+        n = warn_on_orphan_pending(meta, vector)
 
     assert n == 0
     assert not [r for r in caplog.records if r.name == LOGGER_NAME]
+
+
+async def test_warn_on_orphan_pending_logs_when_scan_cap_hit(
+    app_state: AppState,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silent truncation would defeat the advisory check — when the scan
+    cap is hit, the log must announce the count is a lower bound.
+
+    The cap is monkeypatched down to 2 to keep the test cheap; the
+    production value (1000) would require seeding 1000 rows.
+    """
+    monkeypatch.setattr(startup_mod, "_ORPHAN_SCAN_LIMIT", 2)
+    meta = app_state.components.meta
+    vector = app_state.components.vector
+    for i, hex_char in enumerate(["a", "b", "c"]):
+        meta.insert_article(
+            id=hex_char * 32,
+            canonical_url=f"https://example.com/{hex_char}",
+            status="pending",
+            fetched_at=int(time.time()) + i,
+        )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        warn_on_orphan_pending(meta, vector)
+
+    assert any(
+        "scan hit the 2-row cap" in r.getMessage() for r in caplog.records if r.name == LOGGER_NAME
+    )
 
 
 async def test_run_startup_checks_swallows_exceptions(
@@ -155,21 +192,41 @@ async def test_run_startup_checks_swallows_exceptions(
 ) -> None:
     """REQ-010: a broken check must not crash the resident process."""
 
-    class ExplodingMeta:
-        def list_orphan_pending(self) -> list[object]:
-            raise RuntimeError("simulated schema break")
+    class ExplodingVector:
+        def list_ids_with_content(self, _ids: object) -> set[str]:
+            raise RuntimeError("simulated lance break")
 
     with caplog.at_level(logging.ERROR, logger=LOGGER_NAME):
-        run_startup_checks(app_state.settings, ExplodingMeta())  # type: ignore[arg-type]
+        # Force the orphan path by seeding a pending row.
+        app_state.components.meta.insert_article(
+            id="d" * 32,
+            canonical_url="https://example.com/d",
+            status="pending",
+            fetched_at=int(time.time()),
+        )
+        run_startup_checks(
+            app_state.settings,
+            app_state.components.meta,
+            ExplodingVector(),  # type: ignore[arg-type]
+        )
 
-    assert any(
-        r.name == LOGGER_NAME and "startup check failed" in r.getMessage() for r in caplog.records
-    )
+    failed = [
+        r
+        for r in caplog.records
+        if r.name == LOGGER_NAME and "startup check failed" in r.getMessage()
+    ]
+    assert failed, "expected a swallowed-exception log line"
+    # The swallow must preserve the traceback so the operator can diagnose
+    # the underlying failure — a future refactor that downgrades the log to
+    # `logger.error(...)` without `exc_info` would drop this evidence.
+    assert any("simulated lance break" in (r.exc_text or "") for r in failed)
 
 
 async def test_run_startup_checks_combines_both(
     app_state: AppState, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        run_startup_checks(app_state.settings, app_state.components.meta)
+        run_startup_checks(
+            app_state.settings, app_state.components.meta, app_state.components.vector
+        )
     assert any("sites.toml not found" in r.getMessage() for r in caplog.records)

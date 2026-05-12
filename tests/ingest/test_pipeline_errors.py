@@ -101,7 +101,14 @@ class _RaisingEmbedder:
 
 
 class _RaisingVectorStore:
-    """LanceVectorStore-shaped fake whose upsert always fails."""
+    """LanceVectorStore-shaped fake whose upsert always fails.
+
+    The MCP read (`get_content`) and startup orphan check
+    (`list_ids_with_content`) paths are not exercised by the ingest tests
+    that use this fake; route through this fake from those surfaces and
+    you will get a `NotImplementedError` rather than silent wrong-shape
+    behavior.
+    """
 
     dim = FakeEmbedder.dim
 
@@ -110,6 +117,12 @@ class _RaisingVectorStore:
 
     def search(self, *_args: object, **_kwargs: object) -> list[tuple[str, float]]:
         return []
+
+    def get_content(self, _id: str) -> str | None:
+        raise NotImplementedError("ingest-only fake")
+
+    def list_ids_with_content(self, _ids: object) -> set[str]:
+        raise NotImplementedError("ingest-only fake")
 
     def delete(self, _id: str) -> None:
         pass

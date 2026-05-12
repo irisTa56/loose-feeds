@@ -61,13 +61,18 @@ async def submit_url(
 
     aid = article_id_for(canon)
     fetched_at = int(time.time())
+    # Failure-mode note (RISK-101): SQLite is written first, so a crash
+    # between the two writes leaves a SQLite row with no LanceDB row. The
+    # IntegrityError branch below returns the winner's id without confirming
+    # the winner's body has landed in LanceDB — same orphan window as the
+    # ingest pipeline, surface moved from SQLite NULL content to a missing
+    # LanceDB row.
     try:
         components.meta.insert_article(
             id=aid,
             canonical_url=canon,
             status="pending",
             source_id=source_hint,
-            content=text,
             fetched_at=fetched_at,
         )
     except sqlite3.IntegrityError:
@@ -78,5 +83,5 @@ async def submit_url(
             return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
         raise
 
-    components.vector.upsert(aid, vec, fetched_at)
+    components.vector.upsert(aid, vec, fetched_at, content=text)
     return SubmitResult(article_id=aid, canonical_url=canon, created=True)

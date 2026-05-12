@@ -67,6 +67,11 @@ def list_pending_articles_impl(
 
 
 def get_article_content_impl(components: Components, id: str) -> dict[str, Any]:
+    # PAT-101: SQLite is authoritative for *article existence*; LanceDB is
+    # authoritative for *body availability*. A `None` content value collapses
+    # two underlying states — no LanceDB row at all, or LanceDB row with NULL
+    # content — because the recommender LLM treats them identically and falls
+    # back to title+summary. Callers MUST NOT translate `None` into a 404.
     validate_article_id(id)
     article = components.meta.get_article(id)
     if article is None:
@@ -75,7 +80,7 @@ def get_article_content_impl(components: Components, id: str) -> dict[str, Any]:
         "id": article.id,
         "canonical_url": article.canonical_url,
         "title": article.title,
-        "content": article.content,
+        "content": components.vector.get_content(id),
         "status": article.status,
         "summary": article.summary,
         "fetched_at": article.fetched_at,

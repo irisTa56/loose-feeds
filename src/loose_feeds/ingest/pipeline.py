@@ -116,11 +116,15 @@ async def _process_entry(
     aid = article_id_for(canon)
     fetched_at = entry.published_at if entry.published_at is not None else int(time.time())
 
-    insert_outcome = _safe_insert(ctx.meta, aid, canon, site, entry, text, fetched_at)
+    # Failure-mode note (RISK-101): the SQLite-first write order means a
+    # crash between the two writes leaves a SQLite row with no LanceDB row —
+    # the same orphan window as before, with the surface moved from "SQLite
+    # row with NULL content" to "SQLite row missing in LanceDB".
+    insert_outcome = _safe_insert(ctx.meta, aid, canon, site, entry, fetched_at)
     if insert_outcome is not _Outcome.NEW:
         return insert_outcome
 
-    if not _safe_vector_upsert(ctx.vector, aid, vec, fetched_at, entry.url):
+    if not _safe_vector_upsert(ctx.vector, aid, vec, fetched_at, entry.url, text):
         return _Outcome.FAILED
     return _Outcome.NEW
 
@@ -153,7 +157,6 @@ def _safe_insert(
     canon: str,
     site: SiteConfig,
     entry: FeedEntry,
-    text: str,
     fetched_at: int,
 ) -> _Outcome:
     try:
@@ -163,7 +166,6 @@ def _safe_insert(
             status="pending",
             source_id=site.id,
             title=entry.title,
-            content=text,
             fetched_at=fetched_at,
             summary=entry.summary,
         )
@@ -185,9 +187,11 @@ def _safe_vector_upsert(
     vec: list[float],
     fetched_at: int,
     url: str,
+    content: str,
 ) -> bool:
+    """Persist the embedding plus the body text colocated in LanceDB."""
     try:
-        vector.upsert(aid, vec, fetched_at)
+        vector.upsert(aid, vec, fetched_at, content=content)
     except Exception:  # noqa: BLE001
         logger.exception("vector upsert failed for %s", url)
         return False

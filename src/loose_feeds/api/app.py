@@ -77,7 +77,7 @@ def create_app(
         # closes meta / vector / http_client even if a check raises (the
         # checks themselves swallow exceptions per REQ-010, but defense
         # in depth is cheap here).
-        run_startup_checks(state.settings, state.components.meta)
+        run_startup_checks(state.settings, state.components.meta, state.components.vector)
         scheduler: IngestScheduler | None = None
         if state.settings.scheduler_enabled:
             scheduler = IngestScheduler(

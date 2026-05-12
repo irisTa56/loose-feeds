@@ -52,18 +52,24 @@ async def server_and_components(
         await components.http_client.aclose()
 
 
-def _seed_pending(components: Components, url: str, text: str = "body content") -> str:
+def _seed_pending(
+    components: Components,
+    url: str,
+    text: str = "body content",
+    *,
+    body_in_vector: bool = True,
+) -> str:
     aid = article_id_for(url)
-    [vec] = components.embedder.embed([text])
     components.meta.insert_article(
         id=aid,
         canonical_url=url,
         status="pending",
         title="t",
-        content=text,
         fetched_at=int(time.time()),
     )
-    components.vector.upsert(aid, vec, int(time.time()))
+    if body_in_vector:
+        [vec] = components.embedder.embed([text])
+        components.vector.upsert(aid, vec, int(time.time()), content=text)
     return aid
 
 
@@ -145,6 +151,21 @@ async def test_get_article_content_returns_body(
     assert payload["content"] == "hello body"
 
 
+async def test_get_article_content_returns_none_when_body_missing(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """PAT-101: SQLite row present, LanceDB row absent — degraded but not error."""
+    mcp, components = server_and_components
+    aid = _seed_pending(
+        components, "https://example.com/missing", text="ignored", body_in_vector=False
+    )
+    result = await mcp.call_tool("get_article_content", {"id": aid})
+    payload = result.structured_content
+    assert payload is not None
+    assert payload["content"] is None
+    assert payload["id"] == aid
+
+
 async def test_search_articles_filters_by_status(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:
@@ -154,7 +175,7 @@ async def test_search_articles_filters_by_status(
         id="c" * 32, canonical_url="https://example.com/s2", status="recommended"
     )
     [vec] = components.embedder.embed(["alpha bravo charlie"])
-    components.vector.upsert("c" * 32, vec, int(time.time()))
+    components.vector.upsert("c" * 32, vec, int(time.time()), content="alpha bravo charlie")
 
     result = await mcp.call_tool(
         "search_articles", {"query": "alpha bravo", "status_filter": "recommended"}

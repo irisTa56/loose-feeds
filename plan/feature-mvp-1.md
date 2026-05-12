@@ -241,6 +241,7 @@ Each test ships in the same phase as its implementation (CON-003). `mise run pre
 ## 8. Related Specifications / Further Reading
 
 - [`docs/prd.md`](../docs/prd.md) — Loose Feeds PRD (parent spec for this plan)
+- [`refactor-content-storage-lancedb-1.md`](refactor-content-storage-lancedb-1.md) — introduces PAT-101 (article body colocated in LanceDB) and redefines the orphan-pending window as a cross-store check.
 - [trafilatura](https://github.com/adbar/trafilatura) — Content extraction
 - [FastMCP](https://github.com/PrefectHQ/fastmcp) — MCP stdio server
 - [LanceDB](https://lancedb.github.io/lancedb/) — Vector store

@@ -167,8 +167,9 @@ async def test_submit_url_concurrent_insert_returns_existing_id(
         meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
     )
     try:
-        # (1) Parallel writer's row already exists.
-        meta.insert_article(id=winner_id, canonical_url=canon, status="pending", content="winner")
+        # (1) Parallel writer's row already exists. Body lives in LanceDB.
+        meta.insert_article(id=winner_id, canonical_url=canon, status="pending")
+        vector.upsert(winner_id, [0.0] * FakeEmbedder.dim, fetched_at=1, content="winner")
 
         # (2) First dedup lookup misses; subsequent lookups hit real SQLite.
         real_lookup = meta.get_by_canonical_url

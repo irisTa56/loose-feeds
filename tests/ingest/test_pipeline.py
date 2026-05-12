@@ -105,6 +105,8 @@ async def test_ingest_dedupe_and_persist(
 
     for art in pending:
         assert art.id == article_id_for(art.canonical_url)
+        body = vec.get_content(art.id)
+        assert body is not None and body.strip() != ""
 
     assert len(vec) == 2
 

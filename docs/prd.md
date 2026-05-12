@@ -61,7 +61,7 @@ The guiding principle: keep deterministic work out of the LLM, and reserve LLM c
 ### 5.1 Ingest job
 
 Async job inside the server, on a fixed interval and via `POST /api/jobs/ingest`.
-Steps: fetch new entries → extract main content → embed → persist to LanceDB (vectors) + SQLite (metadata) with `status=pending`.
+Steps: fetch new entries → extract main content → embed → persist to LanceDB (vector + extracted body) + SQLite (relational metadata only) with `status=pending` (see [`plan/refactor-content-storage-lancedb-1.md`](../plan/refactor-content-storage-lancedb-1.md) for PAT-101).
 Summaries are *not* generated here; the recommender produces them later in the same LLM turn as the recommend / reject decision.
 
 **Non-RSS 3-stage fallback** (inspired by [oksskolten](https://github.com/babarot/oksskolten)):
@@ -165,7 +165,7 @@ Heavier evaluation is out of scope unless a regression forces it.
 - **Recommender cost.** Daily evaluation may exceed the LLM subscription quota; measure in Phase 1 and activate `hybrid` pre-filter early if needed.
 - **Mac off-time misses.** Host is not 24/7; feeds with short retention can drop items between sessions.
 - **Selector drift.** A site redesign silently breaks an inferred selector; the empty-extraction alarm and the bypass-sampling rule (§7) are the safety nets.
-- **Embedding-model migration.** Switching embedder invalidates the vector store and history centroids; design a rebuild path before swapping.
+- **Embedding-model migration.** Switching embedder invalidates the vector store and history centroids; design a rebuild path before swapping. Article body text is colocated with the vector in LanceDB (PAT-101), so a rebuild can [add a new vector column](https://lancedb.github.io/lancedb/guides/tables/) and [drop the old one](https://lance.org/guide/data_evolution/) without re-fetching content from origin.
 - **Recommended-backlog blindness.** If the user stops triaging, recommended cards pile up while the recommender keeps adding more; mitigated by surfacing `current_recommended_count` in the `list_pending_articles` response so the recommender prompt can raise its bar when the backlog is large.
 - **Open: embedding model.** BGE-M3 (default) vs. multilingual-e5-base (lighter fallback) — settle empirically in Phase 1 against the operator's actual feed mix. Cloud embedders are deferred until a concrete quality gap is observed.
 - **Open: pre-filter activation.** How many history items before vector pre-filtering becomes useful, and how to set top-N.

@@ -37,10 +37,9 @@ def _ingest(components: Components, url: str, status: str, text: str) -> str:
         canonical_url=url,
         status=status,
         title=text[:20],
-        content=text,
         fetched_at=int(time.time()),
     )
-    components.vector.upsert(aid, vec, int(time.time()))
+    components.vector.upsert(aid, vec, int(time.time()), content=text)
     return aid
 
 
@@ -74,7 +73,7 @@ async def test_search_skips_orphan_vector(components: Components) -> None:
     # Orphan vector: write to Lance but NOT to SQLite.
     orphan_id = "0" * 32
     [vec] = components.embedder.embed(["alpha bravo charlie delta"])
-    components.vector.upsert(orphan_id, vec, int(time.time()))
+    components.vector.upsert(orphan_id, vec, int(time.time()), content=None)
 
     hits = search_articles("alpha bravo", components, k=10)
     assert orphan_id not in {h.id for h in hits}

@@ -22,7 +22,6 @@ def test_insert_and_get(store: MetadataStore) -> None:
         canonical_url="https://example.com/a",
         status="pending",
         title="A",
-        content="body",
         fetched_at=1000,
     )
     got = store.get_article("a" * 32)
@@ -84,21 +83,6 @@ def test_list_by_status_orders_by_created_at(store: MetadataStore) -> None:
     store.insert_article(id=a1, canonical_url="https://t/1", status="recommended")
     rows = store.list_by_status("pending")
     assert [r.id for r in rows] == [a2]
-
-
-def test_list_orphan_pending(store: MetadataStore) -> None:
-    full = "f" * 32
-    empty = "e" * 32
-    null_ = "n" * 32
-    other = "o" * 32
-    store.insert_article(id=full, canonical_url="https://t/f", status="pending", content="body")
-    store.insert_article(id=empty, canonical_url="https://t/e", status="pending", content="")
-    store.insert_article(id=null_, canonical_url="https://t/n", status="pending", content=None)
-    store.insert_article(id=other, canonical_url="https://t/o", status="recommended", content=None)
-    rows = store.list_orphan_pending()
-    ids = {r.id for r in rows}
-    assert ids == {empty, null_}
-    assert store.list_orphan_pending(limit=1) == rows[:1]
 
 
 def test_feed_state_upsert(store: MetadataStore) -> None:

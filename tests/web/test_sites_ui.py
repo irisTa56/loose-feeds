@@ -1,0 +1,213 @@
+"""HTMX UI tests for the /sites page (REQ-007, TASK-024).
+
+Covers the four route handlers (`GET /sites`, `POST /ui/sites/discover`,
+`POST /ui/sites`, `POST /ui/sites/{id}/delete`) plus the `_render_error`
+helper's reuse of `map_site_error` from `api/sites.py`. The HTMX layer
+shares that mapping table with the JSON API (PAT-002), so each domain-
+exception branch needs its own end-to-end assertion: if a future change
+forks the two mappings, only this file's tests would notice.
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loose_feeds.api.app import AppState, create_app
+from loose_feeds.config.settings import AppSettings
+from loose_feeds.domain.components import Components
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests._site_fixtures import (
+    discovery_handler,
+    patch_dns_to_public_address,
+)
+from tests.conftest import FakeEmbedder
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_dns_to_public_address(monkeypatch)
+
+
+def _build_state(tmp_path: Path, handler: httpx.MockTransport | None = None) -> AppState:
+    sites_toml = tmp_path / "sites.toml"
+    settings = AppSettings(
+        data_dir=tmp_path,
+        sites_toml_path=sites_toml,
+        scheduler_enabled=False,
+    )
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    transport = handler or httpx.MockTransport(discovery_handler)
+    http_client = httpx.AsyncClient(transport=transport)
+    components = Components(
+        meta=meta,
+        vector=vector,
+        embedder=FakeEmbedder(),
+        http_client=http_client,
+        sites_toml_path=sites_toml,
+    )
+    return AppState(settings=settings, components=components)
+
+
+@pytest.fixture
+def app_state(tmp_path: Path) -> Iterator[AppState]:
+    state = _build_state(tmp_path)
+    try:
+        yield state
+    finally:
+        state.components.meta.close()
+        state.components.vector.close()
+
+
+@pytest.fixture
+async def client(app_state: AppState) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app(state=app_state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+    finally:
+        await app_state.components.http_client.aclose()
+
+
+def _error_fragment_rendered(body: str) -> bool:
+    """Structural check for the `_discovery_error.html` partial.
+
+    Asserting on the rendered CSS class rather than a free-text message
+    keeps the test stable across copy edits to the inline detail string
+    (`web/routes.py::ui_sites_add` "invalid input: ..." literal).
+    """
+    return 'class="error"' in body
+
+
+async def test_get_sites_page_renders(client: httpx.AsyncClient) -> None:
+    resp = await client.get("/sites")
+    assert resp.status_code == 200
+    body = resp.text
+    assert 'id="discovery-result"' in body
+    assert 'id="sites-table"' in body
+    assert 'name="url"' in body
+
+
+async def test_ui_discover_renders_candidate_card(client: httpx.AsyncClient) -> None:
+    resp = await client.post("/ui/sites/discover", data={"url": "https://example.com/"})
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    # The candidate card carries an editable id input (REQ-007) and the
+    # discovered feed URL.
+    assert 'name="id"' in body
+    assert "https://example.com/feed.xml" in body
+
+
+async def test_ui_add_site_returns_row_fragment(client: httpx.AsyncClient) -> None:
+    resp = await client.post(
+        "/ui/sites",
+        data={
+            "id": "ex",
+            "name": "Example",
+            "feed_url": "https://example.com/feed.xml",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.text
+    assert 'id="site-ex"' in body
+    assert "Example" in body
+
+
+async def test_ui_add_site_invalid_returns_422_fragment(
+    client: httpx.AsyncClient,
+) -> None:
+    resp = await client.post(
+        "/ui/sites",
+        data={"id": "BAD", "name": "x", "feed_url": "https://example.com/feed.xml"},
+    )
+    assert resp.status_code == 422
+    assert _error_fragment_rendered(resp.text)
+
+
+async def test_ui_add_site_duplicate_returns_409_fragment(
+    client: httpx.AsyncClient,
+) -> None:
+    """`SiteAlreadyExistsError` flows through `_render_error` →
+    `map_site_error` → 409 + error fragment. This is the HTMX-only side of
+    the mapping reuse called out in CLAUDE.md; the JSON API exercises the
+    same branch in `tests/api/test_sites_api.py`.
+    """
+    body = {"id": "dup", "name": "Dup", "feed_url": "https://example.com/feed.xml"}
+    await client.post("/ui/sites", data=body)
+    resp = await client.post(
+        "/ui/sites",
+        data={
+            "id": "other",
+            "name": "Other",
+            "feed_url": "https://example.com/feed.xml",
+        },
+    )
+    assert resp.status_code == 409
+    assert _error_fragment_rendered(resp.text)
+
+
+async def test_ui_discover_unreachable_returns_502_fragment(tmp_path: Path) -> None:
+    """`UnreachableURLError` from `discover_site` must render the error
+    fragment with 502 (the HTMX-side proof that `_render_error` honors
+    `map_site_error`'s `DiscoveryError → 502` row)."""
+
+    def boom(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("dead")
+
+    state = _build_state(tmp_path, handler=httpx.MockTransport(boom))
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/ui/sites/discover", data={"url": "https://example.com/"})
+    finally:
+        await state.components.http_client.aclose()
+        state.components.meta.close()
+        state.components.vector.close()
+    assert resp.status_code == 502
+    assert _error_fragment_rendered(resp.text)
+
+
+async def test_ui_discover_rejects_private_address(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-001 at the HTMX boundary: `127.0.0.1` → 400 error fragment.
+    Pins the `UnsafeURLError → 400` row of `map_site_error` against an
+    accidental reorder in `_SITE_ERROR_STATUS`."""
+
+    def real_lookup(host: str, *a: object, **kw: object) -> list:
+        if host == "127.0.0.1":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", real_lookup)
+    resp = await client.post("/ui/sites/discover", data={"url": "http://127.0.0.1/feed.xml"})
+    assert resp.status_code == 400
+    assert _error_fragment_rendered(resp.text)
+
+
+async def test_ui_delete_site_returns_empty_body(client: httpx.AsyncClient) -> None:
+    await client.post(
+        "/ui/sites",
+        data={
+            "id": "tmp",
+            "name": "Tmp",
+            "feed_url": "https://example.com/feed.xml",
+        },
+    )
+    resp = await client.post("/ui/sites/tmp/delete")
+    assert resp.status_code == 200
+    assert resp.text == ""
+
+
+async def test_ui_delete_missing_returns_404(client: httpx.AsyncClient) -> None:
+    resp = await client.post("/ui/sites/ghost/delete")
+    assert resp.status_code == 404

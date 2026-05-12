@@ -1,0 +1,218 @@
+"""HTTP smoke + error-mapping coverage for `/api/sites/*` (REQ-005, TASK-022).
+
+Scope notes:
+
+- Happy-path routes use a single shared `client` fixture wired to the
+  `discovery_handler` transport (`tests/_site_fixtures.py`). Failing-transport
+  scenarios build a self-contained `AppState` inline — mirroring the
+  `tests/api/test_routes.py` convention that fixture-owned HTTP clients are
+  not swapped mid-test.
+- PAT-004 canonicalization is asserted at this HTTP boundary because the
+  `SiteEntryInput.feed_url` validator (where canonicalize is wired) is itself
+  the boundary contract; the domain-layer test in
+  `tests/domain/test_sites_domain.py` covers the storage side.
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loose_feeds.api.app import AppState, create_app
+from loose_feeds.config.settings import AppSettings
+from loose_feeds.domain.components import Components
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+from tests._site_fixtures import (
+    discovery_handler,
+    patch_dns_to_public_address,
+)
+from tests.conftest import FakeEmbedder
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_dns_to_public_address(monkeypatch)
+
+
+def _build_state(tmp_path: Path, handler: httpx.MockTransport | None = None) -> AppState:
+    sites_toml = tmp_path / "sites.toml"
+    settings = AppSettings(
+        data_dir=tmp_path,
+        sites_toml_path=sites_toml,
+        scheduler_enabled=False,
+    )
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    transport = handler or httpx.MockTransport(discovery_handler)
+    http_client = httpx.AsyncClient(transport=transport)
+    components = Components(
+        meta=meta,
+        vector=vector,
+        embedder=FakeEmbedder(),
+        http_client=http_client,
+        sites_toml_path=sites_toml,
+    )
+    return AppState(settings=settings, components=components)
+
+
+@pytest.fixture
+def app_state(tmp_path: Path) -> Iterator[AppState]:
+    state = _build_state(tmp_path)
+    try:
+        yield state
+    finally:
+        state.components.meta.close()
+        state.components.vector.close()
+
+
+@pytest.fixture
+async def client(app_state: AppState) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app(state=app_state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+    finally:
+        await app_state.components.http_client.aclose()
+
+
+async def test_get_sites_returns_empty_list(client: httpx.AsyncClient) -> None:
+    resp = await client.get("/api/sites")
+    assert resp.status_code == 200
+    assert resp.json() == {"sites": []}
+
+
+async def test_post_site_creates_and_lists(client: httpx.AsyncClient) -> None:
+    body = {"id": "example", "name": "Example", "feed_url": "https://example.com/feed.xml"}
+    resp = await client.post("/api/sites", json=body)
+    assert resp.status_code == 201, resp.text
+    payload = resp.json()
+    assert payload["id"] == "example"
+    assert payload["name"] == "Example"
+    # `half_life_days` defaults to `SiteEntryInput.half_life_days` (14). The
+    # assertion is intentionally exact so an accidental default change in
+    # the schema surfaces here as a contract break, not silent drift.
+    assert payload["half_life_days"] == 14
+
+    listing = await client.get("/api/sites")
+    assert listing.status_code == 200
+    assert [s["id"] for s in listing.json()["sites"]] == ["example"]
+
+
+async def test_post_site_duplicate_id_returns_409(client: httpx.AsyncClient) -> None:
+    body = {"id": "dup", "name": "Dup", "feed_url": "https://example.com/feed.xml"}
+    r1 = await client.post("/api/sites", json=body)
+    assert r1.status_code == 201
+    r2 = await client.post(
+        "/api/sites",
+        json={"id": "dup", "name": "Dup2", "feed_url": "https://example.org/feed.xml"},
+    )
+    assert r2.status_code == 409
+
+
+async def test_post_site_canonical_variant_collides(client: httpx.AsyncClient) -> None:
+    """PAT-004: a non-canonical `feed_url` variant (trailing slash + `utm_*`)
+    must collide with an existing entry at the HTTP boundary.
+
+    The `SiteEntryInput.feed_url` validator runs `canonicalize` before the
+    handler reaches `add_site`. If that wiring is ever removed, this test
+    fails — the literal-only duplicate test above would not.
+    """
+    body = {"id": "ex", "name": "Ex", "feed_url": "https://example.com/feed.xml"}
+    assert (await client.post("/api/sites", json=body)).status_code == 201
+    variant = await client.post(
+        "/api/sites",
+        json={
+            "id": "other",
+            "name": "Other",
+            "feed_url": "https://example.com/feed.xml/?utm_source=x",
+        },
+    )
+    assert variant.status_code == 409
+
+
+async def test_post_site_invalid_id_returns_422(client: httpx.AsyncClient) -> None:
+    """`SiteEntryInput`'s id regex rejects uppercase — FastAPI surfaces this
+    as a 422 without any extra mapping (REQ-005)."""
+    resp = await client.post(
+        "/api/sites",
+        json={"id": "BadID", "name": "x", "feed_url": "https://example.com/feed.xml"},
+    )
+    assert resp.status_code == 422
+
+
+async def test_delete_site_round_trip(client: httpx.AsyncClient) -> None:
+    await client.post(
+        "/api/sites",
+        json={"id": "gone", "name": "Gone", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.delete("/api/sites/gone")
+    assert resp.status_code == 204
+    listing = await client.get("/api/sites")
+    assert listing.json() == {"sites": []}
+
+
+async def test_delete_missing_returns_404(client: httpx.AsyncClient) -> None:
+    resp = await client.delete("/api/sites/nope")
+    assert resp.status_code == 404
+
+
+async def test_discover_returns_candidates(client: httpx.AsyncClient) -> None:
+    resp = await client.post("/api/sites/discover", json={"url": "https://example.com/"})
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["source_url"].startswith("https://example.com/")
+    assert len(payload["candidates"]) == 1
+    cand = payload["candidates"][0]
+    assert cand["feed_type"] == "rss"
+    assert cand["entry_count"] == 1
+
+
+async def test_discover_unreachable_returns_502(tmp_path: Path) -> None:
+    """A connection failure surfaces as 502 via `UnreachableURLError`.
+
+    Self-contained `AppState` rather than mutating `app_state.components.http_client`
+    — the existing suite (`tests/api/test_routes.py::test_submit_returns_502_on_submit_error`)
+    establishes this as the convention for failing-transport tests.
+    """
+
+    def boom(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("dead")
+
+    state = _build_state(tmp_path, handler=httpx.MockTransport(boom))
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/api/sites/discover", json={"url": "https://example.com/"})
+    finally:
+        await state.components.http_client.aclose()
+        state.components.meta.close()
+        state.components.vector.close()
+    assert resp.status_code == 502
+    assert "discovery failed" in resp.json()["detail"]
+
+
+async def test_discover_rejects_private_address(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-001 at the HTTP boundary: `127.0.0.1` must be refused with 400.
+
+    The autouse `_public_dns` would mask the guard — override locally so
+    `127.0.0.1` resolves to itself.
+    """
+
+    def real_lookup(host: str, *a: object, **kw: object) -> list:
+        if host == "127.0.0.1":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", real_lookup)
+    resp = await client.post("/api/sites/discover", json={"url": "http://127.0.0.1/feed.xml"})
+    assert resp.status_code == 400

@@ -23,6 +23,26 @@ mise run pre-commit     # lint, format, type-check, and tests
 
 `mise run pre-commit` is the completion criterion for any change in this repo (CON-004 in the plan).
 
+## Running locally
+
+```sh
+uv run loose-feeds
+```
+
+This starts the FastAPI app on `127.0.0.1:8765` (overridable with `LOOSE_FEEDS_HOST` / `LOOSE_FEEDS_PORT`) and registers the APScheduler ingest job.
+
+Open <http://127.0.0.1:8765/> for the HTMX card stack.
+
+The MCP stdio server is a separate entry point:
+
+```sh
+uv run loose-feeds-mcp
+```
+
+This speaks JSON-RPC over stdio, so running it interactively just blocks on input. Wire it into an MCP-capable client by registering `uv run loose-feeds-mcp` as the launch command in the client's config.
+
+The MCP tool surface is documented in [`docs/prd.md`](docs/prd.md) §5.4.
+
 ## Configuration
 
 Loose Feeds reads `sites.toml` from `<data_dir>/sites.toml` by default (`~/Library/Application Support/loose-feeds/sites.toml` on macOS).
@@ -51,26 +71,6 @@ A missing or malformed `sites.toml` is logged as a warning and the server keeps 
 Writes are atomic (temp file + `os.replace`). `add_site` appends a new `[[site]]` block as raw bytes so human-edited comments and ordering survive; `delete_site` re-serializes the remaining entries via `tomllib`, which may drop comments adjacent to the removed block (NFR-002). The scheduler reloads `sites.toml` on every tick, so a newly added site is picked up by the next ingest pass without restarting the server.
 
 The HTMX UI is unauthenticated and assumes the 127.0.0.1 / Tailscale deployment model (NFR-005). If you reverse-proxy the port to a wider network, put auth in front of it — otherwise `add_site` / `delete_site` are reachable without credentials.
-
-## Running locally
-
-```sh
-uv run loose-feeds
-```
-
-This starts the FastAPI app on `127.0.0.1:8765` (overridable with `LOOSE_FEEDS_HOST` / `LOOSE_FEEDS_PORT`) and registers the APScheduler ingest job.
-
-Open <http://127.0.0.1:8765/> for the HTMX card stack.
-
-The MCP stdio server is a separate entry point:
-
-```sh
-uv run loose-feeds-mcp
-```
-
-This speaks JSON-RPC over stdio, so running it interactively just blocks on input. Wire it into an MCP-capable client by registering `uv run loose-feeds-mcp` as the launch command in the client's config.
-
-The MCP tool surface is documented in [`docs/prd.md`](docs/prd.md) §5.4.
 
 ## launchd (resident background service)
 

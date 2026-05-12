@@ -179,4 +179,4 @@ There is no production data; a drop-and-rebuild migration is acceptable (Phase 1
 - [docs/prd.md](../docs/prd.md):54 — "extracted text is kept only for embedding and search" — original lifecycle intent.
 - [docs/prd.md](../docs/prd.md):168 — embedding-model migration risk this refactor reduces.
 - [CLAUDE.md](../CLAUDE.md) — Architecture / Testing policy / Repository conventions; PAT-005 reasoning that this plan extends.
-- [LanceDB schema evolution](https://lancedb.github.io/lancedb/guides/tables/) — supports adding vector columns without rewriting existing rows (referenced in ALT rationale).
+- [LanceDB schema evolution](https://docs.lancedb.com/tables/schema) — supports adding vector columns without rewriting existing rows (referenced in ALT rationale).

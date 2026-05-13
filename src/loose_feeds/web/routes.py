@@ -7,9 +7,9 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from loose_feeds.api.app import AppState, get_state
-from loose_feeds.api.sites import map_site_error
+from loose_feeds.api.sites import NEEDS_JS_MESSAGE, map_site_error
 from loose_feeds.api.transitions import apply_transition
-from loose_feeds.domain.discover import DiscoveryError, discover_site
+from loose_feeds.domain.discover import DiscoveryError, DiscoveryRejection, discover_site
 from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
@@ -95,6 +95,19 @@ async def ui_sites_discover(
 ) -> HTMLResponse:
     try:
         result = await discover_site(url, state.components)
+    except DiscoveryRejection as exc:
+        # `DiscoveryRejection` subclasses `DiscoveryError`, so without this
+        # branch the `_render_error` fallback would map it to 502. The JSON
+        # API in `api/sites.py` returns 422 for `needs_js`; mirror that here
+        # so the HTMX surface conveys the same actionable category (TASK-327).
+        if exc.reason == "needs_js":
+            return templates.TemplateResponse(
+                request,
+                "_discovery_error.html",
+                {"detail": NEEDS_JS_MESSAGE},
+                status_code=422,
+            )
+        return _render_error(request, exc)
     except DiscoveryError as exc:
         return _render_error(request, exc)
     return templates.TemplateResponse(
@@ -110,10 +123,21 @@ def ui_sites_add(
     state: Annotated[AppState, Depends(get_state)],
     site_id: Annotated[str, Form(alias="id")],
     name: Annotated[str, Form()],
-    feed_url: Annotated[str, Form()],
+    feed_url: Annotated[str, Form()] = "",
+    index_url: Annotated[str, Form()] = "",
+    article_url_pattern: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    # The form posts either `feed_url` (RSS/Atom candidate) or
+    # `index_url` + `article_url_pattern` (scrape candidate); `SiteEntryInput`
+    # enforces that exactly one shape is populated.
     try:
-        entry = SiteEntryInput(id=site_id, name=name, feed_url=feed_url)
+        entry = SiteEntryInput(
+            id=site_id,
+            name=name,
+            feed_url=feed_url,
+            index_url=index_url,
+            article_url_pattern=article_url_pattern,
+        )
     except ValidationError as exc:
         # Surface validation errors inline so the operator can correct the
         # editable id / name fields without losing the discovery result.

@@ -1,5 +1,5 @@
 {% if candidates %}
-  <p>Found {{ candidates | length }} feed candidate(s) from <code>{{ source_url }}</code>:</p>
+  <p>Found {{ candidates | length }} candidate(s) from <code>{{ source_url }}</code>:</p>
   {% for c in candidates %}
     <form class="candidate"
           hx-post="/ui/sites"
@@ -9,12 +9,32 @@
           hx-swap-error="innerHTML"
           hx-on::after-request="if(event.detail.successful){this.closest('.candidate').remove(); if(document.querySelectorAll('#discovery-result .candidate').length===0){document.getElementById('discovery-result').innerHTML='';}}">
       <dl>
-        <dt>feed_url</dt><dd><code>{{ c.feed_url }}</code></dd>
-        <dt>type</dt><dd>{{ c.feed_type }}</dd>
+        <dt>kind</dt><dd>{{ c.feed_type | upper }}</dd>
+        {% if c.feed_type == "scrape" %}
+          <dt>index_url</dt><dd><code>{{ c.index_url }}</code></dd>
+          <dt>pattern</dt><dd><code>{{ c.article_url_pattern }}</code></dd>
+        {% else %}
+          <dt>feed_url</dt><dd><code>{{ c.feed_url }}</code></dd>
+        {% endif %}
         <dt>title</dt><dd>{{ c.title }}</dd>
         <dt>entries</dt><dd>{{ c.entry_count }}</dd>
       </dl>
-      <input type="hidden" name="feed_url" value="{{ c.feed_url }}">
+      {% if c.sample_urls %}
+        <details class="samples">
+          <summary>{{ c.sample_urls | length }} sample URL(s)</summary>
+          <ul>
+            {% for u in c.sample_urls %}
+              <li><a href="{{ u }}" target="_blank" rel="noopener">{{ u }}</a></li>
+            {% endfor %}
+          </ul>
+        </details>
+      {% endif %}
+      {% if c.feed_type == "scrape" %}
+        <input type="hidden" name="index_url" value="{{ c.index_url }}">
+        <input type="hidden" name="article_url_pattern" value="{{ c.article_url_pattern }}">
+      {% else %}
+        <input type="hidden" name="feed_url" value="{{ c.feed_url }}">
+      {% endif %}
       <label>id <input type="text" name="id" value="{{ c.suggested_id }}" required></label>
       <label>name <input type="text" name="name" value="{{ c.suggested_name }}" required></label>
       <div class="candidate-error"></div>

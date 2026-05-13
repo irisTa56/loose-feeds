@@ -131,6 +131,21 @@ async def test_ui_add_site_invalid_returns_422_fragment(
     assert _error_fragment_rendered(resp.text)
 
 
+async def test_ui_add_site_with_no_url_fields_returns_422_fragment(
+    client: httpx.AsyncClient,
+) -> None:
+    """All three URL form fields (`feed_url`, `index_url`, `article_url_pattern`)
+    default to `""` since the candidate template chooses which to populate.
+    A POST with none of them populated must be rejected by `SiteEntryInput`'s
+    XOR validator, not silently accepted — without this test, a future change
+    that drops the validator would surface only as silent zero-URL site rows
+    in `sites.toml`.
+    """
+    resp = await client.post("/ui/sites", data={"id": "naked", "name": "Naked"})
+    assert resp.status_code == 422
+    assert _error_fragment_rendered(resp.text)
+
+
 async def test_ui_add_site_duplicate_returns_409_fragment(
     client: httpx.AsyncClient,
 ) -> None:
@@ -173,6 +188,39 @@ async def test_ui_discover_unreachable_returns_502_fragment(tmp_path: Path) -> N
         state.components.vector.close()
     assert resp.status_code == 502
     assert _error_fragment_rendered(resp.text)
+
+
+async def test_ui_discover_needs_js_returns_422_fragment(tmp_path: Path) -> None:
+    """TASK-327: `DiscoveryRejection(needs_js)` renders the error fragment
+    at 422 — NOT the `DiscoveryError → 502` row from `map_site_error`.
+    Without the dedicated branch in `ui_sites_discover`, the rejection would
+    fall through to `_render_error` and surface as 502, which the operator
+    has no way to act on. The JSON-API twin lives in
+    `tests/api/test_sites_api.py::test_discover_needs_js_returns_422`.
+    """
+    html = (
+        b"<!doctype html><html><head><title>Empty</title></head>"
+        b'<body><a href="/about">About</a></body></html>'
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=html, headers={"Content-Type": "text/html"})
+
+    state = _build_state(tmp_path, handler=httpx.MockTransport(handler))
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/ui/sites/discover", data={"url": "https://example.com/"})
+    finally:
+        await state.components.http_client.aclose()
+        state.components.meta.close()
+        state.components.vector.close()
+    assert resp.status_code == 422
+    assert _error_fragment_rendered(resp.text)
+    # Shared `NEEDS_JS_MESSAGE` substring — asserted on both surfaces so a
+    # copy-edit drift between the JSON and HTMX rendering paths is caught.
+    assert "JavaScript rendering" in resp.text
 
 
 async def test_ui_discover_rejects_private_address(

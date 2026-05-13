@@ -228,6 +228,27 @@ async def test_post_site_rejects_neither_feed_nor_scrape(
     assert resp.status_code == 422
 
 
+async def test_post_site_rejects_feed_url_with_stray_index_url(
+    client: httpx.AsyncClient,
+) -> None:
+    """A feed-backed payload that also carries `index_url` is rejected: the
+    persistence layer (`_render_block`) writes only `feed_url`, so without
+    this guard the operator's `index_url` input would round-trip to an
+    empty string on the next `load_sites` read — silent data loss masked
+    by a 201 response.
+    """
+    resp = await client.post(
+        "/api/sites",
+        json={
+            "id": "stray",
+            "name": "Stray",
+            "feed_url": "https://x.test/feed.xml",
+            "index_url": "https://x.test/blog",
+        },
+    )
+    assert resp.status_code == 422
+
+
 async def test_post_site_rejects_invalid_pattern(client: httpx.AsyncClient) -> None:
     """An unparseable `article_url_pattern` fails fast at the API rather
     than at first ingest."""
@@ -277,6 +298,45 @@ async def test_discover_unreachable_returns_502(tmp_path: Path) -> None:
         state.components.vector.close()
     assert resp.status_code == 502
     assert "discovery failed" in resp.json()["detail"]
+
+
+async def test_discover_needs_js_returns_422(tmp_path: Path) -> None:
+    """TASK-309: a site whose index returns HTML with no qualifying article
+    cluster surfaces as 422 with the `needs_js_rendering` body shape. The
+    domain-layer raise is tested in `tests/domain/test_discover.py`; this
+    test pins the JSON-API mapping so a future change to `map_site_error`
+    or the `DiscoveryRejection` branch cannot silently regress the public
+    contract (PAT-002).
+    """
+    # HTML body with too few in-host `<a>` links — the cluster algorithm
+    # rejects it and `discover_site` raises `DiscoveryRejection("needs_js")`.
+    html = (
+        b"<!doctype html><html><head><title>Empty</title></head>"
+        b'<body><a href="/about">About</a><a href="/contact">Contact</a></body></html>'
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=html, headers={"Content-Type": "text/html"})
+
+    state = _build_state(tmp_path, handler=httpx.MockTransport(handler))
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/api/sites/discover", json={"url": "https://example.com/"})
+    finally:
+        await state.components.http_client.aclose()
+        state.components.meta.close()
+        state.components.vector.close()
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "needs_js_rendering"
+    # The message string is the shared `NEEDS_JS_MESSAGE` constant; assert on
+    # a stable substring rather than the full string so a copy-edit to the
+    # canonical message does not silently break this test — but does still
+    # surface in the HTMX twin (`tests/web/test_sites_ui.py`) where the same
+    # substring is asserted, catching drift across the two surfaces.
+    assert "JavaScript rendering" in detail["message"]
 
 
 async def test_discover_rejects_private_address(

@@ -113,6 +113,12 @@ class SiteEntryInput(BaseModel):
             raise ValueError("exactly one of feed_url or article_url_pattern must be set")
         if has_scrape and not self.index_url:
             raise ValueError("index_url is required when article_url_pattern is set")
+        # Reject `index_url` on the feed-backed shape: `_render_block` would
+        # silently drop it on persistence, so the field would round-trip to
+        # an empty string on the next read and the operator's input would
+        # vanish without any error. Better to reject up front.
+        if has_feed and self.index_url:
+            raise ValueError("index_url must be empty when feed_url is set")
         return self
 
 

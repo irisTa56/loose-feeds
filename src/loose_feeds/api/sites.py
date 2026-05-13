@@ -33,6 +33,17 @@ from loose_feeds.domain.sites import (
 
 router = APIRouter(prefix="/api/sites")
 
+# Shared between the JSON API (`POST /api/sites/discover`) and the HTMX
+# discover endpoint (`web/routes.py`). PAT-002 names `map_site_error` as the
+# single source of truth for HTMX / JSON parity; `DiscoveryRejection` is
+# exempt from that helper because the JSON body is structured rather than a
+# plain detail string, but the human-facing message is still load-bearing
+# across both surfaces — a copy-edit drift here would silently desync them.
+NEEDS_JS_MESSAGE = (
+    "This site requires JavaScript rendering to enumerate articles. "
+    "Not supported in the current version."
+)
+
 
 # Domain exception → HTTP status. Order matters: each entry is checked with
 # `isinstance` top-to-bottom, so the most-specific subclasses MUST come first.
@@ -129,10 +140,7 @@ async def post_discover(
                 status_code=422,
                 detail={
                     "error": "needs_js_rendering",
-                    "message": (
-                        "This site requires JavaScript rendering to enumerate "
-                        "articles. Not supported in the current version."
-                    ),
+                    "message": NEEDS_JS_MESSAGE,
                 },
             ) from exc
         raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -62,16 +62,21 @@ The guiding principle: keep deterministic work out of the LLM, and reserve LLM c
 ### 5.1 Ingest job
 
 Async job inside the server, on a fixed interval and via `POST /api/jobs/ingest`.
-Steps: fetch new entries → extract main content → embed → persist to LanceDB (vector + extracted body) + SQLite (relational metadata only) with `status=pending` (see [`plan/refactor-content-storage-lancedb-1.md`](../plan/refactor-content-storage-lancedb-1.md) for PAT-101).
+Steps: fetch new entries → extract main content → embed → persist to LanceDB (vector + extracted body) + SQLite (relational metadata only) with `status=pending`. Article body text lives in LanceDB alongside its vector; SQLite holds relational metadata, status, history, and summaries only.
 Summaries are *not* generated here; the recommender produces them later in the same LLM turn as the recommend / reject decision.
 
-**Non-RSS 3-stage fallback** (inspired by [oksskolten](https://github.com/babarot/oksskolten)):
+**Discovery layers.** `discover_site` walks the following fallbacks in order, attempting layer N only when layer N-1 produced zero validated candidates:
 
-1. RSS auto-discovery (`<link rel="alternate" type="application/rss+xml">`).
-2. CSS selectors defined in `sites.toml`.
-3. LLM-inferred selectors as a one-shot fallback; the inferred selectors are written back to `sites.toml` so subsequent runs are deterministic.
+1. The input URL is itself a parseable RSS / Atom feed.
+2. `<link rel="alternate">` advertised in the HTML head.
+3. Typical-path probing: `feed.xml`, `rss.xml`, `atom.xml`, `index.xml`, `feed`, `rss` joined against both the host root and the directory portion of the input URL. Catches sites whose RSS lives at a conventional path but is not declared (e.g., `lancedb.com/blog/rss.xml`) and sites whose declared `<link rel="alternate">` is broken (e.g., `influxdata.com/feed.xml` 404).
+4. URL-pattern scrape: cluster all in-host `<a href>` paths by path-skeleton (final segment replaced with `<slug>`), emit the dominant cluster as a scrape candidate with a synthesized regex. The site is then ingested by polling `index_url` and applying the regex to extract article URLs on every pass.
 
-Other concerns: Playwright fallback for JS-heavy sites; ETag / Last-Modified / content-hash diffing; per-feed adaptive scheduling; tracking-parameter stripping (`utm_*`, `fbclid`, `gclid`, …).
+Sites whose index page returns no qualifying cluster to plain `httpx` (i.e., the listing is rendered client-side by JavaScript) are rejected at registration with a `needs_js` category. Handling such sites is a future Phase 2 work item (§8) with the mechanism still undecided (§9).
+
+`published_at` from the source feed is preserved on the article record when the RSS / Atom format supplies it, but it is informational metadata only. Time decay (§5.2) reads `fetched_at`, which is set unconditionally to ingestion time. Scrape-backed entries therefore store `published_at = NULL` without affecting decay or recommendation order.
+
+Other concerns: ETag / Last-Modified / content-hash diffing; per-feed adaptive scheduling; tracking-parameter stripping (`utm_*`, `fbclid`, `gclid`, …).
 
 ### 5.2 Pre-filtering and time decay
 
@@ -147,7 +152,7 @@ The same URL submitted twice does not create a duplicate row; deduplication uses
 - **Storage**: a few GB locally — LanceDB for vectors, SQLite for metadata, state, history, and recommender-written summaries / reasons.
 - **Access control**: private network only (e.g. Tailscale Personal); not publicly exposed.
 - **LLM providers**: OpenAI is excluded.
-  - Embeddings: the `Embedder` interface is satisfied by a single backend, [Voyage AI `voyage-3`](https://docs.voyageai.com/docs/embeddings) (1024-dim native, 32k input context). The local `sentence-transformers` path was removed because the in-process model footprint on a 16 GB MacBook Air interfered with desktop use. See [`plan/feature-voyage-embedder-1.md`](../plan/feature-voyage-embedder-1.md) for the migration rationale and the Gemini token-cap analysis behind picking Voyage.
+  - Embeddings: the `Embedder` interface is satisfied by a single backend, [Voyage AI `voyage-3`](https://docs.voyageai.com/docs/embeddings) (1024-dim native, 32k input context). The local `sentence-transformers` path was removed because the in-process model footprint on a 16 GB MacBook Air interfered with desktop use.
   - Selector-inference LLM (Phase 2, one-shot per site): Anthropic Claude / Google Gemini / Ollama, configurable.
 - **Language**: Python — best library coverage for the required stack (LanceDB, `feedparser` / `httpx` / [`trafilatura`](https://github.com/adbar/trafilatura) / `selectolax`, FastAPI for HTMX, [FastMCP](https://github.com/PrefectHQ/fastmcp) for stdio).
 - **Size estimate**: ~1,500 LOC core, ~2,000 LOC including config, tests, and migrations.
@@ -166,7 +171,7 @@ Heavier evaluation is out of scope unless a regression forces it.
 ## 8. Phasing
 
 - **Phase 1 — MVP.** RSS ingest + minimal direct scrape, embeddings + LanceDB, HTMX card stack with two actions (ingest-order, no decay), user URL submission path (HTTP and MCP), MCP minimal toolset with `prefilter_strategy="none"`, launchd resident.
-- **Phase 2 — Build-out.** Non-RSS 3-stage fallback, `vector_topk` / `hybrid` pre-filter, per-site time decay applied to card ordering, direct-add paths polished (e.g. Apple Shortcuts), site-health surface on `/sites` (selector empty-extraction alarm + feed stoppage detection per §7), "ありがちパス" heuristic appended to `discover_site` for sites without `<link rel="alternate">` (RISK-001).
+- **Phase 2 — Build-out.** JS-rendered index pages for non-RSS sites, `vector_topk` / `hybrid` pre-filter, per-site time decay applied to card ordering, direct-add paths polished (e.g. Apple Shortcuts), site-health surface on `/sites` (selector empty-extraction alarm + feed stoppage detection per §7), "ありがちパス" heuristic appended to `discover_site` for sites without `<link rel="alternate">` (RISK-001).
 - **Phase 3 — Tuning.** Recommender frequency tuning, observe Mac-off misses, signal-weight adjustments; optionally let the recommender return an `urgency_class` to dynamically adjust half-life.
 
 ## 9. Risks and Open Questions
@@ -176,7 +181,8 @@ Heavier evaluation is out of scope unless a regression forces it.
 - **Selector drift.** A site redesign silently breaks an inferred selector; the empty-extraction alarm and the bypass-sampling rule (§7) are the safety nets.
 - **Embedding-model migration.** Switching embedder invalidates the vector store and history centroids; design a rebuild path before swapping. Article body text is colocated with the vector in LanceDB (PAT-101), so a rebuild can [add a new vector column](https://docs.lancedb.com/tables/schema) and [drop the old one](https://lance.org/guide/data_evolution/) without re-fetching content from origin.
 - **Recommended-backlog blindness.** If the user stops triaging, recommended cards pile up while the recommender keeps adding more; mitigated by surfacing `current_recommended_count` in the `list_pending_articles` response so the recommender prompt can raise its bar when the backlog is large.
-- **Resolved: embedding model.** The local BGE-M3 / multilingual-e5-base question was closed by migrating to Voyage `voyage-3`; the migration also resolves the RAM-pressure concern that motivated keeping a lighter fallback. See [`plan/feature-voyage-embedder-1.md`](../plan/feature-voyage-embedder-1.md).
+- **Resolved: embedding model.** The local BGE-M3 / multilingual-e5-base question was closed by migrating to Voyage `voyage-3`; the migration also resolves the RAM-pressure concern that motivated keeping a lighter fallback.
+- **Open: JS-rendered non-RSS sites.** The Phase 1 discovery path rejects sites whose article enumeration is rendered client-side. Currently two such sites are identified (`cube.dev`, `pathway.com`). The handling mechanism is undecided — candidate shapes include in-house headless rendering, delegation to an external enumeration agent feeding `submit_url`, and a hybrid (one-shot rendering at discovery time only). The choice waits on operational signal about how much coverage of this category actually matters.
 - **Open: pre-filter activation.** How many history items before vector pre-filtering becomes useful, and how to set top-N.
 - **Open: half-life defaults.** Starting points: breaking news 1–3 d, product release 7 d, technical explainer 30 d, deep-dive 60–90 d. Refine in operation.
 
@@ -189,3 +195,17 @@ Heavier evaluation is out of scope unless a regression forces it.
 - Per-article score from the recommender — drifts across models; binary recommend / reject is sufficient.
 - Sidecar-side summarization — kept on the recommender side to minimise sidecar LLM usage.
 - Hybrid time decay split between sidecar and LLM — the sidecar keeps the deterministic numeric work.
+
+## 11. Implementation Plans
+
+The implementation history is split across the plan files below. The PRD is the upstream spec; the plans are downstream implementation records and are not referenced from the body of this document.
+
+| Plan | Status | Scope |
+|------|--------|-------|
+| [feature-mvp-1.md](../plan/feature-mvp-1.md) | Superseded in part | Phase 1 MVP foundation (RSS ingest, embedding, LanceDB + SQLite split, HTMX card stack, MCP, scheduler). |
+| [refactor-recommendation-only-1.md](../plan/refactor-recommendation-only-1.md) | Completed | Narrowed the product to recommendation-only with a two-choice UI signal and a user URL submission path. |
+| [feature-site-management-gui-1.md](../plan/feature-site-management-gui-1.md) | Completed | `/sites` HTMX page, `discover_site`, and CRUD over `sites.toml`. |
+| [refactor-content-storage-lancedb-1.md](../plan/refactor-content-storage-lancedb-1.md) | Completed | Moved article body text from SQLite to LanceDB next to its vector. |
+| [feature-voyage-embedder-1.md](../plan/feature-voyage-embedder-1.md) | Completed | Replaced the local `sentence-transformers` embedder with Voyage AI `voyage-3` as the sole backend. |
+| [feature-non-rss-ingest-1.md](../plan/feature-non-rss-ingest-1.md) | Completed | Typical-path RSS probing, URL-pattern scrape ingest, `fetched_at` decoupling, and MCP site-management tool removal. |
+| [feature-ingest-failure-policy-1.md](../plan/feature-ingest-failure-policy-1.md) | Planned | Persistent failure tracking with exponential backoff to bound per-tick retry cost. |

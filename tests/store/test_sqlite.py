@@ -85,6 +85,54 @@ def test_list_by_status_orders_by_created_at(store: MetadataStore) -> None:
     assert [r.id for r in rows] == [a2]
 
 
+def test_published_at_persisted(store: MetadataStore) -> None:
+    """TASK-318: `published_at` round-trips through `insert_article`, and a
+    missing value is stored as NULL (scrape entries always take this path)."""
+    store.insert_article(
+        id="p" * 32,
+        canonical_url="https://example.com/p",
+        status="pending",
+        source_id="src1",
+        published_at=12345,
+    )
+    store.insert_article(
+        id="q" * 32,
+        canonical_url="https://example.com/q",
+        status="pending",
+        source_id="src1",
+    )
+    got_p = store.get_article("p" * 32)
+    assert got_p is not None and got_p.published_at == 12345
+    got_q = store.get_article("q" * 32)
+    assert got_q is not None and got_q.published_at is None
+
+
+def test_missing_published_at_column_raises(tmp_path: Path) -> None:
+    """TASK-318: opening a pre-`published_at` DB fails fast with an
+    actionable message; the project's convention is to wipe `data_dir`."""
+    p = tmp_path / "legacy.db"
+    conn = sqlite3.connect(p)
+    conn.executescript(
+        """
+        CREATE TABLE articles (
+            id TEXT PRIMARY KEY,
+            canonical_url TEXT UNIQUE NOT NULL,
+            source_id TEXT,
+            title TEXT,
+            fetched_at INTEGER,
+            status TEXT NOT NULL,
+            summary TEXT,
+            reason TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        """
+    )
+    conn.close()
+    with pytest.raises(RuntimeError, match="published_at"):
+        MetadataStore(p)
+
+
 def test_feed_state_upsert(store: MetadataStore) -> None:
     store.upsert_feed_state(
         "site1", etag='"abc"', last_modified="Wed, 01 Jan 2025 00:00:00 GMT", last_fetched_at=1

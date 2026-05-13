@@ -162,6 +162,87 @@ async def test_delete_missing_returns_404(client: httpx.AsyncClient) -> None:
     assert resp.status_code == 404
 
 
+async def test_post_site_scrape_shape_round_trips(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """REQ-304 / TASK-314(d): scrape-shape `POST /api/sites` persists all
+    three new fields and `load_sites` reads them back as `kind="scrape"`.
+
+    Goes through HTTP all the way to the on-disk `sites.toml` rather than
+    asserting in-memory state, because the failure mode this guards against
+    (TOML serialization dropping a field) is invisible to in-memory tests.
+    """
+    from loose_feeds.config.sites import load_sites
+
+    body = {
+        "id": "blogsite",
+        "name": "Blog Site",
+        "index_url": "https://blog.test/posts",
+        "article_url_pattern": "^/posts/[^/]+/?$",
+        "per_pass_limit": 7,
+    }
+    resp = await client.post("/api/sites", json=body)
+    assert resp.status_code == 201, resp.text
+    payload = resp.json()
+    assert payload["index_url"] == "https://blog.test/posts"
+    assert payload["article_url_pattern"] == "^/posts/[^/]+/?$"
+    assert payload["per_pass_limit"] == 7
+    assert payload["feed_url"] == ""
+
+    # Round-trip via the file: a future change to `_render_block` that drops
+    # any of these keys must fail here, not silently re-default at next read.
+    reloaded = load_sites(app_state.settings.sites_toml_path)
+    assert len(reloaded) == 1
+    s = reloaded[0]
+    assert s.kind == "scrape"
+    assert s.index_url == "https://blog.test/posts"
+    assert s.article_url_pattern == "^/posts/[^/]+/?$"
+    assert s.per_pass_limit == 7
+    assert s.feed_url == ""
+
+
+async def test_post_site_rejects_both_feed_and_scrape(
+    client: httpx.AsyncClient,
+) -> None:
+    """REQ-304: the API must reject ambiguous shapes; the protection lives
+    in `SiteEntryInput._validate_shape`, separate from the loader-level
+    rejection in `load_sites`."""
+    resp = await client.post(
+        "/api/sites",
+        json={
+            "id": "ambig",
+            "name": "Ambig",
+            "feed_url": "https://x.test/feed.xml",
+            "index_url": "https://x.test/blog",
+            "article_url_pattern": "^/blog/[^/]+/?$",
+        },
+    )
+    assert resp.status_code == 422
+
+
+async def test_post_site_rejects_neither_feed_nor_scrape(
+    client: httpx.AsyncClient,
+) -> None:
+    """REQ-304: a payload with neither URL is rejected at the API boundary."""
+    resp = await client.post("/api/sites", json={"id": "naked", "name": "Naked"})
+    assert resp.status_code == 422
+
+
+async def test_post_site_rejects_invalid_pattern(client: httpx.AsyncClient) -> None:
+    """An unparseable `article_url_pattern` fails fast at the API rather
+    than at first ingest."""
+    resp = await client.post(
+        "/api/sites",
+        json={
+            "id": "badre",
+            "name": "BadRE",
+            "index_url": "https://x.test/blog",
+            "article_url_pattern": "[unclosed",
+        },
+    )
+    assert resp.status_code == 422
+
+
 async def test_discover_returns_candidates(client: httpx.AsyncClient) -> None:
     resp = await client.post("/api/sites/discover", json={"url": "https://example.com/"})
     assert resp.status_code == 200, resp.text

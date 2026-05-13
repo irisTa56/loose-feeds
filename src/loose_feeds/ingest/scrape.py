@@ -1,0 +1,93 @@
+"""Scrape-based ingester for non-RSS sites (REQ-302 / REQ-306).
+
+Polls `site.index_url` as plain HTML, applies `site.article_url_pattern`
+to each in-host `<a href>` path, and emits a `FeedEntry` per match so the
+downstream pipeline is unchanged from the feed path.
+
+CON-306: this path deliberately uses `client.get` directly rather than
+`_safe_fetch`. `sites.toml` is trusted configuration; SSRF guards apply at
+the discover / add-site boundary where the URL first enters the system.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+from selectolax.parser import HTMLParser
+
+from loose_feeds.config.sites import SiteConfig
+from loose_feeds.ingest.rss import FeedEntry
+from loose_feeds.store.sqlite import MetadataStore
+
+logger = logging.getLogger(__name__)
+
+
+async def fetch_scrape(
+    site: SiteConfig,
+    store: MetadataStore,  # noqa: ARG001 — kept for symmetry with `fetch_feed`
+    *,
+    client: httpx.AsyncClient,
+) -> list[FeedEntry]:
+    """Fetch `site.index_url` and yield matching article URLs in DOM order.
+
+    `published_at`, `title`, and `summary` are left as `None`; the existing
+    `fetch_and_extract` step downstream populates body text and any incidental
+    metadata trafilatura recovers. Duplicates within a single pass are
+    collapsed by absolute URL.
+    """
+    if not site.index_url or not site.article_url_pattern:
+        return []
+    try:
+        resp = await client.get(site.index_url, follow_redirects=True)
+    except httpx.HTTPError as exc:
+        logger.error("scrape fetch failed for %s: %s", site.id, exc)
+        return []
+    if resp.status_code >= 400:
+        logger.error("scrape fetch %s returned %d", site.id, resp.status_code)
+        return []
+
+    try:
+        tree = HTMLParser(resp.text)
+    except Exception:  # noqa: BLE001
+        logger.exception("scrape parse failed for %s", site.id)
+        return []
+
+    try:
+        pattern = re.compile(site.article_url_pattern)
+    except re.error as exc:
+        logger.error("invalid article_url_pattern for %s: %s", site.id, exc)
+        return []
+
+    base_url = str(resp.url)
+    base_host = urlsplit(base_url).hostname or ""
+    seen: set[str] = set()
+    out: list[FeedEntry] = []
+    for link in tree.css("a"):
+        href = (link.attributes.get("href") or "").strip()
+        if not href:
+            continue
+        absolute = urljoin(base_url, href)
+        parts = urlsplit(absolute)
+        if parts.scheme not in ("http", "https"):
+            continue
+        if (parts.hostname or "") != base_host:
+            continue
+        clean = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        if clean in seen:
+            continue
+        if not pattern.search(parts.path or "/"):
+            continue
+        seen.add(clean)
+        out.append(
+            FeedEntry(
+                site_id=site.id,
+                url=clean,
+                title=None,
+                summary=None,
+                published_at=None,
+            )
+        )
+    return out

@@ -12,6 +12,7 @@ from loose_feeds.domain.url import canonicalize
 from loose_feeds.embed.base import Embedder
 from loose_feeds.ingest.extract import fetch_and_extract
 from loose_feeds.ingest.rss import FeedEntry, fetch_feed
+from loose_feeds.ingest.scrape import fetch_scrape
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import VectorStore
 
@@ -68,11 +69,32 @@ async def run_ingest(
     counts = dict.fromkeys(_Outcome, 0)
     try:
         for site in sites:
-            entries = await fetch_feed(site, meta, client=http_client)
+            if site.kind == "scrape":
+                entries = await fetch_scrape(site, meta, client=http_client)
+            else:
+                entries = await fetch_feed(site, meta, client=http_client)
             fetched += len(entries)
+            # REQ-305 / GUD-302: per-pass rate limit on *new* entries. Dedupe
+            # against existing canonical URLs happens inside `_process_entry`,
+            # so DUPLICATE outcomes do not count against the cap — only NEW
+            # ones do. The cap therefore caps backfill bandwidth per tick
+            # rather than capping total ingest (an unbounded index page is
+            # consumed across multiple passes). For a steady-state site that
+            # publishes a few entries per pass, the cap is a no-op.
+            new_this_pass = 0
             for entry in entries:
                 outcome = await _process_entry(ctx, site, entry)
                 counts[outcome] += 1
+                if outcome is _Outcome.NEW:
+                    new_this_pass += 1
+                    if site.per_pass_limit is not None and new_this_pass >= site.per_pass_limit:
+                        logger.info(
+                            "per_pass_limit=%d reached for site %s; "
+                            "remaining entries deferred to next pass",
+                            site.per_pass_limit,
+                            site.id,
+                        )
+                        break
     finally:
         if owns_http:
             await http_client.aclose()
@@ -114,7 +136,10 @@ async def _process_entry(
         return _Outcome.FAILED
 
     aid = article_id_for(canon)
-    fetched_at = entry.published_at if entry.published_at is not None else int(time.time())
+    # REQ-309: `fetched_at` is unconditionally the ingest timestamp. Decay
+    # uses this clock; `published_at` is preserved separately as informational
+    # metadata when the source format provides it.
+    fetched_at = int(time.time())
 
     # Failure-mode note (RISK-101): the SQLite-first write order means a
     # crash between the two writes leaves a SQLite row with no LanceDB row —
@@ -168,6 +193,7 @@ def _safe_insert(
             title=entry.title,
             fetched_at=fetched_at,
             summary=entry.summary,
+            published_at=entry.published_at,
         )
     except sqlite3.IntegrityError:
         # Concurrent ingest landed the same canonical URL first. Any other

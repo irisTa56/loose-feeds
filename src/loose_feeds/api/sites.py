@@ -87,8 +87,14 @@ class DiscoveryResultOut(BaseModel):
 class SiteOut(BaseModel):
     id: str
     name: str
-    feed_url: str
+    feed_url: str = ""
+    index_url: str = ""
+    article_url_pattern: str = ""
     half_life_days: int
+    # `int | None` mirrors the in-memory `SiteConfig` (REQ-305: `None`
+    # disables the cap). The API write path forbids `None` via
+    # `SiteEntryInput`, so HTTP-registered sites always carry an int.
+    per_pass_limit: int | None = None
 
 
 class SiteListOut(BaseModel):
@@ -100,7 +106,10 @@ def _site_to_out(s: SiteConfig) -> SiteOut:
         id=s.id,
         name=s.name,
         feed_url=s.feed_url,
+        index_url=s.index_url,
+        article_url_pattern=s.article_url_pattern,
         half_life_days=s.half_life_days,
+        per_pass_limit=s.per_pass_limit,
     )
 
 

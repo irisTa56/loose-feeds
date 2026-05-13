@@ -75,7 +75,7 @@ async def test_add_rejects_duplicate_feed_url_after_canonicalization(
 ) -> None:
     """PAT-004: trailing slash and utm_* params must collapse to the same key."""
     add_site(_entry(), components)
-    with pytest.raises(SiteAlreadyExistsError, match="feed_url"):
+    with pytest.raises(SiteAlreadyExistsError, match="already registered"):
         add_site(
             _entry(id="dup", feed_url="https://example.com/feed/?utm_source=x"),
             components,

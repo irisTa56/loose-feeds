@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS articles (
     status TEXT NOT NULL,
     summary TEXT,
     reason TEXT,
+    published_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -50,6 +51,7 @@ class Article:
     status: str
     summary: str | None
     reason: str | None
+    published_at: int | None
     created_at: int
     updated_at: int
 
@@ -76,6 +78,7 @@ def _row_to_article(row: sqlite3.Row) -> Article:
         status=row["status"],
         summary=row["summary"],
         reason=row["reason"],
+        published_at=row["published_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -92,6 +95,15 @@ class MetadataStore:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(SCHEMA)
+        # CON-305: schema migrations are not implemented; an older `articles`
+        # table that predates `published_at` is fatal. The CLAUDE.md upgrade
+        # note tells operators to wipe `data_dir` after a schema change.
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(articles)")}
+        if "published_at" not in cols:
+            raise RuntimeError(
+                "articles table is missing the `published_at` column; "
+                "wipe LOOSE_FEEDS_DATA_DIR and reingest (see CLAUDE.md)"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -111,6 +123,7 @@ class MetadataStore:
         fetched_at: int | None = None,
         summary: str | None = None,
         reason: str | None = None,
+        published_at: int | None = None,
     ) -> None:
         now = int(time.time())
         with self._conn:
@@ -118,8 +131,9 @@ class MetadataStore:
                 """
                 INSERT INTO articles
                     (id, canonical_url, source_id, title, fetched_at,
-                     status, summary, reason, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     status, summary, reason, published_at,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     id,
@@ -130,6 +144,7 @@ class MetadataStore:
                     status,
                     summary,
                     reason,
+                    published_at,
                     now,
                     now,
                 ),

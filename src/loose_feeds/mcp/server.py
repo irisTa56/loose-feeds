@@ -4,34 +4,11 @@ from typing import Any, Literal
 
 import httpx
 from fastmcp import FastMCP
-from pydantic import ValidationError
 
 from loose_feeds.config.settings import AppSettings
-from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.components import Components
-from loose_feeds.domain.discover import (
-    DiscoveryError,
-    DiscoveryRejection,
-    UnreachableURLError,
-    UnsafeURLError,
-)
-from loose_feeds.domain.discover import discover_site as discover_site_domain
 from loose_feeds.domain.ids import validate_article_id
 from loose_feeds.domain.search import search_articles
-from loose_feeds.domain.sites import (
-    SiteAlreadyExistsError,
-    SiteEntryInput,
-    SiteNotFoundError,
-)
-from loose_feeds.domain.sites import (
-    add_site as add_site_domain,
-)
-from loose_feeds.domain.sites import (
-    delete_site as delete_site_domain,
-)
-from loose_feeds.domain.sites import (
-    list_sites as list_sites_domain,
-)
 from loose_feeds.domain.state_machine import (
     ArticleNotFoundError,
     IllegalTransitionError,
@@ -184,88 +161,6 @@ async def submit_url_impl(
     }
 
 
-# --- Site management tools (REQ-006) ---------------------------------------
-
-
-def _site_to_dict(site: SiteConfig) -> dict[str, Any]:
-    return {
-        "id": site.id,
-        "name": site.name,
-        "feed_url": site.feed_url,
-        "half_life_days": site.half_life_days,
-    }
-
-
-async def discover_site_impl(components: Components, url: str) -> dict[str, Any]:
-    # Discovery exceptions are flattened to `ValueError` (MCP convention) but
-    # the message prefix preserves the category that the HTTP side encodes in
-    # status codes (PAT-002 — `api/sites.py::map_site_error`): `unsafe url:`
-    # is a policy refusal (do not retry); `unreachable:` is transient
-    # (retry is reasonable); `<reason>:` mirrors the structured 422 categories
-    # used by `DiscoveryRejection` (currently `needs_js`); other discovery
-    # errors are generic.
-    try:
-        result = await discover_site_domain(url, components)
-    except UnsafeURLError as exc:
-        raise ValueError(f"unsafe url: {exc}") from exc
-    except UnreachableURLError as exc:
-        raise ValueError(f"unreachable: {exc}") from exc
-    except DiscoveryRejection as exc:
-        raise ValueError(f"{exc.reason}: {exc}") from exc
-    except DiscoveryError as exc:
-        raise ValueError(f"discovery failed: {exc}") from exc
-    return {
-        "source_url": result.source_url,
-        "candidates": [
-            {
-                "feed_url": c.feed_url,
-                "feed_type": c.feed_type,
-                "title": c.title,
-                "entry_count": c.entry_count,
-                "suggested_id": c.suggested_id,
-                "suggested_name": c.suggested_name,
-                "sample_urls": list(c.sample_urls),
-                "index_url": c.index_url,
-                "article_url_pattern": c.article_url_pattern,
-            }
-            for c in result.candidates
-        ],
-    }
-
-
-def add_site_impl(
-    components: Components,
-    id: str,
-    name: str,
-    feed_url: str,
-    half_life_days: int = 14,
-) -> dict[str, Any]:
-    # Catch `ValidationError` specifically (Pydantic v2 raises it as a
-    # `ValueError` subclass with a structured `.errors()` payload). Surfacing
-    # the structured form lets MCP clients show field-level diagnostics
-    # rather than re-parsing a free-text dump.
-    try:
-        entry = SiteEntryInput(id=id, name=name, feed_url=feed_url, half_life_days=half_life_days)
-    except ValidationError as exc:
-        raise ValueError(f"invalid site entry: {exc.errors()}") from exc
-    try:
-        site = add_site_domain(entry, components)
-    except SiteAlreadyExistsError as exc:
-        raise ValueError(str(exc)) from exc
-    return _site_to_dict(site)
-
-
-def list_sites_impl(components: Components) -> list[dict[str, Any]]:
-    return [_site_to_dict(s) for s in list_sites_domain(components)]
-
-
-def delete_site_impl(components: Components, site_id: str) -> None:
-    try:
-        delete_site_domain(site_id, components)
-    except SiteNotFoundError as exc:
-        raise ValueError(str(exc)) from exc
-
-
 def build_mcp_server(components: Components) -> FastMCP:
     """Construct a FastMCP server bound to the given runtime components.
 
@@ -310,27 +205,6 @@ def build_mcp_server(components: Components) -> FastMCP:
     @mcp.tool(name="submit_url")
     async def submit_url_tool(url: str, source_hint: str | None = None) -> dict[str, Any]:
         return await submit_url_impl(components, url, source_hint)
-
-    @mcp.tool(name="discover_site")
-    async def discover_site_tool(url: str) -> dict[str, Any]:
-        return await discover_site_impl(components, url)
-
-    @mcp.tool(name="add_site")
-    def add_site_tool(
-        id: str,
-        name: str,
-        feed_url: str,
-        half_life_days: int = 14,
-    ) -> dict[str, Any]:
-        return add_site_impl(components, id, name, feed_url, half_life_days)
-
-    @mcp.tool(name="list_sites")
-    def list_sites_tool() -> list[dict[str, Any]]:
-        return list_sites_impl(components)
-
-    @mcp.tool(name="delete_site")
-    def delete_site_tool(site_id: str) -> None:
-        delete_site_impl(components, site_id)
 
     return mcp
 

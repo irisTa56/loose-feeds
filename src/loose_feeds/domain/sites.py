@@ -15,7 +15,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from pydantic_core import Url
 
 from loose_feeds.config.sites import SiteConfig, load_sites
@@ -37,13 +37,41 @@ class SitesConfigError(Exception):
     """Raised when `sites.toml` path is not configured on the components bundle."""
 
 
+def _validate_http_url(v: str, label: str) -> str:
+    try:
+        parsed = Url(v)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}: {exc}") from exc
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"{label} must use http or https scheme")
+    if not parsed.host:
+        raise ValueError(f"{label} must include a host")
+    return canonicalize(v)
+
+
 class SiteEntryInput(BaseModel):
-    """User-supplied site definition validated before persistence (REQ-002)."""
+    """User-supplied site definition validated before persistence (REQ-002).
+
+    Two shapes are accepted (REQ-304): feed-backed (`feed_url` set) or
+    scrape-backed (`index_url` + `article_url_pattern` set). The shape is
+    enforced by `_validate_shape`; per-field URL canonicalization runs in
+    field validators so re-validation (e.g., if `validate_assignment` is
+    later enabled) stays consistent.
+
+    `per_pass_limit` is `int` only at this boundary: TOML cannot represent
+    `null`, so accepting `None` through the API would silently round-trip
+    to the loader default on the next read (REQ-305 retains `None` as the
+    in-memory "unlimited" semantic on `SiteConfig`, reachable via direct
+    construction; the persistence layer does not surface it).
+    """
 
     id: str
     name: str = Field(min_length=1, max_length=120)
-    feed_url: str
+    feed_url: str = ""
+    index_url: str = ""
+    article_url_pattern: str = ""
     half_life_days: int = 14
+    per_pass_limit: int = Field(default=20, ge=1)
 
     @field_validator("id")
     @classmethod
@@ -55,21 +83,37 @@ class SiteEntryInput(BaseModel):
             )
         return v
 
-    @field_validator("feed_url")
+    @field_validator("feed_url", "index_url")
     @classmethod
-    def _canonicalize_feed_url(cls, v: str) -> str:
-        # Validate scheme + host via pydantic_core.Url, then return the
-        # canonical form so duplicates collapse before uniqueness checks
-        # (PAT-004).
+    def _canonicalize_url_field(cls, v: str, info: ValidationInfo) -> str:
+        # Empty is the "absent" sentinel — `_validate_shape` decides whether
+        # absence is legal for the chosen shape. Non-empty values are
+        # canonicalized so duplicate-detection in `add_site` collapses
+        # `?utm_*` / trailing-slash variants before persistence (PAT-004).
+        if not v:
+            return v
+        return _validate_http_url(v, info.field_name or "url")
+
+    @field_validator("article_url_pattern")
+    @classmethod
+    def _validate_pattern(cls, v: str) -> str:
+        if not v:
+            return v
         try:
-            parsed = Url(v)
-        except ValueError as exc:
-            raise ValueError(f"invalid feed_url: {exc}") from exc
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError("feed_url must use http or https scheme")
-        if not parsed.host:
-            raise ValueError("feed_url must include a host")
-        return canonicalize(v)
+            re.compile(v)
+        except re.error as exc:
+            raise ValueError(f"invalid article_url_pattern: {exc}") from exc
+        return v
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> SiteEntryInput:
+        has_feed = bool(self.feed_url)
+        has_scrape = bool(self.article_url_pattern)
+        if has_feed == has_scrape:
+            raise ValueError("exactly one of feed_url or article_url_pattern must be set")
+        if has_scrape and not self.index_url:
+            raise ValueError("index_url is required when article_url_pattern is set")
+        return self
 
 
 def _require_path(components: Components) -> Path:
@@ -102,19 +146,34 @@ def _render_toml_value(v: object) -> str:
 
 
 def _render_block(entry: SiteEntryInput) -> str:
-    return (
-        "\n[[site]]\n"
-        f'id = "{entry.id}"\n'
-        f'name = "{_escape_toml_string(entry.name)}"\n'
-        f'feed_url = "{entry.feed_url}"\n'
-        f"half_life_days = {int(entry.half_life_days)}\n"
-    )
+    lines = [
+        "\n[[site]]\n",
+        f'id = "{entry.id}"\n',
+        f'name = "{_escape_toml_string(entry.name)}"\n',
+    ]
+    if entry.feed_url:
+        lines.append(f'feed_url = "{entry.feed_url}"\n')
+    else:
+        lines.append(f'index_url = "{entry.index_url}"\n')
+        lines.append(f'article_url_pattern = "{_escape_toml_string(entry.article_url_pattern)}"\n')
+    lines.append(f"half_life_days = {int(entry.half_life_days)}\n")
+    lines.append(f"per_pass_limit = {int(entry.per_pass_limit)}\n")
+    return "".join(lines)
 
 
 # Stable key order on rewrite: load-bearing keys first, then everything else
 # in insertion order. Keeps human-eyeballable diffs readable when a delete
 # rewrites the file.
-_PREFERRED_KEYS = ("id", "name", "feed_url", "half_life_days", "css_selectors")
+_PREFERRED_KEYS = (
+    "id",
+    "name",
+    "feed_url",
+    "index_url",
+    "article_url_pattern",
+    "half_life_days",
+    "per_pass_limit",
+    "css_selectors",
+)
 
 
 def _render_entry_from_dict(entry: dict[str, object]) -> str:
@@ -125,11 +184,15 @@ def _render_entry_from_dict(entry: dict[str, object]) -> str:
     `css_selectors` and any operator-added keys) and must NOT canonicalize
     `feed_url`, otherwise an unrelated delete would mutate other rows.
     """
-    for required in ("id", "name", "feed_url"):
+    for required in ("id", "name"):
         if required not in entry:
             raise SitesConfigError(
                 f"sites.toml entry missing required field {required!r}: {entry!r}"
             )
+    if not entry.get("feed_url") and not entry.get("article_url_pattern"):
+        raise SitesConfigError(
+            f"sites.toml entry missing feed_url or article_url_pattern: {entry!r}"
+        )
     ordered_keys = [k for k in _PREFERRED_KEYS if k in entry]
     ordered_keys.extend(k for k in entry if k not in ordered_keys)
     lines = ["\n[[site]]\n"]
@@ -152,14 +215,15 @@ def add_site(entry: SiteEntryInput, components: Components) -> SiteConfig:
     """
     path = _require_path(components)
     existing = load_sites(path) if path.exists() else []
-    canon_url = canonicalize(str(entry.feed_url))
+    # For scrape sites, the uniqueness key is `index_url` (the URL the
+    # ingest path polls). Feed sites continue to dedupe on `feed_url`.
+    canon_url = canonicalize(entry.feed_url or entry.index_url)
     for s in existing:
         if s.id == entry.id:
             raise SiteAlreadyExistsError(f"site id {entry.id!r} already exists")
-        if canonicalize(s.feed_url) == canon_url:
-            raise SiteAlreadyExistsError(
-                f"feed_url {canon_url!r} already registered as id {s.id!r}"
-            )
+        s_url = s.feed_url or s.index_url
+        if s_url and canonicalize(s_url) == canon_url:
+            raise SiteAlreadyExistsError(f"url {canon_url!r} already registered as id {s.id!r}")
 
     if path.exists():
         prior = path.read_bytes()
@@ -175,8 +239,11 @@ def add_site(entry: SiteEntryInput, components: Components) -> SiteConfig:
         id=entry.id,
         name=entry.name,
         feed_url=entry.feed_url,
+        index_url=entry.index_url,
+        article_url_pattern=entry.article_url_pattern,
         css_selectors=[],
         half_life_days=entry.half_life_days,
+        per_pass_limit=entry.per_pass_limit,
     )
 
 

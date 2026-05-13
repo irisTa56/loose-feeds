@@ -208,10 +208,135 @@ async def test_ingest_does_not_advance_etag_on_parse_failure(
     assert meta.get_feed_state("ex") is None
 
 
+async def test_ingest_routes_scrape_site(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-306: scrape-kind sites flow through `fetch_scrape` and produce
+    rows with `published_at = NULL` and `fetched_at = now`."""
+    import time as _time
+
+    meta, vec = stores
+    index_html = """<html><body>
+      <a href="/blog/alpha">A</a>
+      <a href="/blog/beta">B</a>
+    </body></html>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://blog.test/index":
+            return httpx.Response(200, text=index_html, headers={"Content-Type": "text/html"})
+        if "/blog/" in url:
+            return httpx.Response(
+                200,
+                text=HTML_BODY.format(t="Post", body="body of " + url),
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    site = SiteConfig(
+        id="blog",
+        name="Blog",
+        index_url="https://blog.test/index",
+        article_url_pattern="^/blog/[^/]+/?$",
+        per_pass_limit=None,
+    )
+    before = int(_time.time())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    after = int(_time.time())
+
+    assert report.fetched_entries == 2
+    assert report.new_articles == 2
+    rows = meta.list_by_status("pending")
+    assert {a.canonical_url for a in rows} == {
+        "https://blog.test/blog/alpha",
+        "https://blog.test/blog/beta",
+    }
+    for a in rows:
+        assert a.published_at is None
+        assert before <= (a.fetched_at or -1) <= after
+
+
+async def test_ingest_per_pass_limit_rate_limits_backfill(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-305: `per_pass_limit` caps NEW entries per pass; dedupe outcomes
+    do not consume the budget, so a backlog drains across multiple passes
+    without re-counting what we already have.
+
+    Scenario: 30 entries on the feed, `per_pass_limit=20`. Pass 1 persists
+    20 (cap hit). Pass 2 persists the remaining 10 (cap not hit — 10 < 20).
+    Pass 3 persists 0 (everything dedupes).
+    """
+    meta, vec = stores
+    items = [(f"Post {i}", f"https://example.com/p{i}", f"summary {i}") for i in range(30)]
+    feed_xml = _build_rss(items)
+    pages = {
+        f"https://example.com/p{i}": HTML_BODY.format(t=f"P{i}", body=f"body {i}")
+        for i in range(30)
+    }
+    site = SiteConfig(
+        id="ex",
+        name="Example",
+        feed_url="https://example.com/feed.xml",
+        per_pass_limit=20,
+    )
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report1 = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert report1.new_articles == 20
+    assert len(meta.list_by_status("pending")) == 20
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report2 = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    # The remaining 10 are below the cap, so pass 2 ingests all of them in
+    # one go. The 20 already-ingested entries dedupe and DO NOT count
+    # against `per_pass_limit` — this is the property that distinguishes
+    # the new semantic from a naive "cap total work per pass."
+    assert report2.new_articles == 10
+    assert report2.skipped_duplicates == 20
+    assert len(meta.list_by_status("pending")) == 30
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report3 = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert report3.new_articles == 0
+    assert report3.skipped_duplicates == 30
+
+
+async def test_ingest_per_pass_limit_disabled_with_none(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """`per_pass_limit=None` (in-memory unlimited; not reachable from API)
+    consumes the full backlog in a single pass."""
+    meta, vec = stores
+    items = [(f"Post {i}", f"https://example.com/p{i}", f"summary {i}") for i in range(30)]
+    feed_xml = _build_rss(items)
+    pages = {
+        f"https://example.com/p{i}": HTML_BODY.format(t=f"P{i}", body=f"body {i}")
+        for i in range(30)
+    }
+    site = SiteConfig(
+        id="ex",
+        name="Example",
+        feed_url="https://example.com/feed.xml",
+        per_pass_limit=None,
+    )
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert report.new_articles == 30
+
+
 async def test_published_at_uses_utc(
     stores: tuple[MetadataStore, LanceVectorStore],
 ) -> None:
-    """`pubDate` must be parsed as UTC, not local time (#12)."""
+    """`pubDate` must be parsed as UTC, not local time (#12).
+
+    Since REQ-309 decoupled `fetched_at` from `published_at`, the UTC
+    correctness now lives on `published_at`; `fetched_at` is the ingest
+    clock.
+    """
+    import time as _time
+
     meta, vec = stores
     feed_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>F</title><link>https://example.com/</link>
@@ -235,9 +360,12 @@ async def test_published_at_uses_utc(
         )
 
     site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+    before = int(_time.time())
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    after = int(_time.time())
 
     pending = meta.list_by_status("pending")
     assert len(pending) == 1
-    assert pending[0].fetched_at == 0
+    assert pending[0].published_at == 0
+    assert before <= (pending[0].fetched_at or -1) <= after

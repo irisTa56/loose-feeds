@@ -134,6 +134,122 @@ def test_load_sites_returns_empty_when_path_is_directory(
     assert any("failed to read sites.toml" in r.message for r in caplog.records), caplog.text
 
 
+def test_load_sites_mixed_feed_and_scrape(tmp_path: Path) -> None:
+    """REQ-304: feed and scrape rows coexist; both load with the right `kind`."""
+    p = tmp_path / "mixed.toml"
+    p.write_text(
+        """
+[[site]]
+id = "feedy"
+name = "Feedy"
+feed_url = "https://feedy.test/feed.xml"
+
+[[site]]
+id = "scrapey"
+name = "Scrapey"
+index_url = "https://scrapey.test/blog"
+article_url_pattern = "^/blog/[^/]+/?$"
+per_pass_limit = 5
+""",
+        encoding="utf-8",
+    )
+    sites = load_sites(p)
+    by_id = {s.id: s for s in sites}
+    assert set(by_id) == {"feedy", "scrapey"}
+    assert by_id["feedy"].kind == "feed"
+    assert by_id["feedy"].per_pass_limit == 20  # default
+    assert by_id["scrapey"].kind == "scrape"
+    assert by_id["scrapey"].article_url_pattern == "^/blog/[^/]+/?$"
+    assert by_id["scrapey"].per_pass_limit == 5
+
+
+def test_load_sites_rejects_both_feed_and_scrape(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    p = tmp_path / "ambig.toml"
+    p.write_text(
+        """
+[[site]]
+id = "ambig"
+name = "Ambig"
+feed_url = "https://x.test/feed"
+index_url = "https://x.test/blog"
+article_url_pattern = "^/blog/[^/]+$"
+
+[[site]]
+id = "good"
+name = "Good"
+feed_url = "https://g.test/feed"
+""",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="loose_feeds.config.sites"):
+        sites = load_sites(p)
+    assert [s.id for s in sites] == ["good"]
+    assert any("mutually exclusive" in r.message for r in caplog.records)
+
+
+def test_load_sites_rejects_neither_feed_nor_scrape(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    p = tmp_path / "none.toml"
+    p.write_text(
+        """
+[[site]]
+id = "naked"
+name = "Naked"
+""",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="loose_feeds.config.sites"):
+        sites = load_sites(p)
+    assert sites == []
+    assert any("feed_url or article_url_pattern" in r.message for r in caplog.records)
+
+
+def test_load_sites_rejects_non_positive_per_pass_limit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A hand-edited TOML with `per_pass_limit = 0` (or negative) must be
+    rejected at the loader boundary, mirroring the `Field(ge=1)` guard on
+    `SiteEntryInput`. Otherwise the pipeline silently persists 1 NEW per
+    pass — a misleading cap, not what an operator typing `0` meant.
+    """
+    import logging
+
+    p = tmp_path / "bad_limit.toml"
+    p.write_text(
+        """
+[[site]]
+id = "zero"
+name = "Zero"
+feed_url = "https://z.test/feed"
+per_pass_limit = 0
+
+[[site]]
+id = "neg"
+name = "Neg"
+feed_url = "https://n.test/feed"
+per_pass_limit = -5
+
+[[site]]
+id = "ok"
+name = "OK"
+feed_url = "https://o.test/feed"
+per_pass_limit = 1
+""",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="loose_feeds.config.sites"):
+        sites = load_sites(p)
+    assert [s.id for s in sites] == ["ok"]
+    assert sum("per_pass_limit must be >= 1" in r.message for r in caplog.records) == 2
+
+
 def test_load_sites_extra_fields_ignored(tmp_path: Path) -> None:
     p = tmp_path / "extra.toml"
     p.write_text(

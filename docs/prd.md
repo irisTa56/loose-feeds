@@ -76,6 +76,8 @@ Sites whose index page returns no qualifying cluster to plain `httpx` (i.e., the
 
 `published_at` from the source feed is preserved on the article record when the RSS / Atom format supplies it, but it is informational metadata only. Time decay (§5.2) reads `fetched_at`, which is set unconditionally to ingestion time. Scrape-backed entries therefore store `published_at = NULL` without affecting decay or recommendation order.
 
+Persistently-failing URLs back off rather than retry on every tick: per-URL failure state lives in a `failed_entries` SQLite table, and the pipeline short-circuits subsequent attempts within an exponential window (30 min → 24 hr cap, doubling per recorded failure). Operators see a `/failures` page where they can issue a forced Retry or move a URL to a separate `excluded_urls` table (permanent exclusion that bypasses the ingest path entirely and blocks the submit endpoint). See [`plan/feature-ingest-failure-policy-1.md`](../plan/feature-ingest-failure-policy-1.md).
+
 Other concerns: ETag / Last-Modified / content-hash diffing; per-feed adaptive scheduling; tracking-parameter stripping (`utm_*`, `fbclid`, `gclid`, …).
 
 ### 5.2 Pre-filtering and time decay

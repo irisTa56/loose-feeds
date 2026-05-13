@@ -133,6 +133,142 @@ def test_missing_published_at_column_raises(tmp_path: Path) -> None:
         MetadataStore(p)
 
 
+def test_record_and_get_failure_round_trip(store: MetadataStore) -> None:
+    """TASK-406 (a): `record_failure` upserts; subsequent calls increment
+    `failure_count` and refresh `last_error` / `last_failed_at`."""
+    url = "https://example.com/broken"
+    assert store.get_failure(url) is None
+    store.record_failure(url, "extract")
+    got = store.get_failure(url)
+    assert got is not None
+    last_failed_at_1, count_1, kind_1 = got
+    assert count_1 == 1
+    assert kind_1 == "extract"
+
+    store.record_failure(url, "embed")
+    got2 = store.get_failure(url)
+    assert got2 is not None
+    last_failed_at_2, count_2, kind_2 = got2
+    assert count_2 == 2
+    assert kind_2 == "embed"
+    assert last_failed_at_2 >= last_failed_at_1
+
+
+def test_clear_failure_removes_row_and_is_idempotent(store: MetadataStore) -> None:
+    """TASK-406 (b)."""
+    url = "https://example.com/x"
+    store.record_failure(url, "extract")
+    assert store.get_failure(url) is not None
+    store.clear_failure(url)
+    assert store.get_failure(url) is None
+    # Idempotent: clearing a missing row is a no-op, not an error.
+    store.clear_failure(url)
+    store.clear_failure("https://example.com/never-seen")
+
+
+def test_startup_guard_raises_on_old_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TASK-406 (d): SQLite < 3.24 has no `ON CONFLICT` upsert, so
+    `record_failure` would blow up at runtime. The startup guard pins it."""
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 23, 0))
+    monkeypatch.setattr(sqlite3, "sqlite_version", "3.23.0")
+    with pytest.raises(RuntimeError, match="3.24"):
+        MetadataStore(tmp_path / "meta.db")
+
+
+def test_record_failure_is_no_op_when_url_is_excluded(store: MetadataStore) -> None:
+    """RISK-407 (failure side): the operator-mid-pass-exclude race is closed
+    at the SQL level — `record_failure` is a single statement with
+    `WHERE NOT EXISTS (SELECT 1 FROM excluded_urls ...)` so an excluded URL
+    can never end up in `failed_entries` even if the pipeline reaches its
+    record site after the operator excluded the URL."""
+    url = "https://example.com/x"
+    store.add_exclusion(url, "permanent")
+    store.record_failure(url, "extract")
+    assert store.get_failure(url) is None
+    # The exclusion remains untouched.
+    assert store.is_excluded(url) is True
+
+    # The guard is conditional, not absolute: an unrelated URL still records.
+    other = "https://example.com/y"
+    store.record_failure(other, "embed")
+    assert store.get_failure(other) is not None
+
+
+def test_add_exclusion_and_is_excluded(store: MetadataStore) -> None:
+    """TASK-429 (a): add_exclusion + is_excluded round-trip."""
+    url = "https://example.com/permanent"
+    assert store.is_excluded(url) is False
+    store.add_exclusion(url, "site decommissioned")
+    assert store.is_excluded(url) is True
+    rows = store.list_exclusions()
+    assert len(rows) == 1
+    assert rows[0].canonical_url == url
+    assert rows[0].reason == "site decommissioned"
+
+
+def test_re_exclude_refreshes_reason(store: MetadataStore) -> None:
+    """TASK-429 (b): re-excluding the same URL updates reason/timestamp."""
+    url = "https://example.com/x"
+    store.add_exclusion(url, "first reason")
+    store.add_exclusion(url, "second reason")
+    rows = store.list_exclusions()
+    assert len(rows) == 1
+    assert rows[0].reason == "second reason"
+
+
+def test_remove_exclusion_idempotent(store: MetadataStore) -> None:
+    """TASK-429 (c)."""
+    url = "https://example.com/x"
+    store.add_exclusion(url, "r")
+    store.remove_exclusion(url)
+    assert store.is_excluded(url) is False
+    store.remove_exclusion(url)
+    store.remove_exclusion("https://example.com/never-existed")
+
+
+def test_list_failures_and_exclusions_ordering(store: MetadataStore) -> None:
+    """TASK-429 (d): both listings are newest-first.
+
+    Timestamps are rewritten via SQL after insert to keep the test
+    sub-second and independent of `time.time()` granularity.
+    """
+    store.record_failure("https://example.com/older", "extract")
+    store.record_failure("https://example.com/newer", "embed")
+    store.conn.execute(
+        "UPDATE failed_entries SET last_failed_at = ? WHERE canonical_url = ?",
+        (1000, "https://example.com/older"),
+    )
+    store.conn.execute(
+        "UPDATE failed_entries SET last_failed_at = ? WHERE canonical_url = ?",
+        (2000, "https://example.com/newer"),
+    )
+    store.conn.commit()
+    failures = store.list_failures()
+    assert [f.canonical_url for f in failures] == [
+        "https://example.com/newer",
+        "https://example.com/older",
+    ]
+
+    store.add_exclusion("https://example.com/old-ex", "r1")
+    store.add_exclusion("https://example.com/new-ex", "r2")
+    store.conn.execute(
+        "UPDATE excluded_urls SET excluded_at = ? WHERE canonical_url = ?",
+        (1000, "https://example.com/old-ex"),
+    )
+    store.conn.execute(
+        "UPDATE excluded_urls SET excluded_at = ? WHERE canonical_url = ?",
+        (2000, "https://example.com/new-ex"),
+    )
+    store.conn.commit()
+    exclusions = store.list_exclusions()
+    assert [e.canonical_url for e in exclusions] == [
+        "https://example.com/new-ex",
+        "https://example.com/old-ex",
+    ]
+
+
 def test_feed_state_upsert(store: MetadataStore) -> None:
     store.upsert_feed_state(
         "site1", etag='"abc"', last_modified="Wed, 01 Jan 2025 00:00:00 GMT", last_fetched_at=1

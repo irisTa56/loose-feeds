@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from loose_feeds.domain.components import Components
-from loose_feeds.domain.submit import SubmitError, submit_url
+from loose_feeds.domain.submit import SubmitError, SubmitExcludedError, submit_url
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -133,6 +133,37 @@ async def test_submit_url_raises_when_embedder_fails(tmp_path: Path) -> None:
         await http_client.aclose()
         meta.close()
         vector.close()
+
+
+async def test_submit_url_rejects_excluded_url(ok_components: Components) -> None:
+    """TASK-429 (g) / REQ-410: submit refuses excluded URLs with the
+    distinct `SubmitExcludedError` subclass before any HTTP / embed call."""
+    from loose_feeds.domain.url import canonicalize
+
+    url = "https://example.com/excluded"
+    canon = canonicalize(url)
+    ok_components.meta.add_exclusion(canon, "operator excluded")
+
+    with pytest.raises(SubmitExcludedError, match="excluded"):
+        await submit_url(url, ok_components)
+    # Nothing was inserted.
+    assert ok_components.meta.get_by_canonical_url(canon) is None
+
+
+async def test_submit_url_clears_prior_failure_row(ok_components: Components) -> None:
+    """TASK-416 / TEST-409 (REQ-403): a URL that previously failed during
+    scheduled ingest can still be submitted; success clears the prior
+    `failed_entries` row so the recommender sees a clean slate."""
+    from loose_feeds.domain.url import canonicalize
+
+    url = "https://example.com/previously-broken"
+    canon = canonicalize(url)
+    ok_components.meta.record_failure(canon, "extract")
+    assert ok_components.meta.get_failure(canon) is not None
+
+    result = await submit_url(url, ok_components)
+    assert result.created is True
+    assert ok_components.meta.get_failure(canon) is None
 
 
 async def test_submit_url_concurrent_insert_returns_existing_id(

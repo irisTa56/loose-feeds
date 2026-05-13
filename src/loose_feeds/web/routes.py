@@ -10,6 +10,13 @@ from loose_feeds.api.app import AppState, get_state
 from loose_feeds.api.sites import NEEDS_JS_MESSAGE, map_site_error
 from loose_feeds.api.transitions import apply_transition
 from loose_feeds.domain.discover import DiscoveryError, DiscoveryRejection, discover_site
+from loose_feeds.domain.failures import (
+    exclude_url,
+    list_exclusion_records,
+    list_failure_records,
+    retry_failure,
+    unexclude_url,
+)
 from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
@@ -68,11 +75,67 @@ def sites_page(
     state: Annotated[AppState, Depends(get_state)],
 ) -> HTMLResponse:
     sites = list_sites(state.components)
+    # REQ-407: counts are read-only on page load. Cheap COUNT(*) (the indexes
+    # exist) — fine to recompute every render rather than caching.
+    failures_count = len(list_failure_records(state.components))
+    exclusions_count = len(list_exclusion_records(state.components))
     return templates.TemplateResponse(
         request,
         "sites.html",
-        {"sites": sites},
+        {
+            "sites": sites,
+            "failures_count": failures_count,
+            "exclusions_count": exclusions_count,
+        },
     )
+
+
+@router.get("/failures", response_class=HTMLResponse)
+def failures_page(
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request,
+        "failures.html",
+        {
+            "failures": list_failure_records(state.components),
+            "exclusions": list_exclusion_records(state.components),
+        },
+    )
+
+
+@router.post("/ui/failures/retry")
+def ui_failure_retry(
+    state: Annotated[AppState, Depends(get_state)],
+    url: Annotated[str, Form()],
+) -> Response:
+    retry_failure(url, state.components)
+    # Empty body + hx-swap="outerHTML" removes the row from the DOM.
+    return Response(status_code=200, content="")
+
+
+@router.post("/ui/failures/exclude")
+def ui_failure_exclude(
+    state: Annotated[AppState, Depends(get_state)],
+    url: Annotated[str, Form()],
+    reason: Annotated[str, Form()],
+) -> Response:
+    exclude_url(url, reason, state.components)
+    # The failure row vanishes from the failures section; the new exclusion
+    # appears in the exclusions section on the next /failures page load.
+    # Cross-section DOM moves from a single response are awkward in HTMX
+    # without out-of-band swap markers — opt for the simpler page-reload UX.
+    return Response(status_code=200, content="")
+
+
+@router.post("/ui/failures/unexclude")
+def ui_failure_unexclude(
+    state: Annotated[AppState, Depends(get_state)],
+    url: Annotated[str, Form()],
+) -> Response:
+    unexclude_url(url, state.components)
+    return Response(status_code=200, content="")
 
 
 def _render_error(request: Request, exc: Exception) -> HTMLResponse:

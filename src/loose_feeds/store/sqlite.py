@@ -2,7 +2,12 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+# Failure kinds recorded by the ingest pipeline at each of the five
+# `_Outcome.FAILED`-return sites. Exported so callers (pipeline) and the
+# store agree on the value set without relying on string conventions.
+FailureKind = Literal["extract", "empty", "embed", "insert", "vector"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS articles (
@@ -35,9 +40,26 @@ CREATE TABLE IF NOT EXISTS feeds (
     last_fetched_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS failed_entries (
+    canonical_url TEXT PRIMARY KEY,
+    last_failed_at INTEGER NOT NULL,
+    failure_count INTEGER NOT NULL,
+    last_error TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS excluded_urls (
+    canonical_url TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    excluded_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status);
 CREATE INDEX IF NOT EXISTS idx_articles_created_at ON articles(created_at);
 CREATE INDEX IF NOT EXISTS idx_history_article ON history(article_id);
+CREATE INDEX IF NOT EXISTS idx_failed_entries_last_failed_at
+    ON failed_entries(last_failed_at);
+CREATE INDEX IF NOT EXISTS idx_excluded_urls_excluded_at
+    ON excluded_urls(excluded_at);
 """
 
 
@@ -62,6 +84,25 @@ class FeedState:
     etag: str | None
     last_modified: str | None
     last_fetched_at: int | None
+
+
+@dataclass(frozen=True)
+class FailureRecord:
+    """One row of `failed_entries`. Returned by `list_failures` for UI / API."""
+
+    canonical_url: str
+    last_failed_at: int
+    failure_count: int
+    last_error: str
+
+
+@dataclass(frozen=True)
+class ExclusionRecord:
+    """One row of `excluded_urls`. Returned by `list_exclusions` for UI / API."""
+
+    canonical_url: str
+    reason: str
+    excluded_at: int
 
 
 class StaleStateError(Exception):
@@ -103,6 +144,13 @@ class MetadataStore:
             raise RuntimeError(
                 "articles table is missing the `published_at` column; "
                 "wipe LOOSE_FEEDS_DATA_DIR and reingest (see CLAUDE.md)"
+            )
+        # DEP-401: `ON CONFLICT` upsert (used by `record_failure` and
+        # `upsert_feed_state`) requires SQLite 3.24+. Fail fast so a degraded
+        # environment errors at startup rather than the first upsert call.
+        if sqlite3.sqlite_version_info < (3, 24, 0):
+            raise RuntimeError(
+                f"SQLite >= 3.24 required for ON CONFLICT upsert; found {sqlite3.sqlite_version}"
             )
 
     def close(self) -> None:
@@ -255,6 +303,135 @@ class MetadataStore:
             last_modified=row["last_modified"],
             last_fetched_at=row["last_fetched_at"],
         )
+
+    def get_failure(self, canonical_url: str) -> tuple[int, int, str] | None:
+        """Return `(last_failed_at, failure_count, last_error)` or None.
+
+        Used by `_process_entry` for the REQ-401 backoff pre-check.
+        """
+        cur = self._conn.execute(
+            "SELECT last_failed_at, failure_count, last_error "
+            "FROM failed_entries WHERE canonical_url = ?",
+            (canonical_url,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return (
+            int(row["last_failed_at"]),
+            int(row["failure_count"]),
+            row["last_error"],
+        )
+
+    def record_failure(self, canonical_url: str, error_kind: FailureKind) -> None:
+        """Upsert a failure record: insert with count=1 or increment count.
+
+        Atomically refuses to write if the URL is in `excluded_urls` (closes
+        the TOCTOU window between the pipeline's pre-check `is_excluded(canon)`
+        and an operator-initiated exclude landing during the same pass —
+        without this guard, the URL could end up in both tables, which the
+        `/failures` UI would render as duplicate listings). The `INSERT ...
+        SELECT ... WHERE NOT EXISTS` form is a single statement so the
+        exclusion check evaluates atomically with the write.
+        """
+        now = int(time.time())
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO failed_entries
+                    (canonical_url, last_failed_at, failure_count, last_error)
+                SELECT ?, ?, 1, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM excluded_urls WHERE canonical_url = ?
+                )
+                ON CONFLICT(canonical_url) DO UPDATE SET
+                    last_failed_at = excluded.last_failed_at,
+                    failure_count = failure_count + 1,
+                    last_error = excluded.last_error
+                """,
+                (canonical_url, now, error_kind, canonical_url),
+            )
+
+    def clear_failure(self, canonical_url: str) -> None:
+        """Remove a failure record. Idempotent (no row -> no-op).
+
+        REQ-403: clearing is the caller's responsibility (not
+        `insert_article`'s) because an `IntegrityError` from a duplicate-insert
+        race would abort a colocated DELETE inside the same transaction.
+        """
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM failed_entries WHERE canonical_url = ?",
+                (canonical_url,),
+            )
+
+    def list_failures(self) -> list[FailureRecord]:
+        """All `failed_entries` rows ordered by recency (newest first)."""
+        cur = self._conn.execute(
+            "SELECT canonical_url, last_failed_at, failure_count, last_error "
+            "FROM failed_entries ORDER BY last_failed_at DESC, canonical_url ASC"
+        )
+        return [
+            FailureRecord(
+                canonical_url=r["canonical_url"],
+                last_failed_at=int(r["last_failed_at"]),
+                failure_count=int(r["failure_count"]),
+                last_error=r["last_error"],
+            )
+            for r in cur.fetchall()
+        ]
+
+    def add_exclusion(self, canonical_url: str, reason: str) -> None:
+        """Mark a URL as permanently excluded (REQ-410).
+
+        Idempotent re-exclusion via `ON CONFLICT` — re-excluding refreshes the
+        reason and timestamp without raising. Callers should clear any
+        `failed_entries` row for the same URL separately (see
+        `domain/failures.exclude_url`).
+        """
+        now = int(time.time())
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO excluded_urls (canonical_url, reason, excluded_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(canonical_url) DO UPDATE SET
+                    reason = excluded.reason,
+                    excluded_at = excluded.excluded_at
+                """,
+                (canonical_url, reason, now),
+            )
+
+    def remove_exclusion(self, canonical_url: str) -> None:
+        """Lift an exclusion. Idempotent (no row -> no-op)."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM excluded_urls WHERE canonical_url = ?",
+                (canonical_url,),
+            )
+
+    def is_excluded(self, canonical_url: str) -> bool:
+        """REQ-409 pre-check: cheap presence test used in the ingest pipeline."""
+        cur = self._conn.execute(
+            "SELECT 1 FROM excluded_urls WHERE canonical_url = ?",
+            (canonical_url,),
+        )
+        return cur.fetchone() is not None
+
+    def list_exclusions(self) -> list[ExclusionRecord]:
+        """All `excluded_urls` rows ordered by recency (newest first)."""
+        cur = self._conn.execute(
+            "SELECT canonical_url, reason, excluded_at FROM excluded_urls "
+            "ORDER BY excluded_at DESC, canonical_url ASC"
+        )
+        return [
+            ExclusionRecord(
+                canonical_url=r["canonical_url"],
+                reason=r["reason"],
+                excluded_at=int(r["excluded_at"]),
+            )
+            for r in cur.fetchall()
+        ]
 
     def upsert_feed_state(
         self,

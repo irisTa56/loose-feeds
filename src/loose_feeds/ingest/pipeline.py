@@ -18,6 +18,22 @@ from loose_feeds.store.vector import VectorStore
 
 logger = logging.getLogger(__name__)
 
+# REQ-404 (revised in Phase 5): per-URL exponential backoff. `BASE = 1800`
+# is chosen so `backoff(1) = 3600 > ingest_interval_sec (default 1800)`,
+# i.e. the next scheduled tick after a first failure is suppressed; the
+# tick after that (~60 min post-failure) retries. ASSUMPTION-401 ties this
+# to `ingest_interval_sec`; if the scheduler interval changes, revisit the
+# constants. Cap is 24 hr (`MAX`), reached at failure_count = 6.
+_FAILURE_BACKOFF_BASE_SECONDS = 1800
+_FAILURE_BACKOFF_MAX_SECONDS = 86400
+
+
+def _backoff_seconds(failure_count: int) -> int:
+    return min(
+        _FAILURE_BACKOFF_BASE_SECONDS * (2**failure_count),
+        _FAILURE_BACKOFF_MAX_SECONDS,
+    )
+
 
 def article_id_for(canonical_url: str) -> str:
     """First 32 hex chars of SHA-256(canonical_url) (PAT-004)."""
@@ -30,12 +46,22 @@ class IngestReport:
     new_articles: int
     skipped_duplicates: int
     failed: int
+    # Per-URL backoff (failed_entries within window): transient — the URL
+    # might recover on a later tick. Operationally separate from
+    # `skipped_excluded` (permanent operator-initiated exclusion).
+    skipped_recent_failure: int
+    skipped_excluded: int
 
 
 class _Outcome(enum.Enum):
     NEW = enum.auto()
     DUPLICATE = enum.auto()
     FAILED = enum.auto()
+    SKIPPED = enum.auto()
+    # Operator-initiated permanent exclusion. Shares the
+    # "do-not-consume-per_pass_limit" property with SKIPPED but is reported
+    # separately so log lines distinguish transient backoff from intent.
+    EXCLUDED = enum.auto()
 
 
 @dataclass
@@ -59,6 +85,11 @@ async def run_ingest(
     """Run one ingest pass: feed fetch -> entry enumeration -> dedupe ->
     extract -> embed -> persist (status="pending"). Re-ingest of the same
     canonical URL is a no-op (REQ-002).
+
+    URLs with a recent failure record in `failed_entries` are short-circuited
+    as `_Outcome.SKIPPED` per REQ-401; URLs in `excluded_urls` short-circuit
+    as `_Outcome.EXCLUDED` per REQ-409. Neither consumes `per_pass_limit`
+    (REQ-405).
     """
     owns_http = http_client is None
     if http_client is None:
@@ -104,6 +135,8 @@ async def run_ingest(
         new_articles=counts[_Outcome.NEW],
         skipped_duplicates=counts[_Outcome.DUPLICATE],
         failed=counts[_Outcome.FAILED],
+        skipped_recent_failure=counts[_Outcome.SKIPPED],
+        skipped_excluded=counts[_Outcome.EXCLUDED],
     )
 
 
@@ -118,21 +151,43 @@ async def _process_entry(
     failure-handling policy so `run_ingest` stays a clean orchestration loop.
     """
     canon = canonicalize(entry.url)
+    # Pre-check ordering (REQ-409). Each predicate is one SQLite point lookup
+    # via the shared `_conn`; an operator-initiated exclude landing AFTER
+    # this block but before the success-path persist creates a narrow
+    # cross-table-invariant race (see RISK-407 in the plan / repaired
+    # eventually on the next tick's DUPLICATE branch). `record_failure` is
+    # hardened against the symmetric failure-path race via single-statement
+    # SQL (`MetadataStore.record_failure`).
+    # 1. `articles` row exists -> DUPLICATE (operative state; clear stale failure).
+    # 2. `excluded_urls` row exists -> EXCLUDED (no failure-row touch).
+    # 3. `failed_entries` row exists AND now - last_failed_at < backoff(count) -> SKIPPED.
+    # 4. Proceed with extract / embed / insert.
     if ctx.meta.get_by_canonical_url(canon) is not None:
+        ctx.meta.clear_failure(canon)
         return _Outcome.DUPLICATE
+    if ctx.meta.is_excluded(canon):
+        return _Outcome.EXCLUDED
+    failure = ctx.meta.get_failure(canon)
+    if failure is not None:
+        last_failed_at, failure_count, _ = failure
+        if int(time.time()) - last_failed_at < _backoff_seconds(failure_count):
+            return _Outcome.SKIPPED
 
     text = await _safe_extract(entry, ctx.http_client)
     if text is None:
+        ctx.meta.record_failure(canon, "extract")
         return _Outcome.FAILED
     if not text.strip():
         # Both extraction and feed metadata were empty. Embedding the canonical
         # URL alone yields a meaningless vector that would pollute similarity
         # search and history centroids, so drop the entry.
         logger.warning("no embeddable text for %s; skipping", entry.url)
+        ctx.meta.record_failure(canon, "empty")
         return _Outcome.FAILED
 
     vec = _safe_embed(ctx.embedder, text, entry.url)
     if vec is None:
+        ctx.meta.record_failure(canon, "embed")
         return _Outcome.FAILED
 
     aid = article_id_for(canon)
@@ -146,11 +201,22 @@ async def _process_entry(
     # the same orphan window as before, with the surface moved from "SQLite
     # row with NULL content" to "SQLite row missing in LanceDB".
     insert_outcome = _safe_insert(ctx.meta, aid, canon, site, entry, fetched_at)
-    if insert_outcome is not _Outcome.NEW:
+    if insert_outcome is _Outcome.FAILED:
+        ctx.meta.record_failure(canon, "insert")
+        return insert_outcome
+    if insert_outcome is _Outcome.DUPLICATE:
+        # IntegrityError branch: a parallel writer landed the row, so any
+        # stale failure record is no longer load-bearing.
+        ctx.meta.clear_failure(canon)
         return insert_outcome
 
     if not _safe_vector_upsert(ctx.vector, aid, vec, fetched_at, entry.url, text):
+        ctx.meta.record_failure(canon, "vector")
         return _Outcome.FAILED
+    # REQ-403: success path clears any prior failure record (covers a URL
+    # that previously failed at embed/vector and is now being retried after
+    # backoff).
+    ctx.meta.clear_failure(canon)
     return _Outcome.NEW
 
 

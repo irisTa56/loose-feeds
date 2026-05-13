@@ -24,6 +24,15 @@ class SubmitError(Exception):
     """Raised when content cannot be fetched / embedded for submission."""
 
 
+class SubmitExcludedError(SubmitError):
+    """Raised when the URL's canonical form is in `excluded_urls` (REQ-410).
+
+    Distinct from a transient fetch/embed failure: the operator explicitly
+    marked this URL as excluded, so overriding requires explicit Unexclude.
+    HTTP maps to 409; MCP raises `ValueError`.
+    """
+
+
 # TODO(RISK-005): SSRF surface. `url` reaches httpx with no allow/deny list,
 # so a caller on the loopback bind can still reach other localhost services
 # (Redis, internal admin UIs, cloud metadata at 169.254.169.254). A future
@@ -41,8 +50,17 @@ async def submit_url(
     returns the existing article id.
     """
     canon = canonicalize(url)
+    if components.meta.is_excluded(canon):
+        # REQ-410: refuse before any HTTP / embed work so an excluded URL
+        # cannot sneak in via the submit path. Distinct from `SubmitError`
+        # so the boundary layers can map this to a different status.
+        raise SubmitExcludedError(f"URL is excluded: {url}")
     existing = components.meta.get_by_canonical_url(canon)
     if existing is not None:
+        # REQ-403 stale-row hygiene: a URL that previously failed but landed
+        # via some other path (different feed, manual submit) should not
+        # leave a `failed_entries` row alive indefinitely.
+        components.meta.clear_failure(canon)
         return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
 
     try:
@@ -76,12 +94,24 @@ async def submit_url(
             fetched_at=fetched_at,
         )
     except sqlite3.IntegrityError:
-        # Concurrent submit of the same canonical URL landed first; the prior
-        # winner already upserted the vector, so we just return its id.
+        # Concurrent submit of the same canonical URL landed first. The prior
+        # winner intends to upsert the vector next; if it died between the
+        # SQLite insert and the LanceDB upsert (RISK-101 orphan window), the
+        # startup orphan check repairs. Returning the winner's id here is
+        # consistent with the contract: SQLite is authoritative for article
+        # existence; LanceDB-side body availability can be degraded.
         existing = components.meta.get_by_canonical_url(canon)
         if existing is not None:
+            # REQ-403: race-loser path is just as stale-row-sensitive as the
+            # early-existing path above — clear before returning.
+            components.meta.clear_failure(canon)
             return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
         raise
 
     components.vector.upsert(aid, vec, fetched_at, content=text)
+    # REQ-403: a user-submitted URL that previously failed during scheduled
+    # ingest must escape its prior failure record. Caller-side clear; do not
+    # encapsulate inside `insert_article` (the IntegrityError race path would
+    # abort a colocated DELETE).
+    components.meta.clear_failure(canon)
     return SubmitResult(article_id=aid, canonical_url=canon, created=True)

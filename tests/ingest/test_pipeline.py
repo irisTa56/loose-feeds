@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -324,6 +325,349 @@ async def test_ingest_per_pass_limit_disabled_with_none(
     async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
         report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
     assert report.new_articles == 30
+
+
+async def test_failure_records_and_subsequent_tick_skips(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """TASK-414 (a) / TEST-404: a failure persists a `failed_entries` row;
+    the next tick within backoff returns `_Outcome.SKIPPED` and issues zero
+    article fetches.
+
+    Uses the "empty" failure mode (no feed summary + 500 article) because
+    it's the simplest reproducible trigger — the pipeline's REQ-401
+    pre-check is failure-kind-agnostic, so any FAILED-return site exercises
+    the same skip path.
+    """
+    meta, vec = stores
+    url = "https://example.com/broken"
+    # No summary in <description> so `_fallback` yields "".
+    feed_xml = (
+        '<?xml version="1.0"?><rss version="2.0"><channel>'
+        "<title>F</title><link>https://example.com/</link><description>x</description>"
+        f"<item><link>{url}</link></item>"
+        "</channel></rss>"
+    )
+
+    fetch_count = {"article": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if u.endswith("/feed.xml"):
+            return httpx.Response(200, content=feed_xml.encode("utf-8"))
+        if u == url:
+            fetch_count["article"] += 1
+            return httpx.Response(500)
+        return httpx.Response(404)
+
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report1 = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert report1.failed == 1
+    got = meta.get_failure(url)
+    assert got is not None
+    _, count, kind = got
+    assert count == 1
+    assert kind == "empty"
+
+    # Second tick: still within backoff, so SKIPPED and no article fetch.
+    fetch_count["article"] = 0
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report2 = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert report2.skipped_recent_failure == 1
+    assert report2.failed == 0
+    assert fetch_count["article"] == 0
+    # Failure count is NOT incremented when the entry is skipped.
+    got2 = meta.get_failure(url)
+    assert got2 is not None and got2[1] == 1
+
+
+async def test_backoff_elapsed_retries_and_success_clears(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """TASK-414 (b) / TEST-405: after the backoff window elapses, the URL is
+    retried; a successful retry clears the `failed_entries` row. We rewind
+    `last_failed_at` via SQL to avoid wall-clock dependence."""
+    meta, vec = stores
+    url = "https://example.com/recovers"
+    # No summary so 500 -> "empty" failure on the first pass.
+    feed_xml = (
+        '<?xml version="1.0"?><rss version="2.0"><channel>'
+        "<title>F</title><link>https://example.com/</link><description>x</description>"
+        f"<item><link>{url}</link></item>"
+        "</channel></rss>"
+    )
+
+    # First pass: 500 -> failure recorded.
+    state = {"page_ok": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if u.endswith("/feed.xml"):
+            return httpx.Response(200, content=feed_xml.encode("utf-8"))
+        if u == url:
+            if state["page_ok"]:
+                return httpx.Response(
+                    200,
+                    text=HTML_BODY.format(t="Recovers", body="body content here"),
+                    headers={"Content-Type": "text/html"},
+                )
+            return httpx.Response(500)
+        return httpx.Response(404)
+
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert meta.get_failure(url) is not None
+
+    # Rewind the recorded timestamp so backoff has elapsed.
+    meta.conn.execute(
+        "UPDATE failed_entries SET last_failed_at = 0 WHERE canonical_url = ?",
+        (url,),
+    )
+    meta.conn.commit()
+    state["page_ok"] = True
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    assert report.new_articles == 1
+    # Success path clears the failure row.
+    assert meta.get_failure(url) is None
+
+
+async def test_skipped_does_not_consume_per_pass_limit(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """TASK-414 (c) / TEST-406: SKIPPED outcomes do not count against
+    `per_pass_limit` (REQ-405). Interleave SKIPPED entries (pre-seeded
+    failures) with healthy ones and verify the cap fires after N NEWs."""
+    meta, vec = stores
+    # 5 pre-failed URLs interleaved with 5 healthy ones, per_pass_limit=3.
+    items: list[tuple[str, str, str]] = []
+    pages: dict[str, str] = {}
+    for i in range(5):
+        bad = f"https://example.com/bad{i}"
+        good = f"https://example.com/good{i}"
+        items.append((f"B{i}", bad, "s"))
+        items.append((f"G{i}", good, "s"))
+        pages[good] = HTML_BODY.format(t=f"G{i}", body=f"body {i} content")
+        # bad URLs are NOT in pages -> 404, but we seed failure rows so they
+        # short-circuit before HTTP is attempted.
+        meta.record_failure(bad, "extract")
+    feed_xml = _build_rss(items)
+    site = SiteConfig(
+        id="ex",
+        name="Example",
+        feed_url="https://example.com/feed.xml",
+        per_pass_limit=3,
+    )
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+    # If SKIPPED counted against the budget the cap would fire after 3
+    # interleaved entries (1 NEW + 2 SKIPPED). The fact that we got 3 NEWs
+    # is the property: SKIPPED outcomes did not consume `per_pass_limit`.
+    # Feed iteration is order-deterministic: B0(SKIP), G0(NEW), B1(SKIP),
+    # G1(NEW), B2(SKIP), G2(NEW) -> cap fires -> 3 SKIPPED, 3 NEW.
+    assert report.new_articles == 3
+    assert report.skipped_recent_failure == 3
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["extract", "empty", "embed", "insert", "vector"],
+)
+async def test_each_failure_site_records_expected_kind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """TASK-414 (d) / TEST-407: each FAILED-return site tags `last_error`
+    with the documented kind. Use a real `MetadataStore` throughout (so the
+    assertion runs against the same row the pipeline wrote) and steer the
+    failure by swapping the relevant collaborator."""
+    import sqlite3
+
+    url = "https://example.com/x"
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+    feed_xml_with_summary = _build_rss([("T", url, "summary")])
+    page_ok = HTML_BODY.format(t="T", body="body content here for trafilatura")
+
+    # Default handler: feed serves OK XML, article page serves OK HTML.
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u.endswith("/feed.xml"):
+            return httpx.Response(200, content=feed_xml_with_summary.encode("utf-8"))
+        return httpx.Response(200, text=page_ok, headers={"Content-Type": "text/html"})
+
+    transport = httpx.MockTransport(ok_handler)
+    embedder: Any = FakeEmbedder()
+
+    meta = MetadataStore(tmp_path / "meta.db")
+    vector_real = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    vector_used: Any = vector_real
+    try:
+        if kind == "extract":
+            # `_safe_extract` returns None only on an unexpected exception
+            # (HTTPError is swallowed and falls back to feed metadata).
+            # Monkeypatch `fetch_and_extract` to raise non-HTTP so we exercise
+            # the FAILED-return path that tags `"extract"`.
+            from loose_feeds.ingest import pipeline as pipeline_mod
+
+            async def boom_extract(*_a: object, **_kw: object) -> str:
+                raise RuntimeError("unexpected extract failure")
+
+            monkeypatch.setattr(pipeline_mod, "fetch_and_extract", boom_extract)
+        elif kind == "empty":
+            # No fallback summary in feed AND extract yields nothing.
+            feed_xml_empty = (
+                '<?xml version="1.0"?><rss version="2.0"><channel>'
+                "<title>F</title><link>https://example.com/</link><description>x</description>"
+                f"<item><link>{url}</link></item>"
+                "</channel></rss>"
+            )
+
+            def empty_handler(req: httpx.Request) -> httpx.Response:
+                u = str(req.url)
+                if u.endswith("/feed.xml"):
+                    return httpx.Response(200, content=feed_xml_empty.encode("utf-8"))
+                return httpx.Response(500)
+
+            transport = httpx.MockTransport(empty_handler)
+        elif kind == "embed":
+
+            class _BadEmbedder:
+                dim = FakeEmbedder.dim
+
+                def embed(self, _texts: list[str]) -> list[list[float]]:
+                    raise RuntimeError("offline")
+
+                def embed_query(self, _texts: list[str]) -> list[list[float]]:
+                    raise RuntimeError("offline")
+
+            embedder = _BadEmbedder()
+        elif kind == "insert":
+            # Force a non-IntegrityError sqlite error from `insert_article`.
+            real_insert = meta.insert_article
+
+            def boom_insert(**kwargs: Any) -> None:
+                raise sqlite3.OperationalError("disk full")
+
+            monkeypatch.setattr(meta, "insert_article", boom_insert)
+            _ = real_insert
+        elif kind == "vector":
+            from tests.ingest.test_pipeline_errors import _RaisingVectorStore
+
+            vector_used = _RaisingVectorStore()
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            await run_ingest(meta, vector_used, embedder, [site], http_client=client)
+
+        got = meta.get_failure(url)
+        assert got is not None, f"no failure row recorded for kind={kind}"
+        assert got[2] == kind
+    finally:
+        meta.close()
+        vector_real.close()
+
+
+async def test_excluded_url_is_skipped_regardless_of_backoff(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """TASK-429 (e) / REQ-409: a URL in `excluded_urls` short-circuits to
+    SKIPPED even when it also has a `failed_entries` row whose backoff has
+    elapsed (which would otherwise trigger retry)."""
+    meta, vec = stores
+    url = "https://example.com/excluded"
+    meta.record_failure(url, "extract")
+    # Rewind so backoff would have elapsed.
+    meta.conn.execute(
+        "UPDATE failed_entries SET last_failed_at = 0 WHERE canonical_url = ?",
+        (url,),
+    )
+    meta.conn.commit()
+    meta.add_exclusion(url, "operator deemed permanent")
+
+    feed_xml = _build_rss([("Ex", url, "summary")])
+    pages = {url: HTML_BODY.format(t="Ex", body="body content")}
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+    # Excluded URLs land in `skipped_excluded`, not `skipped_recent_failure`
+    # (the latter is reserved for transient backoff). Both buckets bypass
+    # `per_pass_limit`, but the operator-facing log line distinguishes them.
+    assert report.skipped_excluded == 1
+    assert report.skipped_recent_failure == 0
+    assert report.new_articles == 0
+    # The URL must not have been promoted to an article.
+    assert meta.get_by_canonical_url(url) is None
+
+
+async def test_excluded_url_does_not_consume_per_pass_limit(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """TASK-429 (f) / REQ-409 second clause: excluded URLs are treated like
+    SKIPPED for cap accounting."""
+    meta, vec = stores
+    items: list[tuple[str, str, str]] = []
+    pages: dict[str, str] = {}
+    for i in range(5):
+        bad = f"https://example.com/excl{i}"
+        good = f"https://example.com/ok{i}"
+        items.append((f"B{i}", bad, "s"))
+        items.append((f"G{i}", good, "s"))
+        pages[good] = HTML_BODY.format(t=f"G{i}", body=f"body {i} content")
+        meta.add_exclusion(bad, f"reason {i}")
+    feed_xml = _build_rss(items)
+    site = SiteConfig(
+        id="ex",
+        name="Example",
+        feed_url="https://example.com/feed.xml",
+        per_pass_limit=3,
+    )
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+    # Same order-deterministic argument as the backoff-SKIPPED equivalent:
+    # B0(EXCL), G0(NEW), B1(EXCL), G1(NEW), B2(EXCL), G2(NEW) -> cap fires.
+    assert report.new_articles == 3
+    assert report.skipped_excluded == 3
+    assert report.skipped_recent_failure == 0
+
+
+async def test_duplicate_with_stale_failure_clears_row(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """TASK-414 (e) / TEST-408: a URL that is in `articles` AND
+    `failed_entries` (race-loser leftover) resolves as DUPLICATE and the
+    stale failure row is cleared."""
+    meta, vec = stores
+    url = "https://example.com/dup"
+    # Pre-seed: row exists in articles AND a stale failure row exists.
+    meta.insert_article(
+        id=article_id_for(url),
+        canonical_url=url,
+        status="pending",
+    )
+    meta.record_failure(url, "extract")
+    assert meta.get_failure(url) is not None
+
+    feed_xml = _build_rss([("Dup", url, "summary")])
+    pages = {url: HTML_BODY.format(t="Dup", body="body content")}
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+    assert report.skipped_duplicates == 1
+    assert report.skipped_recent_failure == 0
+    assert meta.get_failure(url) is None
 
 
 async def test_published_at_uses_utc(

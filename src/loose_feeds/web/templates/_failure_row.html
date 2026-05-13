@@ -1,0 +1,24 @@
+<div class="failure-row" id="failure-{{ row_id }}">
+  <div class="failure-meta">
+    <a href="{{ f.canonical_url }}" target="_blank" rel="noopener">{{ f.canonical_url }}</a>
+    <div class="meta">
+      <code>{{ f.last_error }}</code> · failed {{ f.failure_count }}×
+    </div>
+  </div>
+  <div class="failure-actions">
+    <form hx-post="/ui/failures/retry"
+          hx-target="#failure-{{ row_id }}"
+          hx-swap="outerHTML">
+      <input type="hidden" name="url" value="{{ f.canonical_url }}">
+      <button type="submit">Retry</button>
+    </form>
+    <form hx-post="/ui/failures/exclude"
+          hx-target="#failure-{{ row_id }}"
+          hx-swap="outerHTML"
+          hx-confirm="Permanently exclude {{ f.canonical_url }}?">
+      <input type="hidden" name="url" value="{{ f.canonical_url }}">
+      <input type="text" name="reason" placeholder="reason (required)" required>
+      <button type="submit">Exclude</button>
+    </form>
+  </div>
+</div>

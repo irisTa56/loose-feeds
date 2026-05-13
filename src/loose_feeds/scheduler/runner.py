@@ -39,11 +39,14 @@ def make_ingest_job(
             return
         report = await run_ingest(meta, vector, embedder, sites)
         logger.info(
-            "ingest complete: fetched=%d new=%d dup=%d failed=%d",
+            "ingest complete: fetched=%d new=%d dup=%d failed=%d "
+            "skipped_backoff=%d skipped_excluded=%d",
             report.fetched_entries,
             report.new_articles,
             report.skipped_duplicates,
             report.failed,
+            report.skipped_recent_failure,
+            report.skipped_excluded,
         )
 
     return _job

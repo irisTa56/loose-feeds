@@ -89,6 +89,18 @@ class _MetaFake:
     def list_by_status(self, *_args: Any, **_kwargs: Any) -> list[Article]:
         return []
 
+    def get_failure(self, _canonical_url: str) -> tuple[int, int, str] | None:
+        return None
+
+    def record_failure(self, _canonical_url: str, _error_kind: str) -> None:
+        return None
+
+    def clear_failure(self, _canonical_url: str) -> None:
+        return None
+
+    def is_excluded(self, _canonical_url: str) -> bool:
+        return False
+
 
 class _RaisingEmbedder:
     dim = FakeEmbedder.dim

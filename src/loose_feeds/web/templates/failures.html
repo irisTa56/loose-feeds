@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>loose-feeds — failures</title>
+  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    nav { margin-bottom: 1.5rem; }
+    nav a { color: #0366d6; text-decoration: none; margin-right: 1rem; }
+    h1 { margin-top: 0; }
+    h2 { font-size: 1.1rem; margin-top: 2rem; }
+    .failure-row, .exclusion-row { border: 1px solid #ddd; border-radius: 8px; padding: .8rem; margin-bottom: .6rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+    .failure-meta { flex: 1; min-width: 0; }
+    .failure-meta a { word-break: break-all; color: #0366d6; }
+    .failure-meta .meta { font-size: .85rem; color: #666; margin-top: .2rem; }
+    .failure-actions { display: flex; flex-direction: column; gap: .3rem; }
+    .failure-actions form { display: flex; gap: .3rem; }
+    .failure-actions input[type="text"] { padding: .3rem; }
+    button { padding: .3rem .7rem; cursor: pointer; }
+    .empty { color: #888; text-align: center; padding: 1.5rem 0; }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">← Recommended</a>
+    <a href="/sites">Sites</a>
+  </nav>
+  <h1>Failures</h1>
+
+  <h2>Recently failed ({{ failures|length }})</h2>
+  <div id="failures-list">
+    {% for f in failures %}
+      {% set row_id = loop.index %}
+      {% include "_failure_row.html" %}
+    {% else %}
+      <div class="empty">No failures.</div>
+    {% endfor %}
+  </div>
+
+  <h2>Excluded ({{ exclusions|length }})</h2>
+  <div id="exclusions-list">
+    {% for e in exclusions %}
+      {% set row_id = loop.index %}
+      {% include "_exclusion_row.html" %}
+    {% else %}
+      <div class="empty">No exclusions.</div>
+    {% endfor %}
+  </div>
+</body>
+</html>

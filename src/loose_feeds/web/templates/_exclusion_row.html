@@ -1,0 +1,13 @@
+<div class="exclusion-row" id="exclusion-{{ row_id }}">
+  <div class="failure-meta">
+    <a href="{{ e.canonical_url }}" target="_blank" rel="noopener">{{ e.canonical_url }}</a>
+    <div class="meta">{{ e.reason }}</div>
+  </div>
+  <form hx-post="/ui/failures/unexclude"
+        hx-target="#exclusion-{{ row_id }}"
+        hx-swap="outerHTML"
+        hx-confirm="Lift exclusion for {{ e.canonical_url }}?">
+    <input type="hidden" name="url" value="{{ e.canonical_url }}">
+    <button type="submit">Unexclude</button>
+  </form>
+</div>

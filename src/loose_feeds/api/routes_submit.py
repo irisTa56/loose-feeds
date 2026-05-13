@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, HttpUrl
 
 from loose_feeds.api.app import AppState, get_state
-from loose_feeds.domain.submit import SubmitError, submit_url
+from loose_feeds.domain.submit import SubmitError, SubmitExcludedError, submit_url
 
 router = APIRouter(prefix="/api")
 
@@ -31,6 +31,11 @@ async def post_article(
             state.components,
             source_hint=body.source_hint,
         )
+    except SubmitExcludedError as exc:
+        # REQ-410: excluded URLs return 409, distinct from a 502
+        # transient-failure submit. Subclass-first so the broader
+        # `SubmitError` catch below doesn't shadow this branch.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SubmitError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return ArticleSubmitResponse(

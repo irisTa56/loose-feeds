@@ -5,6 +5,9 @@ python = "3.13"
 rumdl = "0.1"
 uv = "latest"
 
+[env]
+_.file = ".env"
+
 [hooks]
 postinstall = """
 mise generate git-pre-commit --write --task=pre-commit

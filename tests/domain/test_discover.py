@@ -169,20 +169,30 @@ async def test_discover_url_is_itself_a_feed(
     assert result.candidates[0].feed_type == "rss"
 
 
-async def test_discover_returns_empty_when_no_feeds(
+async def test_discover_rejects_when_no_feeds_and_no_cluster(
     components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
 ) -> None:
+    """TASK-308: an HTML page with neither feeds nor a qualifying article
+    cluster surfaces as `needs_js` rather than a silent empty result."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=HTML_NO_LINKS, headers={"Content-Type": "text/html"})
 
     c = components_factory(handler)
-    result = await discover_site("https://example.com/", c)
-    assert result.candidates == ()
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://example.com/", c)
+    assert exc_info.value.reason == "needs_js"
 
 
 async def test_discover_drops_zero_entry_feed(
     components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
 ) -> None:
+    """A declared-but-empty RSS feed must not short-circuit discovery. With
+    no other feed sources and no scrape-able cluster the site is rejected as
+    `needs_js`."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
     empty_rss = b'<?xml version="1.0"?><rss version="2.0"><channel><title>e</title></channel></rss>'
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -195,8 +205,9 @@ async def test_discover_drops_zero_entry_feed(
         )
 
     c = components_factory(handler)
-    result = await discover_site("https://example.com/", c)
-    assert result.candidates == ()
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://example.com/", c)
+    assert exc_info.value.reason == "needs_js"
 
 
 # --- TASK-018 SEC-001 cases -------------------------------------------------
@@ -335,3 +346,284 @@ def test_unique_id_appends_suffix() -> None:
     assert _unique_id("foo", set()) == "foo"
     assert _unique_id("foo", {"foo"}) == "foo-2"
     assert _unique_id("foo", {"foo", "foo-2"}) == "foo-3"
+
+
+# --- Phase 1: typical-path probing + sample URLs (TASK-304) -----------------
+
+
+def _rss_body(entry_links: list[str]) -> bytes:
+    items = "".join(
+        f"<item><title>e{i}</title><link>{link}</link></item>" for i, link in enumerate(entry_links)
+    )
+    return (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>Probed</title>" + items.encode("utf-8") + b"</channel></rss>"
+    )
+
+
+async def test_typical_path_probe_finds_hidden_rss(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-301 (a): the site declares no `<link rel=alternate>` but exposes
+    an RSS file at a conventional path (mirrors lancedb.com/blog/rss.xml)."""
+    rss = _rss_body([f"https://example.com/blog/p{i}" for i in range(3)])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/blog/rss.xml":
+            return httpx.Response(200, content=rss, headers={"Content-Type": "application/rss+xml"})
+        if req.url.path == "/blog":
+            return httpx.Response(200, content=HTML_NO_LINKS, headers={"Content-Type": "text/html"})
+        return httpx.Response(404)
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/blog", c)
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.feed_url == "https://example.com/blog/rss.xml"
+    assert cand.entry_count == 3
+    assert cand.sample_urls == (
+        "https://example.com/blog/p0",
+        "https://example.com/blog/p1",
+        "https://example.com/blog/p2",
+    )
+
+
+async def test_typical_path_probe_fires_when_declared_alt_is_broken(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-301 (b): a declared `<link rel=alternate>` that 404s must NOT
+    short-circuit discovery — the typical-path layer must still fire
+    (mirrors influxdata.com/feed.xml)."""
+    declared_broken = b"""<!doctype html><html><head>
+<title>Broken</title>
+<link rel="alternate" type="application/rss+xml" href="/feed.xml">
+</head><body></body></html>"""
+    rss = _rss_body(["https://example.com/a", "https://example.com/b"])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(
+                200, content=declared_broken, headers={"Content-Type": "text/html"}
+            )
+        if req.url.path == "/feed.xml":
+            return httpx.Response(404)
+        if req.url.path == "/rss.xml":
+            return httpx.Response(200, content=rss, headers={"Content-Type": "application/rss+xml"})
+        return httpx.Response(404)
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    assert len(result.candidates) == 1
+    assert result.candidates[0].feed_url == "https://example.com/rss.xml"
+
+
+async def test_typical_path_probe_skipped_when_alt_validates(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-301: when at least one declared alternate-link validates, the
+    typical-path layer MUST NOT issue any extra requests."""
+    rss = _rss_body(["https://example.com/a"])
+    paths_seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths_seen.append(req.url.path)
+        if req.url.path == "/feed.xml":
+            return httpx.Response(200, content=rss, headers={"Content-Type": "application/rss+xml"})
+        if req.url.path == "/":
+            return httpx.Response(
+                200, content=HTML_WITH_RSS_LINK, headers={"Content-Type": "text/html"}
+            )
+        return httpx.Response(404)
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    assert len(result.candidates) == 1
+    # Only the initial fetch and the declared /feed.xml validation.
+    assert paths_seen == ["/", "/feed.xml"]
+
+
+async def test_sample_urls_capped_at_five(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-303: sample_urls is capped at 5 even when the feed has more."""
+    rss = _rss_body([f"https://example.com/a{i}" for i in range(10)])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(200, content=rss, headers={"Content-Type": "application/rss+xml"})
+        return httpx.Response(
+            200, content=HTML_WITH_RSS_LINK, headers={"Content-Type": "text/html"}
+        )
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    assert len(result.candidates) == 1
+    assert len(result.candidates[0].sample_urls) == 5
+
+
+def test_typical_path_candidates_covers_root_and_directory() -> None:
+    from loose_feeds.domain.discover import _typical_path_candidates
+
+    urls = _typical_path_candidates("https://example.com/blog")
+    # Root-relative variants come first, then directory variants.
+    assert "https://example.com/feed.xml" in urls
+    assert "https://example.com/blog/feed.xml" in urls
+    # Cap respected.
+    assert len(urls) <= 12
+
+
+def test_typical_path_candidates_handles_trailing_slash() -> None:
+    from loose_feeds.domain.discover import _typical_path_candidates
+
+    urls = _typical_path_candidates("https://example.com/blog/")
+    assert "https://example.com/blog/rss.xml" in urls
+
+
+# --- Phase 2: URL-pattern scrape detection (TASK-310) -----------------------
+
+
+def _index_html_with_blog_links(n: int, *, extra_nav: bool = True) -> bytes:
+    """Build an index page modeled on `mem0.ai/blog`: many `/blog/<slug>` links
+    plus a handful of nav-style links the cluster algorithm should ignore."""
+    blog_links = "".join(f'<a href="/blog/post-{i}">post {i}</a>' for i in range(n))
+    nav = (
+        '<a href="/">home</a><a href="/about">about</a>'
+        '<a href="/contact">contact</a><a href="/pricing">pricing</a>'
+        if extra_nav
+        else ""
+    )
+    return (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + nav.encode("utf-8")
+        + blog_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+
+async def test_scrape_detects_dominant_url_pattern(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-302: index page with no RSS produces a scrape candidate carrying
+    the inferred regex and sample URLs."""
+    body = _index_html_with_blog_links(60)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/blog":
+            return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+        return httpx.Response(404)
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/blog", c)
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.feed_type == "scrape"
+    assert cand.feed_url == ""
+    assert cand.index_url == "https://example.com/blog"
+    assert cand.article_url_pattern == r"^/blog/[^/]+/?$"
+    assert cand.entry_count == 60
+    # DOM order preserved; first 5 only.
+    assert cand.sample_urls == tuple(f"https://example.com/blog/post-{i}" for i in range(5))
+
+
+async def test_discover_non_html_body_returns_empty(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """TASK-308: `needs_js` only makes sense when the body is HTML. A JSON
+    endpoint that failed feed parsing should return an empty result rather
+    than be mislabeled as JS-rendered."""
+    json_body = b'{"items": [{"id": 1}, {"id": 2}]}'
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json_body, headers={"Content-Type": "application/json"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/api/feed", c)
+    assert result.candidates == ()
+
+
+async def test_scrape_rejects_when_below_threshold(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-302: fewer than 5 matching links means no qualifying cluster; the
+    site is rejected with `needs_js` (no other layers had material either)."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
+    body = _index_html_with_blog_links(4)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://example.com/blog", c)
+    assert exc_info.value.reason == "needs_js"
+
+
+async def test_scrape_skipped_when_rss_validates(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """When the alternate-link layer produced a validated candidate the
+    scrape branch must not fire — only the RSS candidate is returned."""
+    rss = _rss_body(["https://example.com/a"])
+    body = HTML_WITH_RSS_LINK[: -len(b"</body></html>")] + (
+        b'<a href="/blog/x1"></a><a href="/blog/x2"></a><a href="/blog/x3"></a>'
+        b'<a href="/blog/x4"></a><a href="/blog/x5"></a><a href="/blog/x6"></a>'
+        b"</body></html>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(200, content=rss, headers={"Content-Type": "application/rss+xml"})
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    types = [cand.feed_type for cand in result.candidates]
+    assert types == ["rss"]
+
+
+def test_cluster_link_patterns_deep_segment() -> None:
+    """GUD-301: a deeper key (`/blog/category/<slug>`) produces a regex that
+    matches only that depth and excludes shallower paths."""
+    import re as _re
+
+    from loose_feeds.domain.discover import _cluster_link_patterns, _regex_for_cluster_key
+
+    html = (
+        "<html><body>"
+        + "".join(f'<a href="/blog/category/p{i}">p{i}</a>' for i in range(6))
+        + "</body></html>"
+    )
+    clusters = _cluster_link_patterns(html, "https://example.com/")
+    assert clusters
+    key, urls = clusters[0]
+    assert key == "/blog/category/<slug>"
+    pattern = _regex_for_cluster_key(key)
+    assert pattern == r"^/blog/category/[^/]+/?$"
+    rx = _re.compile(pattern)
+    assert rx.match("/blog/category/foo")
+    assert not rx.match("/blog/foo")
+
+
+def test_cluster_regex_round_trips_samples() -> None:
+    """TASK-310 (d): the synthesized regex must match its own sample URLs."""
+    import re as _re
+
+    from loose_feeds.domain.discover import _cluster_link_patterns, _regex_for_cluster_key
+
+    html = _index_html_with_blog_links(8).decode("utf-8")
+    clusters = _cluster_link_patterns(html, "https://example.com/blog")
+    key, urls = clusters[0]
+    rx = _re.compile(_regex_for_cluster_key(key))
+    for u in urls:
+        path = u[len("https://example.com") :]
+        assert rx.match(path), f"regex should match {u}"
+
+
+def test_typical_path_candidates_dedupes_root_input() -> None:
+    """When the input URL is the host root, root and directory coincide and
+    the function must not emit duplicates."""
+    from loose_feeds.domain.discover import _typical_path_candidates
+
+    urls = _typical_path_candidates("https://example.com/")
+    assert len(urls) == len(set(urls))

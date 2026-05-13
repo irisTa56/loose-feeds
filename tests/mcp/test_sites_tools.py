@@ -183,6 +183,62 @@ async def test_discover_site_unreachable_raises(tmp_path: Path) -> None:
         components.vector.close()
 
 
+async def test_discover_site_needs_js_prefix(tmp_path: Path) -> None:
+    """PAT-002: the HTTP layer maps `DiscoveryRejection(reason="needs_js")` to
+    a structured 422; the MCP boundary must encode the same category as a
+    `<reason>:` prefix on the `ToolError` message so a refactor that swaps
+    the exception type fails this test rather than degrading to a generic
+    `discovery failed:` body."""
+    html = (
+        b"<!doctype html><html><head><title>Bare</title></head>"
+        b"<body><p>no articles here</p></body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=html, headers={"Content-Type": "text/html"})
+
+    components = _build_components(tmp_path, handler=httpx.MockTransport(handler))
+    mcp = build_mcp_server(components)
+    try:
+        with pytest.raises(ToolError, match="needs_js"):
+            await mcp.call_tool("discover_site", {"url": "https://example.com/"})
+    finally:
+        await components.http_client.aclose()
+        components.meta.close()
+        components.vector.close()
+
+
+async def test_discover_site_scrape_candidate_exposes_pattern_fields(tmp_path: Path) -> None:
+    """PAT-002: scrape candidates must carry `index_url` and
+    `article_url_pattern` through the MCP boundary — otherwise an MCP client
+    cannot subsequently register the site."""
+    blog_links = b"".join(f'<a href="/blog/post-{i}">p{i}</a>'.encode() for i in range(8))
+    html = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + blog_links
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=html, headers={"Content-Type": "text/html"})
+
+    components = _build_components(tmp_path, handler=httpx.MockTransport(handler))
+    mcp = build_mcp_server(components)
+    try:
+        result = await mcp.call_tool("discover_site", {"url": "https://example.com/blog"})
+        assert result.structured_content is not None
+        candidates = result.structured_content["candidates"]
+        assert len(candidates) == 1
+        cand = candidates[0]
+        assert cand["feed_type"] == "scrape"
+        assert cand["index_url"] == "https://example.com/blog"
+        assert cand["article_url_pattern"] == r"^/blog/[^/]+/?$"
+    finally:
+        await components.http_client.aclose()
+        components.meta.close()
+        components.vector.close()
+
+
 async def test_discover_site_rejects_private_address(
     server: tuple[FastMCP, Components],
     monkeypatch: pytest.MonkeyPatch,

@@ -11,6 +11,7 @@ from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.discover import (
     DiscoveryError,
+    DiscoveryRejection,
     UnreachableURLError,
     UnsafeURLError,
 )
@@ -200,13 +201,17 @@ async def discover_site_impl(components: Components, url: str) -> dict[str, Any]
     # the message prefix preserves the category that the HTTP side encodes in
     # status codes (PAT-002 — `api/sites.py::map_site_error`): `unsafe url:`
     # is a policy refusal (do not retry); `unreachable:` is transient
-    # (retry is reasonable); other discovery errors are generic.
+    # (retry is reasonable); `<reason>:` mirrors the structured 422 categories
+    # used by `DiscoveryRejection` (currently `needs_js`); other discovery
+    # errors are generic.
     try:
         result = await discover_site_domain(url, components)
     except UnsafeURLError as exc:
         raise ValueError(f"unsafe url: {exc}") from exc
     except UnreachableURLError as exc:
         raise ValueError(f"unreachable: {exc}") from exc
+    except DiscoveryRejection as exc:
+        raise ValueError(f"{exc.reason}: {exc}") from exc
     except DiscoveryError as exc:
         raise ValueError(f"discovery failed: {exc}") from exc
     return {
@@ -219,6 +224,9 @@ async def discover_site_impl(components: Components, url: str) -> dict[str, Any]
                 "entry_count": c.entry_count,
                 "suggested_id": c.suggested_id,
                 "suggested_name": c.suggested_name,
+                "sample_urls": list(c.sample_urls),
+                "index_url": c.index_url,
+                "article_url_pattern": c.article_url_pattern,
             }
             for c in result.candidates
         ],

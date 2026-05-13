@@ -17,6 +17,7 @@ from loose_feeds.api.app import AppState, get_state
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.discover import (
     DiscoveryError,
+    DiscoveryRejection,
     UnreachableURLError,
     UnsafeURLError,
     discover_site,
@@ -73,6 +74,9 @@ class DiscoveryCandidateOut(BaseModel):
     entry_count: int
     suggested_id: str
     suggested_name: str
+    sample_urls: list[str] = []
+    index_url: str = ""
+    article_url_pattern: str = ""
 
 
 class DiscoveryResultOut(BaseModel):
@@ -107,6 +111,22 @@ async def post_discover(
 ) -> DiscoveryResultOut:
     try:
         result = await discover_site(str(body.url), state.components)
+    except DiscoveryRejection as exc:
+        # `reason` is the machine-readable category; the HTTP code is fixed
+        # at 422 because the URL is well-formed but the site is structurally
+        # unsupported by the current discovery layers (TASK-309).
+        if exc.reason == "needs_js":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "needs_js_rendering",
+                    "message": (
+                        "This site requires JavaScript rendering to enumerate "
+                        "articles. Not supported in the current version."
+                    ),
+                },
+            ) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DiscoveryError as exc:
         raise map_site_error(exc) from exc
     return DiscoveryResultOut(
@@ -119,6 +139,9 @@ async def post_discover(
                 entry_count=c.entry_count,
                 suggested_id=c.suggested_id,
                 suggested_name=c.suggested_name,
+                sample_urls=list(c.sample_urls),
+                index_url=c.index_url,
+                article_url_pattern=c.article_url_pattern,
             )
             for c in result.candidates
         ],

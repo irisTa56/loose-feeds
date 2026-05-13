@@ -35,6 +35,19 @@ _FEED_TYPES: dict[str, str] = {
     "text/xml": "rss",
 }
 
+# REQ-301 / NFR-302: typical RSS / Atom suffixes. Joined against both the host
+# root and the directory portion of the input URL. The 12-URL cap on the
+# combined list keeps registration latency bounded.
+_TYPICAL_FEED_SUFFIXES: tuple[str, ...] = (
+    "feed.xml",
+    "rss.xml",
+    "atom.xml",
+    "index.xml",
+    "feed",
+    "rss",
+)
+_TYPICAL_PATH_CAP = 12
+
 
 class DiscoveryError(Exception):
     """Base class for discovery failures."""
@@ -46,6 +59,19 @@ class UnreachableURLError(DiscoveryError):
 
 class UnsafeURLError(DiscoveryError):
     """The given URL targets a non-public address or non-http(s) scheme."""
+
+
+class DiscoveryRejection(DiscoveryError):  # noqa: N818
+    """Discovery cannot produce candidates for an actionable reason.
+
+    Distinct from `UnreachableURLError` (transport failure). Carries a
+    machine-readable `reason` so HTTP / MCP boundaries can map it to a
+    user-facing error category (TASK-308 / TASK-309).
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -69,11 +95,17 @@ class _FetchedBody:
 @dataclass(frozen=True)
 class DiscoveryCandidate:
     feed_url: str
-    feed_type: str  # "rss" | "atom"
+    feed_type: str  # "rss" | "atom" | "scrape"
     title: str
     entry_count: int
     suggested_id: str
     suggested_name: str
+    sample_urls: tuple[str, ...] = ()
+    # Populated only when `feed_type == "scrape"`. For RSS/Atom both are
+    # empty strings; the field carries the URL the scrape ingester polls
+    # plus the regex it applies to in-host `<a href>` paths.
+    index_url: str = ""
+    article_url_pattern: str = ""
 
 
 @dataclass(frozen=True)
@@ -242,14 +274,49 @@ def _extract_alternate_links(html: str, base_url: str) -> list[tuple[str, str]]:
     return found
 
 
+def _typical_path_candidates(source_url: str) -> list[str]:
+    """Return typical RSS / Atom URLs to probe (REQ-301, NFR-302).
+
+    Joins each suffix in `_TYPICAL_FEED_SUFFIXES` against (a) the host root and
+    (b) the directory portion of `source_url`. Duplicates are removed while
+    preserving order; the result is capped at `_TYPICAL_PATH_CAP`.
+    """
+    parts = urlsplit(source_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return []
+    root = f"{parts.scheme}://{parts.netloc}/"
+    path = parts.path or "/"
+    # Treat the input path as a directory regardless of trailing slash. The
+    # plan's example (`https://www.lancedb.com/blog` → `…/blog/`) means we
+    # want the entire path as the directory base, not its parent, so a blog
+    # index URL produces `…/blog/rss.xml` rather than `…/rss.xml` only.
+    directory = path if path.endswith("/") else path + "/"
+    dir_base = f"{parts.scheme}://{parts.netloc}{directory}"
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for base in (root, dir_base):
+        for suffix in _TYPICAL_FEED_SUFFIXES:
+            url = urljoin(base, suffix)
+            if url in seen:
+                continue
+            seen.add(url)
+            out.append(url)
+            if len(out) >= _TYPICAL_PATH_CAP:
+                return out
+    return out
+
+
 async def _validate_candidate(
     url: str,
     declared_type: str | None,
     http_client: httpx.AsyncClient,
-) -> tuple[str, str, str, int] | None:
-    """Return (feed_url, feed_type, title, entry_count) or None if invalid.
+) -> tuple[str, str, str, int, tuple[str, ...]] | None:
+    """Return (feed_url, feed_type, title, entry_count, sample_urls) or None.
 
-    `feed_url` is the response's final URL after redirects.
+    `feed_url` is the response's final URL after redirects. `sample_urls` is
+    up to 5 representative entry URLs taken from `parsed.entries[:5]` so the
+    caller can render them for human verification (REQ-303).
     """
     try:
         resp = await _safe_fetch(url, http_client)
@@ -266,14 +333,120 @@ async def _validate_candidate(
     title = ""
     if feed_obj is not None:
         title = (getattr(feed_obj, "title", None) or "").strip()
-    return (resp.url, feed_type, title, len(entries))
+    samples: list[str] = []
+    for entry in entries[:5]:
+        link = getattr(entry, "link", None)
+        if link:
+            samples.append(str(link))
+    return (resp.url, feed_type, title, len(entries), tuple(samples))
+
+
+_SLUG_TOKEN = "<slug>"
+_CLUSTER_MIN_SIZE = 5
+
+
+def _cluster_link_patterns(html: str, base_url: str) -> list[tuple[str, list[str]]]:
+    """Cluster in-host `<a href>` paths by replacing the final non-empty segment
+    with `<slug>` (GUD-301).
+
+    Returns clusters sorted by `(len(urls) desc, key asc)`; clusters smaller
+    than `_CLUSTER_MIN_SIZE` are dropped. URLs within a cluster preserve DOM
+    order and are deduplicated. Query strings and fragments are stripped
+    before clustering so `?utm_source=...` does not split a cluster.
+    """
+    try:
+        tree = HTMLParser(html)
+    except Exception:  # noqa: BLE001
+        return []
+    base_host = urlsplit(base_url).hostname or ""
+    clusters: dict[str, list[str]] = {}
+    seen_urls: set[str] = set()
+    for link in tree.css("a"):
+        href = (link.attributes.get("href") or "").strip()
+        if not href:
+            continue
+        absolute = urljoin(base_url, href)
+        parts = urlsplit(absolute)
+        if parts.scheme not in ("http", "https"):
+            continue
+        if (parts.hostname or "") != base_host:
+            continue
+        # Drop query and fragment.
+        clean = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        if clean in seen_urls:
+            continue
+        seen_urls.add(clean)
+        segments = [s for s in parts.path.split("/") if s]
+        if not segments:
+            continue
+        key_segments = segments[:-1] + [_SLUG_TOKEN]
+        key = "/" + "/".join(key_segments)
+        clusters.setdefault(key, []).append(clean)
+    qualified = [(k, urls) for k, urls in clusters.items() if len(urls) >= _CLUSTER_MIN_SIZE]
+    qualified.sort(key=lambda kv: (-len(kv[1]), kv[0]))
+    return qualified
+
+
+def _regex_for_cluster_key(key: str) -> str:
+    """Synthesize a regex that matches paths in the cluster (TASK-307).
+
+    Each non-empty segment becomes either `re.escape(segment)` or `[^/]+`
+    (when the segment is the literal `<slug>` token). Result is anchored
+    at the start and allows an optional trailing slash.
+    """
+    parts: list[str] = []
+    for segment in key.split("/"):
+        if not segment:
+            continue
+        if segment == _SLUG_TOKEN:
+            parts.append("[^/]+")
+        else:
+            parts.append(re.escape(segment))
+    return "^/" + "/".join(parts) + "/?$"
+
+
+async def _gather_validated(
+    seed: list[tuple[str, str | None]],
+    client: httpx.AsyncClient,
+) -> list[tuple[tuple[str, str | None], tuple[str, str, str, int, tuple[str, ...]]]]:
+    """Validate each (url, declared_type) seed in parallel; drop failures.
+
+    Returns pairs of (seed, validation_result) for the candidates that
+    `_validate_candidate` returned non-`None` for. Exceptions raised by
+    `_safe_fetch` are absorbed via `return_exceptions=True`, mirroring the
+    pre-refactor behavior (NFR-301).
+    """
+    if not seed:
+        return []
+    results = await asyncio.gather(
+        *(_validate_candidate(u, t, client) for u, t in seed),
+        return_exceptions=True,
+    )
+    out: list[tuple[tuple[str, str | None], tuple[str, str, str, int, tuple[str, ...]]]] = []
+    for entry, result in zip(seed, results, strict=True):
+        if isinstance(result, BaseException) or result is None:
+            continue
+        out.append((entry, result))
+    return out
 
 
 async def discover_site(url: str, components: Components) -> DiscoveryResult:
     """Discover RSS / Atom feed candidates for an arbitrary site URL (REQ-001).
 
-    May return zero candidates without raising — the caller (HTMX UI) renders
-    that as "no feed found" rather than an error.
+    Layers (PAT-301): (a) input URL is itself a feed; (b) `<link rel="alternate">`
+    in the fetched HTML; (c) typical-path probing (REQ-301); (d) URL-pattern
+    scrape of the index page (REQ-302). Each layer fires only when the previous
+    layer produced zero *validated* candidates — a declared-but-broken alternate
+    link therefore falls through to typical-path probing rather than swallowing
+    discovery.
+
+    If none of the layers produce a candidate AND the index page returned
+    non-empty HTML (per Content-Type), raises
+    `DiscoveryRejection(reason="needs_js")` so the caller can surface "this
+    site needs JS rendering" rather than a silent empty result (TASK-308).
+    A non-HTML body (JSON / XML that failed feed parse) returns an empty
+    `DiscoveryResult` without raising — `needs_js` would be misleading
+    there because the cluster algorithm only meaningfully applies to HTML.
     """
     client = components.http_client
     fetched = await _safe_fetch(url, client)
@@ -281,34 +454,73 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
     body = fetched.content
     content_type = fetched.headers.get("Content-Type", "")
 
-    candidates_seed: list[tuple[str, str | None]] = []
-    # If the source URL itself is a feed, include it.
+    # Layer (a): the URL itself is a feed.
+    self_seed: list[tuple[str, str | None]] = []
     parsed_self = feedparser.parse(body)
     if getattr(parsed_self, "entries", None):
-        candidates_seed.append((final_url, content_type))
+        self_seed.append((final_url, content_type))
 
-    # Look for <link rel="alternate"> in the body (treated as HTML).
     text = body.decode("utf-8", errors="replace") if body else ""
     html_title = _extract_html_title(text) if text else None
-    for href, ltype in _extract_alternate_links(text, final_url):
-        candidates_seed.append((href, ltype))
 
-    # Dedupe by URL while preserving order.
-    seen: set[str] = set()
-    unique_seed: list[tuple[str, str | None]] = []
-    for u, t in candidates_seed:
+    # Layer (b): declared alternate links. Always evaluated separately from (a)
+    # so a self-feed short-circuit cannot drop a co-declared canonical feed.
+    alt_seed_raw: list[tuple[str, str | None]] = [
+        (href, ltype) for href, ltype in _extract_alternate_links(text, final_url)
+    ]
+    seen: set[str] = {u for u, _ in self_seed}
+    alt_seed: list[tuple[str, str | None]] = []
+    for u, t in alt_seed_raw:
         if u in seen:
             continue
         seen.add(u)
-        unique_seed.append((u, t))
+        alt_seed.append((u, t))
 
-    if not unique_seed:
-        return DiscoveryResult(source_url=final_url, candidates=())
+    first_pass = self_seed + alt_seed
+    validated = await _gather_validated(first_pass, client)
 
-    results = await asyncio.gather(
-        *(_validate_candidate(u, t, client) for u, t in unique_seed),
-        return_exceptions=True,
-    )
+    # Layer (c): typical-path probing. Only fires when no candidate from
+    # layers (a) or (b) validated — REQ-301 (b) covers the `influxdata.com`
+    # case where a declared alternate link 404s.
+    if not validated:
+        typical_seed_raw = _typical_path_candidates(final_url)
+        typical_seed: list[tuple[str, str | None]] = []
+        for u in typical_seed_raw:
+            if u in seen:
+                continue
+            seen.add(u)
+            typical_seed.append((u, None))
+        validated = await _gather_validated(typical_seed, client)
+
+    # Layer (d): URL-pattern scrape of the index page (REQ-302, GUD-301).
+    # Only fires when no feed-shaped candidate validated above AND the body
+    # is HTML — the cluster algorithm is meaningful only on HTML. A non-HTML
+    # body (JSON / failed feed) returning empty here is preferable to a
+    # misleading `needs_js` rejection (TASK-308).
+    scrape_candidate: DiscoveryCandidate | None = None
+    is_html = "html" in content_type.lower()
+    if not validated and text and is_html:
+        clusters = _cluster_link_patterns(text, final_url)
+        if clusters:
+            key, cluster_urls = clusters[0]
+            pattern = _regex_for_cluster_key(key)
+            host = urlsplit(final_url).hostname or ""
+            scrape_candidate = DiscoveryCandidate(
+                feed_url="",
+                feed_type="scrape",
+                title=html_title or host,
+                entry_count=len(cluster_urls),
+                suggested_id=_slugify_host(host),
+                suggested_name=html_title or host,
+                sample_urls=tuple(cluster_urls[:5]),
+                index_url=final_url,
+                article_url_pattern=pattern,
+            )
+        else:
+            raise DiscoveryRejection(
+                f"no qualifying article cluster on {final_url}; site likely requires JS rendering",
+                reason="needs_js",
+            )
 
     # `suggested_id` only needs to be unique within this DiscoveryResult; if
     # it also collides with a persisted site, `add_site` returns 409 and the
@@ -316,11 +528,8 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
     # would duplicate that authority and silently mask filesystem errors —
     # we deliberately keep discovery free of sites.toml I/O.
     out: list[DiscoveryCandidate] = []
-    for entry, result in zip(unique_seed, results, strict=True):
-        seed_url, _ = entry
-        if isinstance(result, BaseException) or result is None:
-            continue
-        feed_url, feed_type, title, entry_count = result
+    for (seed_url, _), result in validated:
+        feed_url, feed_type, title, entry_count, samples = result
         host = urlsplit(feed_url).hostname or urlsplit(seed_url).hostname or ""
         base_id = _slugify_host(host)
         sid = _unique_id(base_id, {c.suggested_id for c in out})
@@ -333,7 +542,11 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
                 entry_count=entry_count,
                 suggested_id=sid,
                 suggested_name=name,
+                sample_urls=samples,
             )
         )
+
+    if scrape_candidate is not None:
+        out.append(scrape_candidate)
 
     return DiscoveryResult(source_url=final_url, candidates=tuple(out))

@@ -19,11 +19,12 @@ from tests.conftest import FakeEmbedder
 
 @pytest.fixture
 def fake_embedder_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Skip the real sentence-transformers load.
+    """Avoid constructing a real ``VoyageEmbedder``.
 
-    `_build_default_components` calls `embedder.dim` to size the Lance schema,
-    which would force a model download. Swap in the deterministic FakeEmbedder
-    so these tests stay hermetic.
+    ``_build_default_components`` calls ``embedder.dim`` to size the Lance
+    schema. The real factory would resolve ``VOYAGE_API_KEY`` from the
+    environment, which is undesirable in tests. Swap in the deterministic
+    FakeEmbedder so these tests stay hermetic.
     """
     monkeypatch.setattr(app_module, "build_embedder", lambda settings: FakeEmbedder())
     yield

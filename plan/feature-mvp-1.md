@@ -42,7 +42,7 @@ This plan implements §8 Phase 1 (MVP) of [`docs/prd.md`](../docs/prd.md). Scope
 
 - **NFR-001**: §6 Runtime — macOS (Apple Silicon), launchd-resident; do not assume continuous 24/7 operation
 - **NFR-002**: §6 Storage — LanceDB (vectors) + SQLite (metadata / state / history)
-- **NFR-003**: §6 LLM providers — Exclude OpenAI. Embeddings are pluggable via the `Embedder` interface. Phase 1 ships two local options: [BGE-M3](https://huggingface.co/BAAI/bge-m3) as the default (multilingual, 1024-dim) targeting the 16 GB Apple Silicon host; [multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base) (768-dim, ~278M params) as the lighter-RAM fallback. Both are loaded via a single parameterised `SentenceTransformersEmbedder` in `embed/local.py`. Cloud providers (Google `text-embedding-004` etc.) are out of scope for Phase 1; Ruri v3-310m was dropped as Japanese-only when feeds are expected to mix Japanese and English
+- **NFR-003**: §6 LLM providers — Exclude OpenAI. Embeddings are pluggable via the `Embedder` interface. Phase 1 ships two local options: [BGE-M3](https://huggingface.co/BAAI/bge-m3) as the default (multilingual, 1024-dim) targeting the 16 GB Apple Silicon host; [multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base) (768-dim, ~278M params) as the lighter-RAM fallback. Both are loaded via a single parameterised `SentenceTransformersEmbedder` in `embed/local.py`. Cloud providers (Google `text-embedding-004` etc.) are out of scope for Phase 1; Ruri v3-310m was dropped as Japanese-only when feeds are expected to mix Japanese and English. *Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md).*
 - **NFR-004**: §6 Language — Python. Use `sentence-transformers`, `lancedb`, `feedparser`, `httpx`, `trafilatura`, `selectolax`, `fastapi`, `fastmcp`, `pydantic`, `apscheduler`/`anyio`, etc.
 - **NFR-005**: §6 Access control — Bind to `127.0.0.1` by default. Assume access via a private network like Tailscale; no authentication is implemented
 
@@ -88,7 +88,7 @@ Completion criterion: `mise run pre-commit` succeeds.
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-009 | Define `AppSettings` based on `pydantic.BaseSettings` in `src/loose_feeds/config/settings.py`. Fields: `data_dir` (default `~/Library/Application Support/loose-feeds`), `host` (`127.0.0.1`), `port` (`8765`), `ingest_interval_sec` (`1800`), `embedder` (`"bge-m3" \| "multilingual-e5-base"`, default `"bge-m3"`), `sites_toml_path` (default `<data_dir>/sites.toml`). Env-var prefix is `LOOSE_FEEDS_` | ✅ | 2026-05-06 |
+| TASK-009 | Define `AppSettings` based on `pydantic.BaseSettings` in `src/loose_feeds/config/settings.py`. Fields: `data_dir` (default `~/Library/Application Support/loose-feeds`), `host` (`127.0.0.1`), `port` (`8765`), `ingest_interval_sec` (`1800`), `embedder` (`"bge-m3" \| "multilingual-e5-base"`, default `"bge-m3"`), `sites_toml_path` (default `<data_dir>/sites.toml`). Env-var prefix is `LOOSE_FEEDS_` (*Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md)*) | ✅ | 2026-05-06 |
 | TASK-010 | Implement `load_sites(path) -> list[SiteConfig]` in `src/loose_feeds/config/sites.py`, reading `sites.toml` via `tomllib`. `SiteConfig` carries `id, name, feed_url, css_selectors?, half_life_days=14`. On missing file or parse error, emit `logger.error` and return `[]` (REQ-010, CON-005) | ✅ | 2026-05-06 |
 | TASK-011 | Unit tests for TASK-010 in `tests/config/test_sites.py`: 4 cases — valid toml / missing file / malformed toml / extra fields | ✅ | 2026-05-06 |
 | TASK-012 | Implement SQLite connection and **bootstrap** schema in `src/loose_feeds/store/sqlite.py`. Tables: `articles(id TEXT PRIMARY KEY, canonical_url TEXT UNIQUE NOT NULL, source_id TEXT, title TEXT, content TEXT, fetched_at INTEGER, status TEXT NOT NULL, summary TEXT, reason TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)` (`id` per PAT-004 is the first 32 hex chars of SHA-256(canonical_url); `created_at` is ingest time, used for REQ-007 ingest order); `history(id INTEGER PK, article_id TEXT, from_status TEXT, to_status TEXT, actor TEXT, at INTEGER)`; `feeds(site_id TEXT PRIMARY KEY, etag TEXT, last_modified TEXT, last_fetched_at INTEGER)` (for the conditional GET in TASK-023). The `MetadataStore` class implements CRUD, `transition_status` (atomic UPDATE+history under a guarded `WHERE id=? AND status=?`, raising `StaleStateError` on `rowcount==0`), and `feeds` get/upsert. Schema setup is idempotent `CREATE TABLE IF NOT EXISTS` only; versioned migration is deferred to RISK-007 | ✅ | 2026-05-06 |
@@ -110,8 +110,8 @@ Completion criterion: `mise run pre-commit` succeeds.
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
 | TASK-020 | Define the `Embedder` Protocol in `src/loose_feeds/embed/base.py` (`embed(texts: list[str]) -> list[list[float]]`, `dim: int`) (NFR-003) | ✅ | 2026-05-06 |
-| TASK-021 | Implement a single parameterised `SentenceTransformersEmbedder` in `src/loose_feeds/embed/local.py` that lazy-loads any HF model id with optional `passage_prefix` / `query_prefix`. The factory in `embed/base.py` maps `AppSettings.embedder` (`"bge-m3"` / `"multilingual-e5-base"`) to a model-id + prefix preset and instantiates the class. No per-model subclasses or cloud backends in Phase 1 | ✅ | 2026-05-06 |
-| TASK-022 | Unit tests for TASK-020/021 in `tests/embed/test_factory.py`: instantiate via `build_embedder` for each `AppSettings.embedder` value and assert `model_id` / prefix attributes match the preset. Lazy-load means construction does not touch HF, so no monkeypatching is needed and the real model is never loaded (avoid CI bloat) | ✅ | 2026-05-06 |
+| TASK-021 | Implement a single parameterised `SentenceTransformersEmbedder` in `src/loose_feeds/embed/local.py` that lazy-loads any HF model id with optional `passage_prefix` / `query_prefix`. The factory in `embed/base.py` maps `AppSettings.embedder` (`"bge-m3"` / `"multilingual-e5-base"`) to a model-id + prefix preset and instantiates the class. No per-model subclasses or cloud backends in Phase 1. *Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md).* | ✅ | 2026-05-06 |
+| TASK-022 | Unit tests for TASK-020/021 in `tests/embed/test_factory.py`: instantiate via `build_embedder` for each `AppSettings.embedder` value and assert `model_id` / prefix attributes match the preset. Lazy-load means construction does not touch HF, so no monkeypatching is needed and the real model is never loaded (avoid CI bloat). *Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md).* | ✅ | 2026-05-06 |
 | TASK-023 | Implement `fetch_feed(site)` in `src/loose_feeds/ingest/rss.py`: enumerate entries from feed URLs via `feedparser`, persist ETag / Last-Modified to `MetadataStore`, and issue conditional GETs | ✅ | 2026-05-06 |
 | TASK-024 | Implement `src/loose_feeds/ingest/extract.py`: fetch HTML via `httpx.AsyncClient` and extract main content with `trafilatura.extract` (CSS selectors are deferred to Phase 2; Phase 1 uses trafilatura alone). Fall back to title + summary on failure | ✅ | 2026-05-06 |
 | TASK-025 | Implement `run_ingest(stores, embedder, sites) -> IngestReport` in `src/loose_feeds/ingest/pipeline.py`. Flow: feed fetch → entry enumeration → dedupe via `canonicalize` → content extraction → embedding → `MetadataStore.insert(status="pending")` + `VectorStore.upsert`. Re-ingest of the same URL is a no-op (REQ-002) | ✅ | 2026-05-06 |
@@ -179,7 +179,7 @@ Completion criterion: `mise run pre-commit` succeeds. MVP acceptance: 1) Adding 
 - **DEP-001**: Runtime — Python 3.13+, `uv`, `mise`
 - **DEP-002**: Web/HTTP — `fastapi`, `uvicorn`, `httpx`, `python-multipart`, `jinja2` (HTMX templates)
 - **DEP-003**: Ingest/Parse — `feedparser`, `trafilatura`, `selectolax`
-- **DEP-004**: Embedding — `sentence-transformers` only (BGE-M3 default, multilingual-e5-base fallback). Cloud embedders are deferred
+- **DEP-004**: Embedding — `sentence-transformers` only (BGE-M3 default, multilingual-e5-base fallback). Cloud embedders are deferred. *Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md).*
 - **DEP-005**: Storage — `lancedb`, standard-library `sqlite3`
 - **DEP-006**: Scheduling — `apscheduler`
 - **DEP-007**: MCP — `fastmcp`
@@ -193,7 +193,7 @@ Completion criterion: `mise run pre-commit` succeeds. MVP acceptance: 1) Adding 
 - **FILE-003**: `src/loose_feeds/config/{settings.py,sites.py}` — Settings and `sites.toml` loader
 - **FILE-004**: `src/loose_feeds/store/{sqlite.py,vector.py}` — `MetadataStore`, `VectorStore`
 - **FILE-005**: `src/loose_feeds/domain/{state_machine.py,url.py,search.py}` — State transitions, URL canonicalization, search domain
-- **FILE-006**: `src/loose_feeds/embed/{base.py,local.py}` — Embedder Protocol + factory, and the parameterised `SentenceTransformersEmbedder`
+- **FILE-006**: `src/loose_feeds/embed/{base.py,local.py}` — Embedder Protocol + factory, and the parameterised `SentenceTransformersEmbedder`. *Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md).*
 - **FILE-007**: `src/loose_feeds/ingest/{rss.py,extract.py,pipeline.py}` — Feed fetch, content extraction, pipeline
 - **FILE-008**: `src/loose_feeds/scheduler/runner.py` — APScheduler runner
 - **FILE-009**: `src/loose_feeds/api/{app.py,routes_articles.py,routes_stack.py,routes_jobs.py}` — FastAPI routes
@@ -225,7 +225,7 @@ Each test ships in the same phase as its implementation (CON-003). `mise run pre
 
 ## 7. Risks & Assumptions
 
-- **RISK-001**: First-time BGE-M3 load (~1.2 GB fp16 weights) inflates test runtime and memory use — Standardize on fake-Embedder injection in tests; loading the real model is out of CI scope (TASK-022). The same applies to the multilingual-e5-base fallback
+- **RISK-001**: First-time BGE-M3 load (~1.2 GB fp16 weights) inflates test runtime and memory use — Standardize on fake-Embedder injection in tests; loading the real model is out of CI scope (TASK-022). The same applies to the multilingual-e5-base fallback. *Superseded by [`feature-voyage-embedder-1.md`](feature-voyage-embedder-1.md).*
 - **RISK-002**: LanceDB schema evolution can be breaking — Document a migration strategy (rebuild script) in the README during Phase 1 (consistent with PRD §9)
 - **RISK-003**: HTMX UI tests can be brittle — Verify response JSON / state-transition postconditions rather than DOM string matching
 - **RISK-004**: Duplicate startup of `apscheduler` and FastAPI lifespan — Add a config guard so the scheduler does not start under `--reload`

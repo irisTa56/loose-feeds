@@ -1,17 +1,17 @@
+import os
 from typing import Protocol, runtime_checkable
 
-from loose_feeds.config.settings import AppSettings, EmbedderName
-from loose_feeds.embed.local import SentenceTransformersEmbedder
+from loose_feeds.config.settings import AppSettings
+from loose_feeds.embed.voyage import VoyageEmbedder
 
 
 @runtime_checkable
 class Embedder(Protocol):
     """Embedder Protocol with separate passage / query paths.
 
-    Asymmetric models (e.g. multilingual-e5) require different prefixes for
-    documents and search queries, and a single `embed()` would silently apply
-    the passage prefix to queries and degrade recall. Symmetric models
-    (e.g. BGE-M3) implement `embed_query` as a thin alias.
+    Asymmetric models require different encodings for documents and search
+    queries, and a single `embed()` would silently apply the passage encoding
+    to queries and degrade recall.
     """
 
     dim: int
@@ -20,21 +20,18 @@ class Embedder(Protocol):
     def embed_query(self, texts: list[str]) -> list[list[float]]: ...
 
 
-# Preset table mapping the public `embedder` setting to the model id and
-# (where required) the passage/query prefixes the model card prescribes.
-_PRESETS: dict[EmbedderName, dict[str, str]] = {
-    "bge-m3": {"model_id": "BAAI/bge-m3"},
-    "multilingual-e5-base": {
-        "model_id": "intfloat/multilingual-e5-base",
-        "passage_prefix": "passage: ",
-        "query_prefix": "query: ",
-    },
-}
-
-
 def build_embedder(settings: AppSettings) -> Embedder:
-    name: EmbedderName = settings.embedder
-    preset = _PRESETS.get(name)
-    if preset is None:
-        raise ValueError(f"unknown embedder: {name!r}")
-    return SentenceTransformersEmbedder(**preset)
+    api_key = (
+        settings.voyage_api_key.get_secret_value()
+        if settings.voyage_api_key
+        else os.environ.get("VOYAGE_API_KEY")
+    )
+    if not api_key:
+        raise RuntimeError(
+            "VOYAGE_API_KEY is required: set LOOSE_FEEDS_VOYAGE_API_KEY or VOYAGE_API_KEY"
+        )
+    return VoyageEmbedder(
+        api_key=api_key,
+        model=settings.voyage_embed_model,
+        output_dim=settings.voyage_embed_dim,
+    )

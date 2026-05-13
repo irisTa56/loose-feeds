@@ -1,10 +1,7 @@
 from pathlib import Path
-from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-EmbedderName = Literal["bge-m3", "multilingual-e5-base"]
 
 
 def _default_data_dir() -> Path:
@@ -26,7 +23,12 @@ class AppSettings(BaseSettings):
     # app in both supervisor and worker, so the scheduler would start twice
     # and trigger duplicate ingest jobs). RISK-004 in plan/feature-mvp-1.md.
     scheduler_enabled: bool = True
-    embedder: EmbedderName = "bge-m3"
+    voyage_api_key: SecretStr | None = None
+    voyage_embed_model: str = "voyage-3"
+    # voyage-3 returns 1024-dim vectors natively. The model is Matryoshka-trained
+    # to also serve 256/512/2048 via truncation, but 1024 is the native untruncated
+    # dim and the default the SDK returns when output_dimension is omitted.
+    voyage_embed_dim: int = 1024
     sites_toml_path: Path | None = None
 
     @property

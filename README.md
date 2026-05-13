@@ -13,7 +13,12 @@ The authoritative spec is [`docs/prd.md`](docs/prd.md); [`plan/feature-mvp-1.md`
 
 ## Setup
 
-Prerequisites: macOS (Apple Silicon), [`mise`](https://mise.jdx.dev/), and the network access required to download the embedding model on first run.
+Prerequisites:
+
+- macOS (Apple Silicon).
+- [`mise`](https://mise.jdx.dev/) for the Python / `uv` toolchain.
+- A Voyage AI API key (see [Running locally](#running-locally)).
+- Outbound HTTPS to `api.voyageai.com` so embedding calls succeed.
 
 ```sh
 mise install            # installs Python 3.13 and uv pinned by mise.toml
@@ -25,9 +30,18 @@ mise run pre-commit     # lint, format, type-check, and tests
 
 ## Running locally
 
+Embeddings go through the [Voyage AI](https://docs.voyageai.com/docs/embeddings) API, so a `VOYAGE_API_KEY` is required before the app can start.
+Issue one from the [Voyage AI API key docs](https://docs.voyageai.com/docs/api-key-and-installation).
+The free tier covers enough volume that personal PoC use is effectively zero cost.
+
 ```sh
+export VOYAGE_API_KEY="..."   # or LOOSE_FEEDS_VOYAGE_API_KEY
 uv run loose-feeds
 ```
+
+**Privacy note.** Article bodies are sent to Voyage as embedding inputs.
+RSS ingest pulls from the public web, so no PII is involved there.
+The submit path (`POST /api/articles` and the MCP `submit_url` tool) sends user-chosen URLs through the same pipeline — consider this before submitting private URLs.
 
 This starts the FastAPI app on `127.0.0.1:8765` (overridable with `LOOSE_FEEDS_HOST` / `LOOSE_FEEDS_PORT`) and registers the APScheduler ingest job.
 
@@ -39,7 +53,8 @@ The MCP stdio server is a separate entry point:
 uv run loose-feeds-mcp
 ```
 
-This speaks JSON-RPC over stdio, so running it interactively just blocks on input. Wire it into an MCP-capable client by registering `uv run loose-feeds-mcp` as the launch command in the client's config.
+This speaks JSON-RPC over stdio, so running it interactively just blocks on input.
+Wire it into an MCP-capable client by registering `uv run loose-feeds-mcp` as the launch command in the client's config.
 
 The MCP tool surface is documented in [`docs/prd.md`](docs/prd.md) §5.4.
 
@@ -68,9 +83,16 @@ A missing or malformed `sites.toml` is logged as a warning and the server keeps 
 - `GET /api/sites` / `POST /api/sites` / `DELETE /api/sites/{id}` for HTTP clients, plus `POST /api/sites/discover` for feed discovery.
 - MCP tools `discover_site`, `add_site`, `list_sites`, `delete_site` for agent-driven flows.
 
-Writes are atomic (temp file + `os.replace`). `add_site` appends a new `[[site]]` block as raw bytes so human-edited comments and ordering survive; `delete_site` re-serializes the remaining entries via `tomllib`, which may drop comments adjacent to the removed block (NFR-002). The scheduler reloads `sites.toml` on every tick, so a newly added site is picked up by the next ingest pass without restarting the server.
+Write semantics (NFR-002):
 
-The HTMX UI is unauthenticated and assumes the 127.0.0.1 / Tailscale deployment model (NFR-005). If you reverse-proxy the port to a wider network, put auth in front of it — otherwise `add_site` / `delete_site` are reachable without credentials.
+- Writes are atomic — temp file plus `os.replace`.
+- `add_site` appends a new `[[site]]` block as raw bytes, so human-edited comments and ordering survive.
+- `delete_site` re-serializes the remaining entries via `tomllib`, which may drop comments adjacent to the removed block.
+
+The scheduler reloads `sites.toml` on every tick, so a newly added site is picked up by the next ingest pass without restarting the server.
+
+The HTMX UI is unauthenticated and assumes the 127.0.0.1 / Tailscale deployment model (NFR-005).
+If you reverse-proxy the port to a wider network, put auth in front of it — otherwise `add_site` / `delete_site` are reachable without credentials.
 
 ## launchd (resident background service)
 
@@ -93,7 +115,8 @@ For data layout, log paths, and recovery procedures see [`docs/operations.md`](d
 
 ## Resetting local state
 
-The recommendation-only refactor narrowed the state machine to `pending → {recommended, rejected, interested}` and removed `stocked` / `read` / `archived`. There is no migration script: operators of pre-refactor deployments must wipe the local SQLite database and LanceDB directory before the first run on the new code (NFR-001 in [`plan/refactor-recommendation-only-1.md`](plan/refactor-recommendation-only-1.md)).
+The recommendation-only refactor narrowed the state machine to `pending → {recommended, rejected, interested}` and removed `stocked` / `read` / `archived`.
+There is no migration script: operators of pre-refactor deployments must wipe the local SQLite database and LanceDB directory before the first run on the new code (NFR-001 in [`plan/refactor-recommendation-only-1.md`](plan/refactor-recommendation-only-1.md)).
 
 ```sh
 rm -rf "$HOME/Library/Application Support/loose-feeds/loose-feeds.db" \

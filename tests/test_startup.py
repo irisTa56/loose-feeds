@@ -62,8 +62,8 @@ async def app_state(tmp_path: Path) -> AsyncIterator[AppState]:
 async def test_create_app_succeeds_when_sites_toml_missing(app_state: AppState) -> None:
     """REQ-010: create_app must not raise when sites.toml is absent.
 
-    Uses the injection path (`state=`) so the test does not load the real
-    sentence-transformers model (RISK-001).
+    Uses the injection path (`state=`) so the test does not construct a real
+    VoyageEmbedder, which would resolve VOYAGE_API_KEY from the environment.
     """
     app = create_app(state=app_state)
     assert app is not None

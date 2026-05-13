@@ -13,7 +13,9 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.host == "127.0.0.1"
     assert s.port == 8765
     assert s.ingest_interval_sec == 1800
-    assert s.embedder == "bge-m3"
+    assert s.voyage_api_key is None
+    assert s.voyage_embed_model == "voyage-3"
+    assert s.voyage_embed_dim == 1024
     assert s.sites_toml_path is None
     assert s.data_dir == Path.home() / "Library" / "Application Support" / "loose-feeds"
     assert s.resolved_sites_toml_path == s.data_dir / "sites.toml"
@@ -23,12 +25,13 @@ def test_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LOOSE_FEEDS_HOST", "0.0.0.0")
     monkeypatch.setenv("LOOSE_FEEDS_PORT", "9000")
     monkeypatch.setenv("LOOSE_FEEDS_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("LOOSE_FEEDS_EMBEDDER", "multilingual-e5-base")
+    monkeypatch.setenv("LOOSE_FEEDS_VOYAGE_API_KEY", "secret-key")
     s = AppSettings()
     assert s.host == "0.0.0.0"
     assert s.port == 9000
     assert s.data_dir == tmp_path
-    assert s.embedder == "multilingual-e5-base"
+    assert s.voyage_api_key is not None
+    assert s.voyage_api_key.get_secret_value() == "secret-key"
 
 
 def test_resolved_sites_toml_path_explicit_wins(

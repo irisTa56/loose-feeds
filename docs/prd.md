@@ -84,14 +84,17 @@ Other concerns: ETag / Last-Modified / content-hash diffing; per-feed adaptive s
 
 Loose Feeds ranks the pending pool before exposing it to the recommender, so evaluation cost stays bounded.
 
-- **Phase 1**: no pre-filtering; all pending items are returned.
-- **Phase 2+**: return top-N items ranked by a hybrid score combining cosine similarity to the "interested" centroid (positive signal), distance from the "not interested" centroid (negative signal), and time decay.
+- **Phase 1 (shipped)**: no pre-filtering; all pending items are returned.
+- **Pre-operation hardening**: `vector_topk` — top-N items ranked by cosine similarity to the positive ("interested") centroid only. Below a history-size threshold (initial value 20 interactions) the strategy auto-falls back to `none`, so the centroid is not derived from too thin a signal.
+- **Phase 2+**: extend to `hybrid` by adding the negative ("not interested") centroid and time decay; tune signal weights against the observed user-override rate (§7).
 
-Time decay uses a per-site half-life from `sites.toml` (default 14 days), `decay = 0.5 ^ (age / half_life)`.
-The same decay drives card ordering in the UI but is *not* applied to cross-corpus search, where old hits are intentional.
+**Anchor floor (pre-operation hardening).** Centroid-based ranking biases toward what the user has already interacted with, so categories the user wants to watch but has not yet acted on (security advisories, major-product release notes) can be silently dropped from top-N. The user therefore registers free-text *anchors* on a `/anchors` page; each anchor is embedded once at registration time, and any pending article whose `max_i sim(anchor_i) > θ` is force-inserted into the top-N return regardless of centroid rank. This is a floor, not a score boost — anchors guarantee inclusion rather than nudge ranking, matching the "must not miss" intent.
 
-Decay is computed in the sidecar — deterministic, cheap, and not affected by model changes.
-The LLM is not asked to reason about elapsed time.
+Per-site bypass (a `must_review` flag on `sites.toml`) was considered and rejected. The natural unit of "must not miss" is a topic, not a site (a single site carries both on-topic and off-topic items), and tagging sites requires revisiting registrations whenever the user notices a new watch-topic, which the user judged operationally unsustainable. Anchors are forward-only: added at the moment the user notices, effective on the next ingest pass, managed independently of `sites.toml`.
+
+Time decay uses a per-site half-life from `sites.toml` (default 14 days), `decay = 0.5 ^ (age / half_life)`. The same decay drives card ordering in the UI but is *not* applied to cross-corpus search, where old hits are intentional.
+
+Decay is computed in the sidecar — deterministic, cheap, and not affected by model changes. The LLM is not asked to reason about elapsed time.
 
 ### 5.3 Lifecycle and state machine
 
@@ -123,7 +126,7 @@ User-driven UI transitions go through the HTTP API in §5.5; MCP exposes the rec
 | `search_articles(query, status_filter)`                       | Semantic search across all articles.                             |
 | `submit_url(url, source_hint)`                                | Add a URL as `pending` for the next recommender pass.            |
 
-Site management (`discover_site` / `add_site` / `list_sites` / `delete_site`) is HTTP-only — registration is a one-off human activity and is not part of the recommender's tool surface.
+Site management (`discover_site` / `add_site` / `list_sites` / `delete_site`) and anchor management (`/api/anchors`, see §5.5) are HTTP-only — both are one-off human curation activities, not part of the recommender's tool surface.
 
 State transitions are explicit per-tool (no generic `set_status`).
 No score parameter — recommend / reject is binary, since absolute scores drift across models.
@@ -144,6 +147,10 @@ The HTTP surface serves the card UI (user) and external URL submitters. The reco
 | `/api/sites/{id}`                     | DELETE | Remove a site.                                                 |
 | `/api/sites/discover`                 | POST   | Discover RSS / Atom feed candidates from a site URL.           |
 | `/sites`                              | GET    | HTMX site-management page (discovery + CRUD).                  |
+| `/api/anchors`                        | GET    | List registered anchors (text, created_at).                    |
+| `/api/anchors`                        | POST   | Register a new anchor; embedding computed at save time.        |
+| `/api/anchors/{id}`                   | DELETE | Remove an anchor.                                              |
+| `/anchors`                            | GET    | HTMX anchor-management page (list + add + delete).             |
 
 Card-UI actions are *興味あり* (`POST /api/articles/<id>/interested`) and *興味なし* (`POST /api/articles/<id>/rejected`); both delegate to the same state-machine entry point as the JSON endpoints.
 The same URL submitted twice does not create a duplicate row; deduplication uses the canonical URL produced by the tracking-parameter stripping described in §5.1.
@@ -166,17 +173,27 @@ Heavier evaluation is out of scope unless a regression forces it.
 
 - Log every `mark_recommended` / `mark_rejected` decision with timestamp and recommender prompt version.
 - Track *user-override rate* (the share of `recommended` cards the user immediately moves to `rejected`) as a trend, not against a fixed threshold.
-- After enabling pre-filter (Phase 2), reserve a small random fraction of `pending` items to bypass it, so silent recall regressions are observable.
-- For selector inference, alarm on empty extractions per source — the sign that a site redesign broke an inferred selector.
-- **Feed stoppage detection (Phase 2).** The Phase 1 ingest layer logs fetch failures and parse failures at ERROR level but does not persist them, so a feed that has been 404 for a month is invisible without `grep`ing the logs. Phase 2 extends `feed_state` with `last_success_at`, `consecutive_failures`, and `last_entry_published_at`, and surfaces threshold breaches as a badge on the `/sites` page. Two failure modes to distinguish: (a) feed is dead (HTTP / DNS / TLS failure persists for N ticks) and (b) feed is up but stale (no new entries for `k × half_life_days`). This belongs with the empty-extraction alarm above — both are "sites that quietly broke" signals consumed in the same UI.
+- After enabling pre-filter (pre-operation hardening, §5.2), reserve a small random fraction of `pending` items to bypass it, so silent recall regressions are observable.
+- For selector inference (Phase 2), alarm on empty extractions per source — the sign that a site redesign broke an inferred selector.
+- **Site health surface (pre-operation hardening).** The Phase 1 ingest layer logs fetch failures and parse failures at ERROR level but does not persist them, so a feed that has been 404 for a month is invisible without `grep`ing the logs. Promoted from Phase 2 to pre-operation hardening because silently-broken feeds violate the same detect→present→judge→act lifecycle the failure policy already enforces ([`plan/feature-ingest-failure-policy-1.md`](../plan/feature-ingest-failure-policy-1.md)); shipping operation without it leaves a known monitoring gap. Extends `feed_state` with `last_success_at`, `consecutive_failures`, and `last_entry_published_at`, and surfaces threshold breaches as a badge on the `/sites` page. Two failure modes to distinguish: (a) feed is dead (HTTP / DNS / TLS failure persists for N ticks) and (b) feed is up but stale (no new entries for `k × half_life_days`). The selector-inference empty-extraction alarm is a Phase 2 extension of the same surface.
 
 ## 8. Phasing
 
-- **Phase 1 — MVP.** RSS ingest + minimal direct scrape, embeddings + LanceDB, HTMX card stack with two actions (ingest-order, no decay), user URL submission path (HTTP and MCP), MCP minimal toolset with `prefilter_strategy="none"`, launchd resident.
-- **Phase 2 — Build-out.** JS-rendered index pages for non-RSS sites, `vector_topk` / `hybrid` pre-filter, per-site time decay applied to card ordering, direct-add paths polished (e.g. Apple Shortcuts), site-health surface on `/sites` (selector empty-extraction alarm + feed stoppage detection per §7), "ありがちパス" heuristic appended to `discover_site` for sites without `<link rel="alternate">` (RISK-001).
-- **Phase 3 — Tuning.** Recommender frequency tuning, observe Mac-off misses, signal-weight adjustments; optionally let the recommender return an `urgency_class` to dynamically adjust half-life.
+Each phase bullet lists the open questions whose resolution belongs to that phase, so a plan-file author scoping the phase reads the open questions in the same pass.
+
+- **Phase 1 — MVP (shipped).** RSS ingest + minimal direct scrape, embeddings + LanceDB, HTMX card stack with two actions (ingest-order, no decay), user URL submission path (HTTP and MCP), MCP minimal toolset with `prefilter_strategy="none"`, launchd resident.
+- **Pre-operation hardening.** Gate to operational use; required before relying on Loose Feeds day-to-day.
+  - **Schema migration infrastructure.** Replace the `data_dir` wipe convention (CLAUDE.md `pre-Phase-1`) with versioned migrations for SQLite and LanceDB. Required because every other pre-operation item below touches schema; without it, each schema change forces a wipe.
+  - **Site health surface** on `/sites` (`feed_state` extension, see §7). First schema change to land via the migration infrastructure rather than via wipe.
+  - **`vector_topk` pre-filter + anchor floor** (§5.2). Bounds recommender token cost before usage volume makes Phase 1's `none` strategy untenable; the anchor floor ships in the same plan so the score logic and storage schema are not touched twice.
+- **Phase 2 — Build-out.** JS-rendered index pages for non-RSS sites, `hybrid` pre-filter (negative centroid + time decay) and signal-weight tuning, per-site time decay applied to card ordering with optional `urgency_class` from the recommender as a half-life modulator (designed in the same plan as decay so the half-life calculation is not touched twice), direct-add paths polished (e.g. Apple Shortcuts), selector inference + empty-extraction alarm (extends the site health surface).
+  - *OQ: JS-rendered non-RSS sites.* The Phase 1 discovery path rejects sites whose article enumeration is rendered client-side. Currently two such sites are identified (`cube.dev`, `pathway.com`). The handling mechanism is undecided — candidate shapes include in-house headless rendering, delegation to an external enumeration agent feeding `submit_url`, and a hybrid (one-shot rendering at discovery time only).
+  - *OQ: half-life defaults.* Starting points: breaking news 1–3 d, product release 7 d, technical explainer 30 d, deep-dive 60–90 d. Refine in operation.
+- **Phase 3 — Tuning.** Recommender frequency tuning (how often the external recommender cron fires), observe Mac-off misses, signal-weight refinement against observed user-override rate.
 
 ## 9. Risks and Open Questions
+
+Phase-owned open questions are inlined under their owning phase in §8. This section holds standing risks, plus open questions not yet claimed by any phase.
 
 - **Recommender cost.** Daily evaluation may exceed the LLM subscription quota; measure in Phase 1 and activate `hybrid` pre-filter early if needed.
 - **Mac off-time misses.** Host is not 24/7; feeds with short retention can drop items between sessions.
@@ -184,9 +201,6 @@ Heavier evaluation is out of scope unless a regression forces it.
 - **Embedding-model migration.** Switching embedder invalidates the vector store and history centroids; design a rebuild path before swapping. Article body text is colocated with the vector in LanceDB (PAT-101), so a rebuild can [add a new vector column](https://docs.lancedb.com/tables/schema) and [drop the old one](https://lance.org/guide/data_evolution/) without re-fetching content from origin.
 - **Recommended-backlog blindness.** If the user stops triaging, recommended cards pile up while the recommender keeps adding more; mitigated by surfacing `current_recommended_count` in the `list_pending_articles` response so the recommender prompt can raise its bar when the backlog is large.
 - **Resolved: embedding model.** The local BGE-M3 / multilingual-e5-base question was closed by migrating to Voyage `voyage-3`; the migration also resolves the RAM-pressure concern that motivated keeping a lighter fallback.
-- **Open: JS-rendered non-RSS sites.** The Phase 1 discovery path rejects sites whose article enumeration is rendered client-side. Currently two such sites are identified (`cube.dev`, `pathway.com`). The handling mechanism is undecided — candidate shapes include in-house headless rendering, delegation to an external enumeration agent feeding `submit_url`, and a hybrid (one-shot rendering at discovery time only). The choice waits on operational signal about how much coverage of this category actually matters.
-- **Open: pre-filter activation.** How many history items before vector pre-filtering becomes useful, and how to set top-N.
-- **Open: half-life defaults.** Starting points: breaking news 1–3 d, product release 7 d, technical explainer 30 d, deep-dive 60–90 d. Refine in operation.
 
 ## 10. Rejected Alternatives
 
@@ -195,6 +209,7 @@ Heavier evaluation is out of scope unless a regression forces it.
 - `claude -p` + launchd for the recommender — replaced by an external scheduled task.
 - RSSHub upstream — at this scale, in-process scraping is simpler and lets selector inference and source addition stay local.
 - Per-article score from the recommender — drifts across models; binary recommend / reject is sufficient.
+- Per-site `must_review` flag on `sites.toml` as the pre-filter bypass mechanism — the natural unit of "must not miss" is a topic, not a site (a single site carries both on-topic and off-topic items), and tagging sites requires revisiting registrations whenever a new watch-topic surfaces. Replaced by the topic-level anchor floor in §5.2.
 - Sidecar-side summarization — kept on the recommender side to minimise sidecar LLM usage.
 - Hybrid time decay split between sidecar and LLM — the sidecar keeps the deterministic numeric work.
 

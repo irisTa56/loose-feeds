@@ -1,5 +1,6 @@
 from fastapi import HTTPException
 
+from loose_feeds.domain.components import Components
 from loose_feeds.domain.state_machine import (
     Actor,
     ArticleNotFoundError,
@@ -7,11 +8,11 @@ from loose_feeds.domain.state_machine import (
     Status,
     transition,
 )
-from loose_feeds.store.sqlite import MetadataStore, StaleStateError
+from loose_feeds.store.sqlite import StaleStateError
 
 
 def apply_transition(
-    meta: MetadataStore,
+    components: Components,
     article_id: str,
     to_state: Status,
     actor: Actor,
@@ -26,7 +27,7 @@ def apply_transition(
     drift on error mapping.
     """
     try:
-        transition(meta, article_id, to_state, actor, summary=summary, reason=reason)
+        transition(components, article_id, to_state, actor, summary=summary, reason=reason)
     except ArticleNotFoundError as exc:
         raise HTTPException(status_code=404, detail="article not found") from exc
     except IllegalTransitionError as exc:

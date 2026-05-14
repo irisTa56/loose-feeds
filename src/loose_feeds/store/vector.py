@@ -24,6 +24,8 @@ class VectorStore(Protocol):
 
     def get_content(self, id: str) -> str | None: ...
 
+    def get_vectors(self, ids: Iterable[str]) -> dict[str, list[float]]: ...
+
     def list_ids_with_content(self, ids: Iterable[str]) -> set[str]: ...
 
     def delete(self, id: str) -> None: ...
@@ -91,7 +93,17 @@ class LanceVectorStore:
     def search(self, query_vec: Sequence[float], k: int = 20) -> list[tuple[str, float]]:
         if len(query_vec) != self.dim:
             raise ValueError(f"query vector dim {len(query_vec)} != expected {self.dim}")
-        rows = self._table.search(list(query_vec)).limit(k).to_list()
+        # CON-706: pin the distance metric to cosine. LanceDB defaults to L2,
+        # and `voyage-3` returns L2-normalized vectors, so L2 distance and
+        # cosine distance occupy different threshold spaces. The anchor floor
+        # threshold (ANCHOR_THRESHOLD_DISTANCE in domain/prefilter.py) is
+        # derived as 1 - cos_sim and only makes sense under cosine.
+        rows = (
+            self._table.search(list(query_vec))
+            .metric("cosine")  # ty: ignore[unresolved-attribute]
+            .limit(k)
+            .to_list()
+        )
         return [(r["id"], float(r["_distance"])) for r in rows]
 
     def get_content(self, id: str) -> str | None:
@@ -106,6 +118,34 @@ class LanceVectorStore:
         if not rows:
             return None
         return rows[0].get("content")
+
+    def get_vectors(self, ids: Iterable[str]) -> dict[str, list[float]]:
+        """Fetch the stored embedding vectors for `ids` in one scan.
+
+        Returns a `{id: vector}` dict so callers can detect missing ids by
+        absence rather than positional alignment. Reuses the
+        `where("id IN (...)")` pattern used by `list_ids_with_content`.
+        """
+        id_list = list(ids)
+        if not id_list:
+            return {}
+        for i in id_list:
+            validate_article_id(i)
+        quoted = ",".join(f"'{i}'" for i in id_list)
+        rows = (
+            self._table.search()
+            .where(f"id IN ({quoted})")
+            .limit(len(id_list))
+            .select(["id", "vector"])
+            .to_list()
+        )
+        # No defensive `vector is not None` filter — the upsert path is the
+        # only writer and always supplies a vector. Absence from the dict
+        # means absent from LanceDB. A NULL vector would surface as a
+        # TypeError on the list comprehension, which is the right failure
+        # mode: silent drop would hide cross-store drift from callers
+        # (`_compute_centroid`'s `HISTORY_THRESHOLD` check, the orphan scan).
+        return {r["id"]: [float(x) for x in r["vector"]] for r in rows}
 
     def list_ids_with_content(self, ids: Iterable[str]) -> set[str]:
         """Return the subset of `ids` whose stored `content` is non-null.

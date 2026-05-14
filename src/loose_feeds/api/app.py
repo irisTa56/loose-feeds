@@ -87,6 +87,11 @@ def create_app(
         # checks themselves swallow exceptions per REQ-010, but defense
         # in depth is cheap here).
         run_startup_checks(state.settings, state.components.meta, state.components.vector)
+        # RISK-702: load + validate persisted anchor embeddings against the
+        # live embedder's `dim` here so a mis-dim anchor table aborts boot
+        # rather than the first MCP `vector_topk` call. The return value is
+        # discarded; the side effect is the validation and cache prime.
+        state.components.get_anchors()
         scheduler: IngestScheduler | None = None
         if state.settings.scheduler_enabled:
             scheduler = IngestScheduler(

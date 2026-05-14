@@ -56,8 +56,35 @@ class ExclusionRecord:
     excluded_at: int
 
 
+@dataclass(frozen=True)
+class Anchor:
+    """One row of `anchors`. The embedding is stored as raw float32 bytes."""
+
+    id: int
+    text: str
+    embedding: bytes
+    embedding_dim: int
+    created_at: int
+
+
 class StaleStateError(Exception):
     """Raised when a guarded UPDATE matched zero rows (concurrent transition)."""
+
+
+class AnchorExistsError(Exception):
+    """Raised when `add_anchor` collides with an existing `text` (UNIQUE constraint)."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(f"anchor with text {text!r} already exists")
+        self.text = text
+
+
+class AnchorNotFoundError(Exception):
+    """Raised when `delete_anchor` is called with an id that does not exist."""
+
+    def __init__(self, anchor_id: int) -> None:
+        super().__init__(f"anchor id {anchor_id} not found")
+        self.anchor_id = anchor_id
 
 
 def _row_to_article(row: sqlite3.Row) -> Article:
@@ -507,6 +534,65 @@ class MetadataStore:
         """
         with self._conn:
             self._conn.execute("DELETE FROM feeds WHERE site_id = ?", (site_id,))
+
+    def list_anchors(self) -> list[Anchor]:
+        """All `anchors` rows ordered by insertion order (oldest first)."""
+        cur = self._conn.execute(
+            "SELECT id, text, embedding, embedding_dim, created_at FROM anchors "
+            "ORDER BY created_at ASC, id ASC"
+        )
+        return [
+            Anchor(
+                id=int(r["id"]),
+                text=r["text"],
+                embedding=bytes(r["embedding"]),
+                embedding_dim=int(r["embedding_dim"]),
+                created_at=int(r["created_at"]),
+            )
+            for r in cur.fetchall()
+        ]
+
+    def add_anchor(
+        self,
+        *,
+        text: str,
+        embedding: bytes,
+        embedding_dim: int,
+        created_at: int,
+    ) -> Anchor:
+        """Insert a new anchor row, returning the materialized record.
+
+        Raises `AnchorExistsError` on UNIQUE collision with an existing `text`.
+        The embedding is stored as opaque bytes; callers (the HTTP layer) are
+        responsible for producing `numpy.asarray(...).tobytes()` of the right
+        dtype/length so the dim assertion on load succeeds.
+        """
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "INSERT INTO anchors (text, embedding, embedding_dim, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (text, embedding, embedding_dim, created_at),
+                )
+                new_id = int(cur.lastrowid or 0)
+        except sqlite3.IntegrityError as exc:
+            raise AnchorExistsError(text) from exc
+        return Anchor(
+            id=new_id,
+            text=text,
+            embedding=embedding,
+            embedding_dim=embedding_dim,
+            created_at=created_at,
+        )
+
+    def delete_anchor(self, anchor_id: int) -> None:
+        """Delete the anchor with `anchor_id`. Raises `AnchorNotFoundError`
+        if no row matched — the caller (HTTP DELETE) maps this to 404.
+        """
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM anchors WHERE id = ?", (anchor_id,))
+            if cur.rowcount == 0:
+                raise AnchorNotFoundError(anchor_id)
 
     def record_new_article(self, site_id: str, now: int) -> None:
         """Stamp `last_new_article_at = now` for `site_id`.

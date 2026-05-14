@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from loose_feeds.store.migrations import run_migrations
-from loose_feeds.store.sqlite import MetadataStore, StaleStateError
+from loose_feeds.store.sqlite import (
+    AnchorExistsError,
+    AnchorNotFoundError,
+    MetadataStore,
+    StaleStateError,
+)
 from tests.conftest import FakeEmbedder
 
 
@@ -332,3 +337,43 @@ def test_record_fetch_success_304_path_preserves_etag(store: MetadataStore) -> N
     assert state.last_modified == "Wed, 01 Jan 2025 00:00:00 GMT"
     assert state.last_success_at == 200
     assert state.last_fetched_at == 200
+
+
+# --- anchor accessors ---
+
+
+def test_anchor_round_trip(store: MetadataStore) -> None:
+    a = store.add_anchor(
+        text="security advisory", embedding=b"\x01" * 64, embedding_dim=16, created_at=1000
+    )
+    assert a.id > 0
+    rows = store.list_anchors()
+    assert len(rows) == 1
+    assert rows[0].text == "security advisory"
+    assert rows[0].embedding == b"\x01" * 64
+    assert rows[0].embedding_dim == 16
+    assert rows[0].created_at == 1000
+
+
+def test_add_anchor_duplicate_text_raises(store: MetadataStore) -> None:
+    store.add_anchor(text="topic-a", embedding=b"\x00" * 64, embedding_dim=16, created_at=1)
+    with pytest.raises(AnchorExistsError):
+        store.add_anchor(text="topic-a", embedding=b"\x02" * 64, embedding_dim=16, created_at=2)
+
+
+def test_delete_anchor_removes_row(store: MetadataStore) -> None:
+    a = store.add_anchor(text="x", embedding=b"\x00" * 64, embedding_dim=16, created_at=1)
+    store.delete_anchor(a.id)
+    assert store.list_anchors() == []
+
+
+def test_delete_anchor_unknown_raises(store: MetadataStore) -> None:
+    with pytest.raises(AnchorNotFoundError):
+        store.delete_anchor(999)
+
+
+def test_list_anchors_orders_by_created_at(store: MetadataStore) -> None:
+    store.add_anchor(text="b", embedding=b"\x00" * 64, embedding_dim=16, created_at=200)
+    store.add_anchor(text="a", embedding=b"\x00" * 64, embedding_dim=16, created_at=100)
+    rows = store.list_anchors()
+    assert [r.text for r in rows] == ["a", "b"]

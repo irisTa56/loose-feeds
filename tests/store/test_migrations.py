@@ -294,6 +294,39 @@ def test_v2_apply_sqlite_is_idempotent(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_v3_creates_anchors_table(tmp_path: Path) -> None:
+    """A DB at v2 picks up the `anchors` table with the expected columns and unique text."""
+    sqlite_path = tmp_path / SQLITE_FILENAME
+    pre = sqlite3.connect(str(sqlite_path))
+    try:
+        pre.execute("PRAGMA user_version = 2")
+        pre.commit()
+    finally:
+        pre.close()
+
+    applied = run_migrations(tmp_path, dim=DIM)
+    assert 3 in applied
+
+    conn = sqlite3.connect(str(sqlite_path))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == BASELINE_VERSION
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(anchors)").fetchall()}
+        assert {"id", "text", "embedding", "embedding_dim", "created_at"} <= cols
+        conn.execute(
+            "INSERT INTO anchors (text, embedding, embedding_dim, created_at) VALUES (?, ?, ?, ?)",
+            ("topic-a", b"\x00" * 16, DIM, 1),
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO anchors (text, embedding, embedding_dim, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("topic-a", b"\x01" * 16, DIM, 2),
+            )
+    finally:
+        conn.close()
+
+
 def test_concurrent_runner_recheck_skips_applied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -307,7 +340,6 @@ def test_concurrent_runner_recheck_skips_applied(
     in our apply_lance step. When the runner then enters its own txn and
     rechecks, it should observe the bumped version and ROLLBACK / continue.
     """
-    run_migrations(tmp_path, dim=DIM)  # bring to v1
     sqlite_path = tmp_path / SQLITE_FILENAME
 
     apply_sqlite_calls: list[int] = []
@@ -324,6 +356,13 @@ def test_concurrent_runner_recheck_skips_applied(
         apply_sqlite_calls.append(1)
 
     v1 = migrations_mod.MIGRATIONS[0]
+    # Bring the DB to v1 by patching MIGRATIONS=[v1] for the first run.
+    # The real baseline includes v2 and v3, which would otherwise leave the
+    # DB at user_version=3 and starve the under-test second run.
+    monkeypatch.setattr(migrations_mod, "MIGRATIONS", [v1])
+    run_migrations(tmp_path, dim=DIM)
+    # Now extend the registry with the synthetic v2 so the second run sees
+    # pending=[v2_synth] and exercises the in-txn recheck.
     monkeypatch.setattr(
         migrations_mod, "MIGRATIONS", [v1, _v2(apply_sqlite, apply_lance_pre_bumps)]
     )

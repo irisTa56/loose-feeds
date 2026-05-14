@@ -89,27 +89,94 @@ async def test_list_pending_articles_returns_envelope(
     assert len(payload["items"]) == 1
     assert payload["items"][0]["status"] == "pending"
     assert payload["current_recommended_count"] == 1
+    assert payload["strategy_applied"] == "none"
 
 
-async def test_list_pending_articles_schema_rejects_unsupported_strategy(
+async def test_list_pending_articles_schema_rejects_unknown_strategy(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:
-    """Pydantic's `Literal["none"]` check rejects out-of-spec values at the
-    schema layer before the tool body runs. This is the path real MCP clients
-    will hit."""
+    """Pydantic's `Literal[...]` check rejects out-of-spec values at the
+    schema layer before the tool body runs."""
     mcp, _ = server_and_components
-    with pytest.raises(ValidationError, match="vector_topk"):
-        await mcp.call_tool("list_pending_articles", {"prefilter_strategy": "vector_topk"})
+    with pytest.raises(ValidationError):
+        await mcp.call_tool("list_pending_articles", {"prefilter_strategy": "bogus"})
 
 
-def test_list_pending_articles_runtime_guard_rejects_unsupported_strategy(
+def test_list_pending_articles_runtime_guard_rejects_hybrid(
     components: Components,
 ) -> None:
-    """If a client somehow bypasses schema validation, the in-body guard
-    must still reject it. Calling the impl directly skips Pydantic so we can
-    actually exercise that branch."""
-    with pytest.raises(ValueError, match="vector_topk"):
-        list_pending_articles_impl(components, prefilter_strategy="vector_topk")  # type: ignore[arg-type]
+    """`hybrid` is reserved for Phase 2; the in-body guard rejects it
+    regardless of schema validation."""
+    with pytest.raises(ValueError, match="hybrid"):
+        list_pending_articles_impl(components, prefilter_strategy="hybrid")
+
+
+def test_list_pending_articles_vector_topk_fallback_below_threshold(
+    components: Components,
+) -> None:
+    """Below HISTORY_THRESHOLD interested rows → strategy_applied flags the
+    fallback so the recommender can detect an unbounded response."""
+    components.meta.insert_article(id="a" * 32, canonical_url="https://t/a", status="pending")
+    result = list_pending_articles_impl(components, prefilter_strategy="vector_topk")
+    assert result["strategy_applied"] == "vector_topk_fallback_history"
+    assert len(result["items"]) == 1
+
+
+def test_list_pending_articles_vector_topk_centroid_path(
+    components: Components,
+) -> None:
+    """Above HISTORY_THRESHOLD, the centroid path runs and is observable in
+    `strategy_applied`. An anchor matching an off-centroid pending article
+    force-inserts it (REQ-705)."""
+    import numpy as np
+
+    from loose_feeds.domain.prefilter import HISTORY_THRESHOLD
+
+    dim = FakeEmbedder.dim
+
+    def _aid(n: int) -> str:
+        return f"{n:032x}"
+
+    def _unit(axis: int, perturb: float = 0.0) -> list[float]:
+        rng = np.random.default_rng(axis * 1000 + int(perturb * 100))
+        v = np.zeros(dim, dtype=np.float32)
+        v[axis] = 1.0
+        if perturb:
+            v = v + rng.standard_normal(dim).astype(np.float32) * perturb
+        v = v / np.linalg.norm(v)
+        return v.tolist()
+
+    for i in range(HISTORY_THRESHOLD):
+        aid = _aid(i)
+        components.meta.insert_article(
+            id=aid, canonical_url=f"https://t/{aid}", status="interested"
+        )
+        components.vector.upsert(aid, _unit(0, perturb=0.01 + i * 0.001), 1, content=None)
+
+    # One pending article on axis=7, where an anchor sits. The 20 interested
+    # rows on axis=0 dominate the centroid over-fetch (limit * 4 = 8), so the
+    # post-filter centroid set is empty — the only way `forced` reaches the
+    # result is via the anchor floor. This makes anchor-firing observable.
+    forced = _aid(201)
+    components.meta.insert_article(id=forced, canonical_url=f"https://t/{forced}", status="pending")
+    anchor_vec = _unit(7)
+    components.vector.upsert(forced, anchor_vec, 1, content=None)
+
+    components.meta.add_anchor(
+        text="topic-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=dim,
+        created_at=1,
+    )
+
+    result = list_pending_articles_impl(components, limit=2, prefilter_strategy="vector_topk")
+    assert result["strategy_applied"] == "vector_topk_centroid"
+    ids = [it["id"] for it in result["items"]]
+    # `forced` is present ONLY because the anchor floor fired — the centroid
+    # over-fetch of 8 is filled entirely by interested rows, which the
+    # status post-filter drops. If anchor floor regressed (skipped, or used
+    # the wrong threshold sign), this assertion would fail.
+    assert ids == [forced]
 
 
 async def test_mark_recommended_transitions_state(

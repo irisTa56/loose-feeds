@@ -45,6 +45,20 @@ def test_delete(store: LanceVectorStore) -> None:
     assert [r[0] for r in res] == [ID_B]
 
 
+def test_search_uses_cosine_distance(store: LanceVectorStore) -> None:
+    """CON-706: `search` is pinned to cosine. Discriminates from the L2 default:
+    two orthogonal unit vectors have L2 distance √2 ≈ 1.414 but cosine
+    distance 1 - cos(90°) = 1.0. If the metric pin regressed, the assertion
+    range below would fail because 1.414 is outside [0.99, 1.01]."""
+    store.upsert(ID_A, [1.0, 0.0, 0.0, 0.0], fetched_at=1, content=None)
+    store.upsert(ID_B, [0.0, 1.0, 0.0, 0.0], fetched_at=2, content=None)
+
+    res = store.search([1.0, 0.0, 0.0, 0.0], k=2)
+    by_id = {r[0]: r[1] for r in res}
+    assert by_id[ID_A] == pytest.approx(0.0, abs=1e-5)
+    assert by_id[ID_B] == pytest.approx(1.0, abs=1e-3)
+
+
 def test_dim_mismatch_raises(store: LanceVectorStore) -> None:
     with pytest.raises(ValueError):
         store.upsert(ID_A, [1.0, 0.0], fetched_at=1, content=None)

@@ -1,26 +1,47 @@
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 
+from loose_feeds.domain.components import Components
 from loose_feeds.domain.state_machine import (
     ArticleNotFoundError,
     IllegalTransitionError,
     transition,
 )
-from loose_feeds.store.migrations import SQLITE_FILENAME, run_migrations
+from loose_feeds.store.migrations import LANCE_DIRNAME, SQLITE_FILENAME, run_migrations
 from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> Iterator[MetadataStore]:
+def components(tmp_path: Path) -> Iterator[Components]:
     run_migrations(tmp_path, dim=FakeEmbedder.dim)
-    s = MetadataStore(tmp_path / SQLITE_FILENAME)
+    meta = MetadataStore(tmp_path / SQLITE_FILENAME)
+    vector = LanceVectorStore(tmp_path / LANCE_DIRNAME, dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient()
+    c = Components(
+        meta=meta,
+        vector=vector,
+        embedder=FakeEmbedder(),
+        http_client=http_client,
+    )
     try:
-        yield s
+        yield c
     finally:
-        s.close()
+        import asyncio
+
+        asyncio.run(http_client.aclose())
+        meta.close()
+        vector.close()
+
+
+@pytest.fixture
+def store(components: Components) -> MetadataStore:
+    """Backwards-compatible shortcut for tests that only assert on SQLite state."""
+    return components.meta
 
 
 def _seed(store: MetadataStore, status: str, aid: str = "a" * 32) -> str:
@@ -28,9 +49,9 @@ def _seed(store: MetadataStore, status: str, aid: str = "a" * 32) -> str:
     return aid
 
 
-def test_pending_to_recommended(store: MetadataStore) -> None:
+def test_pending_to_recommended(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "pending")
-    transition(store, aid, "recommended", "recommender", summary="s", reason="r")
+    transition(components, aid, "recommended", "recommender", summary="s", reason="r")
     assert store.get_article(aid).status == "recommended"  # type: ignore[union-attr]
     history = store.get_history(aid)
     assert len(history) == 1
@@ -39,65 +60,129 @@ def test_pending_to_recommended(store: MetadataStore) -> None:
     assert history[0]["actor"] == "recommender"
 
 
-def test_pending_to_rejected(store: MetadataStore) -> None:
+def test_pending_to_rejected(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "pending")
-    transition(store, aid, "rejected", "recommender", reason="nope")
+    transition(components, aid, "rejected", "recommender", reason="nope")
     assert store.get_article(aid).status == "rejected"  # type: ignore[union-attr]
 
 
-def test_recommended_to_interested(store: MetadataStore) -> None:
+def test_recommended_to_interested(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "recommended")
-    transition(store, aid, "interested", "user")
+    transition(components, aid, "interested", "user")
     assert store.get_article(aid).status == "interested"  # type: ignore[union-attr]
 
 
-def test_recommended_to_rejected(store: MetadataStore) -> None:
+def test_recommended_to_rejected(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "recommended")
-    transition(store, aid, "rejected", "user")
+    transition(components, aid, "rejected", "user")
     assert store.get_article(aid).status == "rejected"  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize("to_state", ["read", "stocked"])
-def test_recommended_user_legacy_targets_forbidden(store: MetadataStore, to_state: str) -> None:
+def test_recommended_user_legacy_targets_forbidden(
+    components: Components, store: MetadataStore, to_state: str
+) -> None:
     aid = _seed(store, "recommended")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, to_state, "user")  # type: ignore[arg-type]
+        transition(components, aid, to_state, "user")  # type: ignore[arg-type]
 
 
-def test_stocked_to_archived_forbidden(store: MetadataStore) -> None:
-    # Seed a retired status directly — SQLite has no Python-level Literal
-    # check, so a leftover `stocked` row from a pre-refactor DB is physically
-    # representable. The transition lookup must still reject `stocked →
-    # archived`, which was the consumer-driven edge under the old contract.
+def test_stocked_to_archived_forbidden(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "stocked")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "archived", "consumer")  # type: ignore[arg-type]
+        transition(components, aid, "archived", "consumer")  # type: ignore[arg-type]
 
 
-def test_consumer_actor_rejected(store: MetadataStore) -> None:
+def test_consumer_actor_rejected(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "recommended")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "interested", "consumer")  # type: ignore[arg-type]
+        transition(components, aid, "interested", "consumer")  # type: ignore[arg-type]
 
 
-def test_user_actor_rejected_on_recommender_edges(store: MetadataStore) -> None:
+def test_user_actor_rejected_on_recommender_edges(
+    components: Components, store: MetadataStore
+) -> None:
     aid = _seed(store, "pending")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "recommended", "user")
+        transition(components, aid, "recommended", "user")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "rejected", "user")
-    # Rejected transitions must not append history.
+        transition(components, aid, "rejected", "user")
     assert store.get_history(aid) == []
 
 
-def test_recommender_actor_rejected_on_user_edges(store: MetadataStore) -> None:
+def test_recommender_actor_rejected_on_user_edges(
+    components: Components, store: MetadataStore
+) -> None:
     aid = _seed(store, "recommended")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "interested", "recommender")
+        transition(components, aid, "interested", "recommender")
     with pytest.raises(IllegalTransitionError):
-        transition(store, aid, "rejected", "recommender")
+        transition(components, aid, "rejected", "recommender")
 
 
-def test_missing_article(store: MetadataStore) -> None:
+def test_missing_article(components: Components) -> None:
     with pytest.raises(ArticleNotFoundError):
-        transition(store, "z" * 32, "recommended", "recommender")
+        transition(components, "z" * 32, "recommended", "recommender")
+
+
+# --- PAT-702: centroid cache invalidation on `interested` transitions ---
+
+
+def test_recommended_to_interested_invalidates_centroid(components: Components) -> None:
+    """Behavioral assertion: after the transition, get_centroid recomputes."""
+    aid = _seed(components.meta, "recommended")
+    calls = {"n": 0}
+    import loose_feeds.domain.prefilter as pre_mod
+
+    real = pre_mod._compute_centroid
+
+    def counting(c: Components) -> list[float] | None:
+        calls["n"] += 1
+        return real(c)
+
+    pre_mod._compute_centroid = counting  # type: ignore[attr-defined]
+    try:
+        # Populate cache (empty interested history -> None, but the call counts).
+        components.get_centroid()
+        assert calls["n"] == 1
+        components.get_centroid()
+        assert calls["n"] == 1  # cached
+
+        transition(components, aid, "interested", "user")
+
+        components.get_centroid()
+        assert calls["n"] == 2  # recomputed after invalidation
+    finally:
+        pre_mod._compute_centroid = real  # type: ignore[attr-defined]
+
+
+def test_non_interested_transitions_do_not_invalidate_centroid(
+    components: Components,
+) -> None:
+    """Negative case: pending → recommended and recommended → rejected must NOT
+    invalidate the centroid cache. Without this assertion, an always-invalidate
+    regression would pass the happy-path test silently."""
+    aid_p = _seed(components.meta, "pending", aid="b" * 32)
+    aid_r = _seed(components.meta, "recommended", aid="c" * 32)
+
+    calls = {"n": 0}
+    import loose_feeds.domain.prefilter as pre_mod
+
+    real = pre_mod._compute_centroid
+
+    def counting(c: Components) -> list[float] | None:
+        calls["n"] += 1
+        return real(c)
+
+    pre_mod._compute_centroid = counting  # type: ignore[attr-defined]
+    try:
+        components.get_centroid()
+        assert calls["n"] == 1
+
+        transition(components, aid_p, "recommended", "recommender")
+        transition(components, aid_r, "rejected", "user")
+
+        components.get_centroid()
+        assert calls["n"] == 1  # still cached — neither edge touched `interested`
+    finally:
+        pre_mod._compute_centroid = real  # type: ignore[attr-defined]

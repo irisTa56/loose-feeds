@@ -49,7 +49,7 @@ def record_interest(
     article_id: str,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict[str, str]:
-    apply_transition(state.components.meta, article_id, "interested", "user")
+    apply_transition(state.components, article_id, "interested", "user")
     return {"id": article_id, "to": "interested"}
 
 
@@ -58,5 +58,5 @@ def record_rejection(
     article_id: str,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict[str, str]:
-    apply_transition(state.components.meta, article_id, "rejected", "user")
+    apply_transition(state.components, article_id, "rejected", "user")
     return {"id": article_id, "to": "rejected"}

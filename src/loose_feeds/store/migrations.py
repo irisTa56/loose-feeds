@@ -184,6 +184,33 @@ def _apply_v2_sqlite(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {decl}")
 
 
+# --- v3: anchors table for the anchor-floor mechanism ---
+
+
+_V3_SQLITE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS anchors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL UNIQUE,
+        embedding BLOB NOT NULL,
+        embedding_dim INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_anchors_created_at ON anchors(created_at)",
+)
+
+
+def _apply_v3_sqlite(conn: sqlite3.Connection) -> None:
+    """Create the v3 `anchors` table. DO NOT EDIT after landing.
+
+    Idempotent via `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT
+    EXISTS` per the runner contract.
+    """
+    for stmt in _V3_SQLITE_STATEMENTS:
+        conn.execute(stmt)
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -207,6 +234,12 @@ MIGRATIONS: list[Migration] = [
         version=2,
         description="extend feeds with health columns",
         apply_sqlite=_apply_v2_sqlite,
+        apply_lance=None,
+    ),
+    Migration(
+        version=3,
+        description="add anchors table",
+        apply_sqlite=_apply_v3_sqlite,
         apply_lance=None,
     ),
 ]

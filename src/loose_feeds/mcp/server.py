@@ -8,6 +8,7 @@ from fastmcp import FastMCP
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
+from loose_feeds.domain.prefilter import prefilter_vector_topk
 from loose_feeds.domain.search import search_articles
 from loose_feeds.domain.state_machine import (
     ArticleNotFoundError,
@@ -24,7 +25,8 @@ from loose_feeds.store.vector import LanceVectorStore
 
 logger = logging.getLogger(__name__)
 
-PrefilterStrategy = Literal["none"]
+PrefilterStrategy = Literal["none", "vector_topk", "hybrid"]
+StrategyApplied = Literal["none", "vector_topk_centroid", "vector_topk_fallback_history"]
 
 
 def _article_summary(article: Article) -> dict[str, Any]:
@@ -55,15 +57,31 @@ def list_pending_articles_impl(
     since: int | None = None,
     prefilter_strategy: PrefilterStrategy = "none",
 ) -> dict[str, Any]:
-    # Phase 1 ships only the no-op prefilter. Keep a runtime guard alongside
-    # the Literal annotation so out-of-band MCP clients that bypass schema
-    # validation cannot silently get the wrong behavior.
-    if prefilter_strategy != "none":
-        raise ValueError(f"prefilter_strategy={prefilter_strategy!r} is not supported in Phase 1")
-    rows = components.meta.list_by_status("pending", limit=limit, since=since)
+    """Dispatch to the configured prefilter strategy.
+
+    `strategy_applied` in the response indicates which path actually produced
+    the items — distinct from the requested strategy when `vector_topk` falls
+    back to the unfiltered pending list because `interested` history is below
+    HISTORY_THRESHOLD (REQ-703 / REQ-709). The recommender uses this to
+    detect an unbounded response and adjust prompt budget.
+    """
+    strategy_applied: StrategyApplied
+    if prefilter_strategy == "none":
+        rows = components.meta.list_by_status("pending", limit=limit, since=since)
+        strategy_applied = "none"
+    elif prefilter_strategy == "vector_topk":
+        rows, strategy_applied = prefilter_vector_topk(components, limit=limit, since=since)
+    elif prefilter_strategy == "hybrid":
+        # Phase 2 ships the negative centroid + time decay. Until then the
+        # runtime guard rejects the literal so out-of-band clients can't
+        # silently get the wrong behavior.
+        raise ValueError("prefilter_strategy='hybrid' is not supported until Phase 2")
+    else:  # pragma: no cover — Literal narrows this away at the schema layer
+        raise ValueError(f"unknown prefilter_strategy={prefilter_strategy!r}")
     return {
         "items": [_article_summary(a) for a in rows],
         "current_recommended_count": components.meta.count_by_status("recommended"),
+        "strategy_applied": strategy_applied,
     }
 
 
@@ -103,7 +121,7 @@ def mark_recommended_impl(
     validate_article_id(id)
     try:
         transition(
-            components.meta,
+            components,
             id,
             "recommended",
             "recommender",
@@ -120,7 +138,7 @@ def mark_recommended_impl(
 def mark_rejected_impl(components: Components, id: str, reason: str) -> dict[str, str]:
     validate_article_id(id)
     try:
-        transition(components.meta, id, "rejected", "recommender", reason=reason)
+        transition(components, id, "rejected", "recommender", reason=reason)
     except ArticleNotFoundError as exc:
         raise ValueError(f"article {id!r} not found") from exc
     except (IllegalTransitionError, StaleStateError) as exc:
@@ -228,6 +246,10 @@ def main() -> None:
         http_client=http_client,
         sites_toml_path=settings.resolved_sites_toml_path,
     )
+    # RISK-702: validate persisted anchors against the live embedder dim at
+    # startup so a mismatch aborts the process here, not on the first
+    # `vector_topk` MCP call. Mirrors the same check in `api/app.py`'s lifespan.
+    components.get_anchors()
     server = build_mcp_server(components)
     try:
         server.run(transport="stdio")

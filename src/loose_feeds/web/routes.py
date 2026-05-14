@@ -66,7 +66,7 @@ def ui_action(
     target = ACTIONS.get(action)
     if target is None:
         raise HTTPException(status_code=404, detail=f"unknown action {action!r}")
-    apply_transition(state.components.meta, article_id, target, "user")
+    apply_transition(state.components, article_id, target, "user")
     # HTMX hx-swap="outerHTML" replaces the card with this empty body.
     return Response(status_code=200, content="")
 

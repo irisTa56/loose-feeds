@@ -1,6 +1,6 @@
 from typing import Literal
 
-from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.domain.components import Components
 
 Status = Literal["pending", "recommended", "rejected", "interested"]
 Actor = Literal["recommender", "user"]
@@ -26,7 +26,7 @@ class ArticleNotFoundError(Exception):
 
 
 def transition(
-    store: MetadataStore,
+    components: Components,
     article_id: str,
     to_state: Status,
     actor: Actor,
@@ -34,6 +34,14 @@ def transition(
     summary: str | None = None,
     reason: str | None = None,
 ) -> None:
+    """Single state-machine entry point (PAT-001).
+
+    Takes `Components` (not just `MetadataStore`) because the transition is
+    the right place to invalidate the centroid cache when `interested`
+    membership changes (PAT-702). Routing the call through `Components` keeps
+    the invalidation reachable without a hidden global.
+    """
+    store = components.meta
     article = store.get_article(article_id)
     if article is None:
         raise ArticleNotFoundError(article_id)
@@ -42,11 +50,18 @@ def transition(
     if expected_actor is None or expected_actor != actor:
         raise IllegalTransitionError(article.status, to_state, actor)
 
+    from_status = article.status
     store.transition_status(
         article_id,
-        article.status,
+        from_status,
         to_state,
         actor,
         summary=summary,
         reason=reason,
     )
+    # PAT-702: any transition that adds to or removes from the `interested`
+    # cohort must invalidate the cached centroid. The "remove" arm has no
+    # live edge today (PRD §5.3) but the guard belongs in the invalidation
+    # logic, not in an assumption about which edges exist.
+    if to_state == "interested" or from_status == "interested":
+        components.invalidate_centroid_cache()

@@ -115,8 +115,10 @@ class MetadataStore:
     def __init__(self, path: str | Path) -> None:
         self._path = str(path)
         # check_same_thread=False: a single store instance is shared between the
-        # APScheduler ingest thread and FastAPI request handlers. Callers must
-        # serialize writes externally; SQLite itself uses a per-connection lock.
+        # APScheduler ingest thread and FastAPI request handlers. Writes serialize
+        # through SQLite's per-connection lock — do not construct a second
+        # MetadataStore pointing at the same DB, since two connections would
+        # contend for the file-level lock instead.
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")

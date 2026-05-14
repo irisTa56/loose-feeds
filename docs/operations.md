@@ -14,9 +14,9 @@ Default `data_dir` is `~/Library/Application Support/loose-feeds`, override with
 | `<data_dir>/loose-feeds.db` | SQLite metadata: articles, history, feed ETag / Last-Modified state. |
 | `<data_dir>/vectors.lance` | LanceDB directory holding embedding vectors. |
 
-Both stores are created on first launch via idempotent `CREATE TABLE IF NOT EXISTS` (TASK-012).
+Both stores are created on first launch via [`src/loose_feeds/store/migrations.py`](../src/loose_feeds/store/migrations.py), which is also the authoritative location for forward-only schema changes (see [`plan/feature-schema-migration-infra-1.md`](../plan/feature-schema-migration-infra-1.md)).
 
-Versioned migrations are deferred to RISK-007 — until that lands, the rebuild procedure below is the supported way to evolve the schema.
+The rebuild procedure below remains the recovery path for irrecoverable corruption or LanceDB schema changes that cannot be expressed as a SQLite migration; it is no longer how routine schema evolution is performed.
 
 ## Logs
 
@@ -67,7 +67,7 @@ The endpoint returns `{"started": true}` immediately and runs the job in the bac
 
 ## Rebuild procedure
 
-When the SQLite or LanceDB schema changes incompatibly (RISK-002, RISK-007), the safest path in Phase 1 is to rebuild from scratch:
+When a LanceDB schema change cannot be migrated in place, or one of the stores is corrupted past the point where the application can boot, rebuild from scratch:
 
 ```sh
 LABEL="${LOOSE_FEEDS_LABEL:-local.loose-feeds}"
@@ -83,7 +83,7 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$LABEL.plist"
 
 The next scheduled (or manually triggered) ingest repopulates both stores.
 
-History is lost — accept this until the versioned migration story lands.
+History is lost — only run this when the in-place migration path is not viable.
 
 ## Reinstalling / removing the launchd agent
 

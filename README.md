@@ -9,7 +9,7 @@ Personal recommendation layer for RSS / scraped articles. Loose Feeds:
 
 Downstream readers and agents subscribe to recommended articles via the HTTP / MCP surfaces and own their own read / saved state — Loose Feeds is not a reading queue.
 
-The authoritative spec is [`docs/prd.md`](docs/prd.md); [`plan/feature-mvp-1.md`](plan/feature-mvp-1.md) records the original MVP plan and [`plan/refactor-recommendation-only-1.md`](plan/refactor-recommendation-only-1.md) records the refactor that narrowed the scope to recommendation-only.
+The authoritative spec is [`docs/prd.md`](docs/prd.md); feature- and refactor-specific design notes live under [`plan/`](plan/).
 
 ## Setup
 
@@ -81,18 +81,19 @@ A missing or malformed `sites.toml` is logged as a warning and the server keeps 
 
 - Open <http://127.0.0.1:8765/sites> for an HTMX page that auto-discovers RSS / Atom feeds from a pasted site URL and persists the selected candidate.
 - `GET /api/sites` / `POST /api/sites` / `DELETE /api/sites/{id}` for HTTP clients, plus `POST /api/sites/discover` for feed discovery.
-- MCP tools `discover_site`, `add_site`, `list_sites`, `delete_site` for agent-driven flows.
+
+Site management is intentionally HTTP-only — registering a site is a one-off human activity, not part of the MCP tool surface.
 
 Write semantics (NFR-002):
 
 - Writes are atomic — temp file plus `os.replace`.
-- `add_site` appends a new `[[site]]` block as raw bytes, so human-edited comments and ordering survive.
-- `delete_site` re-serializes the remaining entries via `tomllib`, which may drop comments adjacent to the removed block.
+- `POST /api/sites` appends a new `[[site]]` block as raw bytes, so human-edited comments and ordering in `sites.toml` survive.
+- `DELETE /api/sites/{id}` re-serializes the remaining entries via `tomllib`, which may drop comments adjacent to the removed block.
 
 The scheduler reloads `sites.toml` on every tick, so a newly added site is picked up by the next ingest pass without restarting the server.
 
 The HTMX UI is unauthenticated and assumes the 127.0.0.1 / Tailscale deployment model (NFR-005).
-If you reverse-proxy the port to a wider network, put auth in front of it — otherwise `add_site` / `delete_site` are reachable without credentials.
+If you reverse-proxy the port to a wider network, put auth in front of it — otherwise `POST /api/sites` and `DELETE /api/sites/{id}` are reachable without credentials.
 
 ## launchd (resident background service)
 
@@ -115,7 +116,7 @@ For data layout, log paths, and recovery procedures see [`docs/operations.md`](d
 
 ## Resetting local state
 
-The recommendation-only refactor narrowed the state machine to `pending → {recommended, rejected, interested}` and removed `stocked` / `read` / `archived`.
+The recommendation-only refactor narrowed the state machine — `pending → recommended | rejected` by the recommender, then `recommended → interested | rejected` by the user — and removed the older `stocked` / `read` / `archived` states.
 There is no migration script: operators of pre-refactor deployments must wipe the local SQLite database and LanceDB directory before the first run on the new code (NFR-001 in [`plan/refactor-recommendation-only-1.md`](plan/refactor-recommendation-only-1.md)).
 
 ```sh

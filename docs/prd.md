@@ -126,7 +126,7 @@ User-driven UI transitions go through the HTTP API in §5.5; MCP exposes the rec
 | `search_articles(query, status_filter)`                       | Semantic search across all articles.                             |
 | `submit_url(url, source_hint)`                                | Add a URL as `pending` for the next recommender pass.            |
 
-Site management (`discover_site` / `add_site` / `list_sites` / `delete_site`) and anchor management (`/api/anchors`, see §5.5) are HTTP-only — both are one-off human curation activities, not part of the recommender's tool surface.
+Site management (`/api/sites/*`, see §5.5) and anchor management (`/api/anchors`, see §5.5) are HTTP-only — both are one-off human curation activities, not part of the recommender's tool surface.
 
 State transitions are explicit per-tool (no generic `set_status`).
 No score parameter — recommend / reject is binary, since absolute scores drift across models.

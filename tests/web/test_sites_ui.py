@@ -17,7 +17,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from loose_feeds.api.app import AppState, create_app
+from loose_feeds.api.app import create_app
+from loose_feeds.api.state import AppState
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.store.migrations import run_migrations

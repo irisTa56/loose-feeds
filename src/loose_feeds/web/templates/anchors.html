@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>loose-feeds — anchors</title>
+  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+    nav { margin-bottom: 1.5rem; }
+    nav a { color: #0366d6; text-decoration: none; margin-right: 1rem; }
+    h1 { margin-top: 0; }
+    h2 { font-size: 1.1rem; margin-top: 2rem; }
+    form.row { display: flex; gap: .5rem; align-items: center; }
+    form.row input[type="text"] { flex: 1; padding: .4rem; }
+    label { display: block; font-size: .9rem; color: #444; margin-bottom: .3rem; }
+    button { padding: .4rem .8rem; cursor: pointer; }
+    .anchor-row { border: 1px solid #ddd; border-radius: 8px; padding: .8rem; margin-bottom: .6rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+    .anchor-meta { flex: 1; min-width: 0; }
+    .anchor-text { font-weight: 500; word-break: break-word; }
+    .anchor-meta .meta { font-size: .85rem; color: #666; margin-top: .2rem; }
+    .empty { color: #888; text-align: center; padding: 1.5rem 0; }
+    .hint { font-size: .9rem; color: #555; margin: .5rem 0 1rem; }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">← Recommended</a>
+    <a href="/sites">Sites</a>
+    <a href="/failures">Failures</a>
+  </nav>
+  <h1>Anchors</h1>
+  <p class="hint">
+    Free-text topics the recommender must not miss. Each pending article whose
+    cosine similarity to any anchor exceeds the floor threshold is force-inserted
+    into the recommender's input regardless of centroid rank.
+  </p>
+
+  <h2>Add anchor</h2>
+  <form class="row"
+        hx-post="/ui/anchors"
+        hx-target="#anchors-section"
+        hx-swap="outerHTML"
+        hx-on::after-request="if (event.detail.successful) this.reset()">
+    <label for="anchor-text-input" class="visually-hidden" hidden>Anchor text</label>
+    <input id="anchor-text-input" type="text" name="text" required
+           aria-label="Anchor text"
+           placeholder="e.g. Kubernetes security advisories">
+    <button type="submit">Add</button>
+  </form>
+
+  {% include "_anchors_section.html" %}
+</body>
+</html>

@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from loose_feeds.api.app import AppState, get_state
+from loose_feeds.api.state import AppState, get_state
 from loose_feeds.api.transitions import apply_transition
 from loose_feeds.domain.state_machine import Status
 

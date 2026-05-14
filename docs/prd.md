@@ -118,7 +118,7 @@ User-driven UI transitions go through the HTTP API in §5.5; MCP exposes the rec
 
 | tool                                                          | purpose                                                          |
 |---------------------------------------------------------------|------------------------------------------------------------------|
-| `list_pending_articles(limit, since, prefilter_strategy)`     | Read pending pool (`"none"` / `"vector_topk"` / `"hybrid"`); response also carries `current_recommended_count` so the recommender can tighten its threshold when the user's backlog is large. |
+| `list_pending_articles(limit, since, prefilter_strategy)`     | Read pending pool (`"none"` / `"vector_topk"` / `"hybrid"`). The response carries `current_recommended_count` so the recommender can tighten its threshold when the user's backlog is large, and `strategy_applied ∈ {"none", "vector_topk_centroid", "vector_topk_fallback_history"}` so it can detect a centroid-history fallback and adjust its prompt budget accordingly. |
 | `get_article_content(id)`                                     | Fetch article body.                                              |
 | `get_user_history(status, limit)`                             | Past user actions for in-prompt context.                         |
 | `mark_recommended(id, summary, reason)`                       | `pending → recommended`; persists summary and reason.            |

@@ -13,7 +13,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, HttpUrl
 
-from loose_feeds.api.app import AppState, get_state
+from loose_feeds.api.state import AppState, get_state
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.discover import (
     DiscoveryError,

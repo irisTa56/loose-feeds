@@ -1,0 +1,11 @@
+<div class="anchor-row" id="anchor-{{ a.id }}">
+  <div class="anchor-meta">
+    <div class="anchor-text">{{ a.text }}</div>
+    <div class="meta">added {{ created_at_human }}</div>
+  </div>
+  <button hx-delete="/ui/anchors/{{ a.id }}"
+          hx-target="#anchors-section"
+          hx-swap="outerHTML"
+          hx-confirm="Delete anchor {{ a.text }}?"
+          aria-label="Delete anchor {{ a.text }}">Delete</button>
+</div>

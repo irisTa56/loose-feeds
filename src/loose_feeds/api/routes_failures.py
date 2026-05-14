@@ -10,7 +10,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from loose_feeds.api.app import AppState, get_state
+from loose_feeds.api.state import AppState, get_state
 from loose_feeds.domain.failures import (
     exclude_url,
     list_exclusion_records,

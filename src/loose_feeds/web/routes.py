@@ -7,9 +7,16 @@ from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
-from loose_feeds.api.app import AppState, get_state
 from loose_feeds.api.sites import NEEDS_JS_MESSAGE, map_site_error
+from loose_feeds.api.state import AppState, get_state
 from loose_feeds.api.transitions import apply_transition
+from loose_feeds.domain.anchors import (
+    AnchorExistsError,
+    AnchorNotFoundError,
+    AnchorTextEmptyError,
+    create_anchor,
+    delete_anchor,
+)
 from loose_feeds.domain.discover import DiscoveryError, DiscoveryRejection, discover_site
 from loose_feeds.domain.failures import (
     exclude_url,
@@ -28,6 +35,7 @@ from loose_feeds.domain.sites import (
     list_sites,
 )
 from loose_feeds.domain.state_machine import Status
+from loose_feeds.store.sqlite import Anchor
 
 # Resolved relative to this module so the path stays correct under both
 # editable installs and wheel installs (templates ship as package data).
@@ -258,6 +266,79 @@ def ui_sites_add(
         {"s": site, "health": health},
         status_code=201,
     )
+
+
+def _anchor_entry(a: Anchor) -> dict[str, object]:
+    return {
+        "anchor": a,
+        "created_at_human": time.strftime("%Y-%m-%d %H:%M", time.localtime(a.created_at)),
+    }
+
+
+def _render_anchors_section(
+    request: Request,
+    state: AppState,
+    *,
+    status_code: int = 200,
+) -> HTMLResponse:
+    """Render the `#anchors-section` fragment shared by GET / POST / DELETE.
+
+    Re-rendering the whole section (rather than appending the new row or
+    deleting just the row) keeps the empty-state marker in sync with the
+    row count automatically — adding the first anchor removes "No anchors
+    yet." and deleting the last anchor restores it, without any
+    out-of-band swap juggling. Anchor counts are bounded to dozens
+    (ASSUMPTION-702), so the extra `list_anchors()` per mutation is
+    negligible.
+    """
+    anchors = state.components.meta.list_anchors()
+    return templates.TemplateResponse(
+        request,
+        "_anchors_section.html",
+        {"anchors": [_anchor_entry(a) for a in anchors]},
+        status_code=status_code,
+    )
+
+
+@router.get("/anchors", response_class=HTMLResponse)
+def anchors_page(
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    anchors = state.components.meta.list_anchors()
+    return templates.TemplateResponse(
+        request,
+        "anchors.html",
+        {"anchors": [_anchor_entry(a) for a in anchors]},
+    )
+
+
+@router.post("/ui/anchors", response_class=HTMLResponse)
+def ui_anchors_add(
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+    text: Annotated[str, Form()],
+) -> HTMLResponse:
+    try:
+        create_anchor(state.components, text)
+    except AnchorTextEmptyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AnchorExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _render_anchors_section(request, state, status_code=201)
+
+
+@router.delete("/ui/anchors/{anchor_id}", response_class=HTMLResponse)
+def ui_anchors_delete(
+    anchor_id: int,
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    try:
+        delete_anchor(state.components, anchor_id)
+    except AnchorNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _render_anchors_section(request, state)
 
 
 @router.post("/ui/sites/{site_id}/delete")

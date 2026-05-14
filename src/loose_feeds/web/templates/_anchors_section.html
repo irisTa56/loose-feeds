@@ -1,0 +1,14 @@
+<div id="anchors-section">
+  <h2>Registered ({{ anchors|length }})</h2>
+  {% if anchors %}
+    <div class="anchors-list">
+      {% for entry in anchors %}
+        {% set a = entry.anchor %}
+        {% set created_at_human = entry.created_at_human %}
+        {% include "_anchor_row.html" %}
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty">No anchors yet.</div>
+  {% endif %}
+</div>

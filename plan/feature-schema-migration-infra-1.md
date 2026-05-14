@@ -128,7 +128,18 @@ The baseline schema (version `1`) is the current state on `main`: all tables def
 - **ASSUMPTION-501**: The sole active contributor (`irisTa56`, per `git log`) has a `data_dir` at the post-content-migration, post-`failed_entries` state. Verified informally; if anyone else has a stale `data_dir` from before that, they wipe once as the cutover. This is presented as a single-contributor observation, not a discovered fact about the broader project.
 - **ASSUMPTION-502**: The migration cadence stays low (a handful per year). If it grows substantially, the registry-as-list pattern may need restructuring (e.g., one file per migration); revisit then.
 
-## 8. Related Specifications / Further Reading
+## 8. Deviations during implementation
+
+The implementation diverged from several requirements in §1 after the implementer and owner reviewed the design together. The plan text above is preserved as the original record; what actually shipped follows.
+
+- **PAT-501 superseded.** Stores no longer call `run_migrations` from their constructors. Callers (`api/app.py`, `mcp/server.py`, test fixtures) invoke `run_migrations(data_dir, *, dim=...)` explicitly before constructing any store. `MetadataStore` and `LanceVectorStore` assume the DB is already migrated and fail loudly otherwise. The trigger was that `apply_lance` needs the embedder `dim`, which `MetadataStore` does not own — wiring the runner into `MetadataStore.__init__` required forcing it to know `dim`, which is a coupling we did not want.
+- **REQ-511 / ALT-506 / ALT-507 overturned.** The SCHEMA-as-current convention (a `SCHEMA` constant in `sqlite.py` describing the latest table shape, with migrations as deltas) was replaced with the standard stack-migrations pattern (Rails / Alembic / Django style): the `MIGRATIONS` registry is the sole source of truth, `MIGRATIONS[0].apply_sqlite` creates the v1 baseline tables, and applying all migrations in order IS the latest schema. The `SCHEMA` constant in `sqlite.py` was deleted. The reader-friendliness concern that ALT-506 cited (wanting "the latest shape in one place") is addressed in mainstream migration tooling by generated dumps or ORM models, not by a hand-maintained parallel constant.
+- **TEST-507 / TASK-513 removed.** The divergence test had no failure mode to detect in the stack model — with a single source of truth there is nothing to drift from. The `executescript(SCHEMA)` vs walk-from-v0 comparison the test was meant to perform no longer makes sense.
+- **REQ-510 strengthened for SQLite.** The runner now re-reads `user_version` inside the `BEGIN IMMEDIATE` transaction and skips the migration if a concurrent peer has already applied it. This closes the cross-process race that the original `BEGIN IMMEDIATE` alone did not actually close (the loser's `pending` list would otherwise re-apply landed migrations with stale data).
+- **`apply_lance` signature extended.** The callback is now `Callable[[lancedb.DBConnection, int], None] | None`; the second argument is the embedder `dim`, supplied by `run_migrations`. Without this, `v1.apply_lance` could not construct the baseline LanceDB table whose `vector` field embeds `dim` in its type.
+- **Test fixtures renamed.** `tmp_path / "meta.db"` and `tmp_path / "lance"` were renamed across the suite to the canonical `loose-feeds.db` / `vectors.lance` (also exposed as `SQLITE_FILENAME` / `LANCE_DIRNAME` constants), and a `migrated_data_dir` fixture was added. Tests that previously called store constructors directly now invoke `run_migrations` first. This brings the test environment in line with production layout so the migration framework is exercised by every test that touches a store, not only by `test_migrations.py`.
+
+## 9. Related Specifications / Further Reading
 
 - [docs/prd.md §8 — Pre-operation hardening](../docs/prd.md#8-phasing)
 - [SQLite `PRAGMA user_version`](https://sqlite.org/pragma.html#pragma_user_version)

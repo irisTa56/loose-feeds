@@ -1,0 +1,289 @@
+"""Stack-style schema migrations for the SQLite + LanceDB pair.
+
+Each `Migration` is a delta from the previous version. `MIGRATIONS[0]` is
+the baseline (empty -> v1) and contains the full v1 DDL inline. Subsequent
+entries are ALTERs / add_columns / etc. The cumulative result of applying
+all migrations IS the latest schema — there is no parallel SCHEMA constant
+that needs to stay in sync.
+
+This is a deliberate deviation from the original plan (`REQ-511 /
+PAT-501 / ALT-506 / ALT-507` in [`plan/feature-schema-migration-infra-1.md`](../../../plan/feature-schema-migration-infra-1.md));
+see that plan's `## 8. Deviations` for the rationale.
+
+## Authoring a new migration
+
+1. Append a `Migration(version=N, ...)` entry to `MIGRATIONS`. Versions
+   must form a gapless 1..N sequence.
+2. Once landed on `main`, the entry's callbacks MUST NOT be edited — they
+   are the historical record of that version.
+3. Both callbacks MUST be idempotent. `apply_lance` MUST be (REQ-510),
+   because LanceDB has no transaction primitive and a crash between
+   `apply_lance` and the SQLite commit leaves Lance at the post-migration
+   shape with no rollback; the retry re-runs the same callback.
+   `apply_sqlite` SHOULD be — although the SQLite transaction rolls back
+   on failure, cross-process race losers may re-enter with a stale
+   `pending` list. The runner re-reads `user_version` inside
+   `BEGIN IMMEDIATE` and skips the apply_sqlite if a peer already
+   committed it, but defensive idempotency (`CREATE TABLE IF NOT EXISTS`,
+   `PRAGMA table_info` guards, etc.) belt-and-suspenders this.
+4. `apply_lance` receives the embedder vector dimension as its second
+   argument. Callbacks that don't need it ignore the parameter.
+
+## Runner contract
+
+- `run_migrations(data_dir, *, dim)` MUST be called explicitly at process
+  startup before any store is constructed. Stores assume a migrated DB
+  and do not bootstrap schema themselves.
+- `PRAGMA user_version` is the shared counter for both stores.
+- One audit-trail WARNING line fires per call with pending work; the
+  runner does not pause. Backup is operator discipline applied
+  *before* pulling a change that bumps `BASELINE_VERSION`, not an
+  in-flight prompt.
+- Migration failure raises `RuntimeError`. The SQLite transaction rolls
+  back so `user_version` is unchanged. LanceDB state may be partial; the
+  next call re-applies (idempotent).
+- Cross-process race (e.g., test runner + a stray daemon): `BEGIN
+  IMMEDIATE` serializes the txn, and the re-read of `user_version`
+  inside the txn makes the loser a no-op rather than a duplicate apply
+  with stale `pending`.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import lancedb
+import pyarrow as pa
+
+SQLITE_FILENAME = "loose-feeds.db"
+LANCE_DIRNAME = "vectors.lance"
+LANCE_TABLE = "articles"
+
+logger = logging.getLogger(__name__)
+
+
+# --- v1 baseline ---
+
+
+# Each entry is one SQL statement (no trailing `;`). Statements are run via
+# `conn.execute` individually rather than via `conn.executescript`, because
+# `executescript` auto-commits any open transaction (the runner's
+# `BEGIN IMMEDIATE`) and would break the runner's rollback semantics.
+# Representing as a tuple instead of a `;`-joined string keeps the splitter
+# out of the picture, so future contributors cannot accidentally write a
+# statement containing an embedded `;` (in a trigger body, DEFAULT, CHECK,
+# etc.) and get silently chopped.
+_V1_SQLITE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS articles (
+        id TEXT PRIMARY KEY,
+        canonical_url TEXT UNIQUE NOT NULL,
+        source_id TEXT,
+        title TEXT,
+        fetched_at INTEGER,
+        status TEXT NOT NULL,
+        summary TEXT,
+        reason TEXT,
+        published_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        article_id TEXT NOT NULL,
+        from_status TEXT,
+        to_status TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS feeds (
+        site_id TEXT PRIMARY KEY,
+        etag TEXT,
+        last_modified TEXT,
+        last_fetched_at INTEGER
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS failed_entries (
+        canonical_url TEXT PRIMARY KEY,
+        last_failed_at INTEGER NOT NULL,
+        failure_count INTEGER NOT NULL,
+        last_error TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS excluded_urls (
+        canonical_url TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        excluded_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status)",
+    "CREATE INDEX IF NOT EXISTS idx_articles_created_at ON articles(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_history_article ON history(article_id)",
+    "CREATE INDEX IF NOT EXISTS idx_failed_entries_last_failed_at ON failed_entries(last_failed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_excluded_urls_excluded_at ON excluded_urls(excluded_at)",
+)
+
+
+def _apply_v1_sqlite(conn: sqlite3.Connection) -> None:
+    """Create the v1 baseline SQLite tables. DO NOT EDIT after landing."""
+    for stmt in _V1_SQLITE_STATEMENTS:
+        conn.execute(stmt)
+
+
+def _apply_v1_lance(db: lancedb.DBConnection, dim: int) -> None:
+    """Create the v1 baseline LanceDB `articles` table. DO NOT EDIT after landing.
+
+    Idempotent: a table that already exists is left untouched (REQ-510).
+    """
+    if LANCE_TABLE in list(db.list_tables().tables):
+        return
+    db.create_table(
+        LANCE_TABLE,
+        schema=pa.schema(
+            [
+                pa.field("id", pa.string()),
+                pa.field("vector", pa.list_(pa.float32(), dim)),
+                pa.field("fetched_at", pa.int64()),
+                pa.field("content", pa.string()),
+            ]
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    description: str
+    apply_sqlite: Callable[[sqlite3.Connection], None] | None
+    # `dim` is the embedder vector dimension. Callbacks that don't need it
+    # (most ALTER-style migrations) ignore the argument.
+    apply_lance: Callable[[lancedb.DBConnection, int], None] | None
+
+
+# Registry. Append new migrations as the project's schema evolves; never
+# renumber, never reorder, never edit an applied entry's callbacks.
+MIGRATIONS: list[Migration] = [
+    Migration(
+        version=1,
+        description="baseline",
+        apply_sqlite=_apply_v1_sqlite,
+        apply_lance=_apply_v1_lance,
+    ),
+]
+
+
+def _validate_registry(migrations: list[Migration]) -> None:
+    """Assert the registry is a gapless 1..N sequence starting at 1.
+
+    Exposed as a module function so tests can exercise it against synthetic
+    registries. A bare import-time `assert` cannot be monkeypatched after
+    the fact.
+    """
+    versions = [m.version for m in migrations]
+    assert versions, "MIGRATIONS registry is empty"
+    assert versions[0] == 1, f"first migration must be version 1, got {versions[0]}"
+    assert versions == list(range(1, len(migrations) + 1)), (
+        f"MIGRATIONS versions must be gapless 1..N, got {versions}"
+    )
+
+
+_validate_registry(MIGRATIONS)
+
+BASELINE_VERSION: int = max(m.version for m in MIGRATIONS)
+
+
+def run_migrations(data_dir: Path, *, dim: int) -> list[int]:
+    """Apply any pending migrations under `data_dir`. Returns the versions applied.
+
+    Idempotent: a fully-migrated `data_dir` returns `[]` and emits no log
+    output. One audit-trail WARNING line fires per call that has pending
+    work (backup is operator discipline, applied before pulling — the
+    runner does not pause).
+
+    `dim` is the embedder vector dimension, passed to LanceDB migration
+    callbacks. Required even when SQLite is the only side with pending
+    work, because `Migration` callbacks declare their own needs.
+
+    Raises `RuntimeError` (chained) on any migration failure; the SQLite
+    transaction is rolled back so `user_version` is unchanged. The LanceDB
+    side may have partial work — REQ-510 mandates `apply_lance` callbacks
+    be idempotent so re-running the migration is safe.
+    """
+    data_dir = Path(data_dir)
+    sqlite_path = data_dir / SQLITE_FILENAME
+    lance_path = data_dir / LANCE_DIRNAME
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(str(sqlite_path))
+    try:
+        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        pending = [m for m in MIGRATIONS if m.version > current]
+        if not pending:
+            return []
+
+        # Audit-trail log only; backup guidance lives in CLAUDE.md / docs
+        # because the runner does not pause and the operator cannot act on
+        # this line in time.
+        logger.warning(
+            "applying %d migration(s) to %s",
+            len(pending),
+            data_dir,
+        )
+
+        # Open a LanceDB connection only if some pending migration touches
+        # it, so SQLite-only setups don't materialize a `vectors.lance`
+        # directory.
+        needs_lance = any(m.apply_lance is not None for m in pending)
+        lance_db = lancedb.connect(str(lance_path)) if needs_lance else None
+        applied: list[int] = []
+        for migration in pending:
+            try:
+                # REQ-506: LanceDB work runs before the SQLite commit so a
+                # LanceDB failure leaves SQLite at the prior version. The
+                # reverse window (LanceDB succeeded, SQLite failed) is
+                # closed by REQ-510 idempotency on retry.
+                if migration.apply_lance is not None:
+                    assert lance_db is not None  # by construction of needs_lance
+                    migration.apply_lance(lance_db, dim)
+
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # Re-read inside the txn to close the cross-process
+                    # race: a concurrent runner that won the lock may have
+                    # already applied this version. Without this recheck,
+                    # the loser would re-apply with a stale `pending` list.
+                    in_txn = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                    if in_txn >= migration.version:
+                        conn.execute("ROLLBACK")
+                        continue
+                    if migration.apply_sqlite is not None:
+                        migration.apply_sqlite(conn)
+                    # `PRAGMA user_version = ?` does not accept parameter
+                    # binding; the version is a trusted int from the
+                    # registry, so f-string is safe.
+                    conn.execute(f"PRAGMA user_version = {migration.version}")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            except Exception as e:
+                raise RuntimeError(
+                    f"migration {migration.version} ({migration.description}) failed: {e}"
+                ) from e
+
+            logger.info("migration %d: %s applied", migration.version, migration.description)
+            applied.append(migration.version)
+        return applied
+    finally:
+        conn.close()

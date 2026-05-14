@@ -15,6 +15,7 @@ from loose_feeds.domain.discover import (
     _unique_id,
     discover_site,
 )
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -48,8 +49,9 @@ HTML_NO_LINKS = b"<!doctype html><html><head><title>x</title></head><body>n</bod
 def _build_components(
     tmp_path: Path, handler: Callable[[httpx.Request], httpx.Response]
 ) -> Components:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return Components(
         meta=meta,

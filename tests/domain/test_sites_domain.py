@@ -23,6 +23,7 @@ from loose_feeds.domain.sites import (
     delete_site,
     list_sites,
 )
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -30,8 +31,9 @@ from tests.conftest import FakeEmbedder
 
 @pytest.fixture
 async def components(tmp_path: Path) -> AsyncIterator[Components]:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(204)))
     c = Components(
         meta=meta,
@@ -183,8 +185,9 @@ async def test_delete_is_allowed_to_drop_adjacent_comments(
 async def test_sites_config_error_when_path_unset(tmp_path: Path) -> None:
     """If a caller forgets to wire `sites_toml_path`, the site CRUD functions
     must surface a typed error rather than silently operate on a default."""
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(204)))
     try:
         c = Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http)

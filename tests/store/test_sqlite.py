@@ -4,12 +4,15 @@ from pathlib import Path
 
 import pytest
 
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore, StaleStateError
+from tests.conftest import FakeEmbedder
 
 
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[MetadataStore]:
-    s = MetadataStore(tmp_path / "meta.db")
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    s = MetadataStore(tmp_path / "loose-feeds.db")
     try:
         yield s
     finally:
@@ -107,32 +110,6 @@ def test_published_at_persisted(store: MetadataStore) -> None:
     assert got_q is not None and got_q.published_at is None
 
 
-def test_missing_published_at_column_raises(tmp_path: Path) -> None:
-    """TASK-318: opening a pre-`published_at` DB fails fast with an
-    actionable message; the project's convention is to wipe `data_dir`."""
-    p = tmp_path / "legacy.db"
-    conn = sqlite3.connect(p)
-    conn.executescript(
-        """
-        CREATE TABLE articles (
-            id TEXT PRIMARY KEY,
-            canonical_url TEXT UNIQUE NOT NULL,
-            source_id TEXT,
-            title TEXT,
-            fetched_at INTEGER,
-            status TEXT NOT NULL,
-            summary TEXT,
-            reason TEXT,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-        """
-    )
-    conn.close()
-    with pytest.raises(RuntimeError, match="published_at"):
-        MetadataStore(p)
-
-
 def test_record_and_get_failure_round_trip(store: MetadataStore) -> None:
     """TASK-406 (a): `record_failure` upserts; subsequent calls increment
     `failure_count` and refresh `last_error` / `last_failed_at`."""
@@ -174,7 +151,8 @@ def test_startup_guard_raises_on_old_sqlite(
     monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 23, 0))
     monkeypatch.setattr(sqlite3, "sqlite_version", "3.23.0")
     with pytest.raises(RuntimeError, match="3.24"):
-        MetadataStore(tmp_path / "meta.db")
+        run_migrations(tmp_path, dim=FakeEmbedder.dim)
+        MetadataStore(tmp_path / "loose-feeds.db")
 
 
 def test_record_failure_is_no_op_when_url_is_excluded(store: MetadataStore) -> None:

@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import article_id_for
 from loose_feeds.mcp.server import build_mcp_server, list_pending_articles_impl
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -31,8 +32,9 @@ def _submit_transport() -> httpx.MockTransport:
 
 @pytest.fixture
 def components(tmp_path: Path) -> Iterator[Components]:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient(transport=_submit_transport())
     try:
         yield Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client)
@@ -318,8 +320,9 @@ async def test_submit_url_propagates_submit_error(tmp_path: Path) -> None:
     def boom(_: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("nope")
 
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(boom))
     components = Components(
         meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client

@@ -1,10 +1,9 @@
 from pathlib import Path
 
-import lancedb
-import pyarrow as pa
 import pytest
 
-from loose_feeds.store.vector import TABLE_NAME, LanceVectorStore
+from loose_feeds.store.migrations import LANCE_DIRNAME, run_migrations
+from loose_feeds.store.vector import LanceVectorStore
 
 ID_A = "a" * 32
 ID_B = "b" * 32
@@ -13,7 +12,8 @@ ID_C = "c" * 32
 
 @pytest.fixture
 def store(tmp_path: Path) -> LanceVectorStore:
-    return LanceVectorStore(tmp_path / "lance", dim=4)
+    run_migrations(tmp_path, dim=4)
+    return LanceVectorStore(tmp_path / LANCE_DIRNAME, dim=4)
 
 
 def test_upsert_and_search(store: LanceVectorStore) -> None:
@@ -90,19 +90,3 @@ def test_list_ids_with_content(store: LanceVectorStore) -> None:
     got = store.list_ids_with_content([ID_A, ID_B, ID_C])
     assert got == {ID_A}
     assert store.list_ids_with_content([]) == set()
-
-
-def test_open_pre_migration_table_raises(tmp_path: Path) -> None:
-    """RISK-103: pre-migration LanceDB tables fail loudly with a wipe hint."""
-    db_path = tmp_path / "lance"
-    db = lancedb.connect(str(db_path))
-    old_schema = pa.schema(
-        [
-            pa.field("id", pa.string()),
-            pa.field("vector", pa.list_(pa.float32(), 4)),
-            pa.field("fetched_at", pa.int64()),
-        ]
-    )
-    db.create_table(TABLE_NAME, schema=old_schema)
-    with pytest.raises(RuntimeError, match="predates the content-column migration"):
-        LanceVectorStore(db_path, dim=4)

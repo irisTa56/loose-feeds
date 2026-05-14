@@ -17,6 +17,7 @@ import pytest
 
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.scheduler.runner import IngestScheduler, make_ingest_job
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -24,8 +25,9 @@ from tests.conftest import FakeEmbedder
 
 @pytest.fixture
 def stores(tmp_path: Path) -> Iterator[tuple[MetadataStore, LanceVectorStore]]:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     try:
         yield meta, vec
     finally:

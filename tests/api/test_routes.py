@@ -9,6 +9,7 @@ from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.ingest.pipeline import article_id_for
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -40,8 +41,9 @@ def app_state(tmp_path: Path) -> Iterator[AppState]:
         sites_toml_path=tmp_path / "sites.toml",
         scheduler_enabled=False,
     )
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient(transport=_submit_transport())
     components = Components(
         meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
@@ -228,8 +230,9 @@ async def test_submit_returns_502_on_submit_error(tmp_path: Path) -> None:
         sites_toml_path=tmp_path / "sites.toml",
         scheduler_enabled=False,
     )
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     failing_client = httpx.AsyncClient(transport=httpx.MockTransport(boom))
     state = AppState(
         settings=settings,

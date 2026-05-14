@@ -9,59 +9,6 @@ from typing import Any, Literal
 # store agree on the value set without relying on string conventions.
 FailureKind = Literal["extract", "empty", "embed", "insert", "vector"]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS articles (
-    id TEXT PRIMARY KEY,
-    canonical_url TEXT UNIQUE NOT NULL,
-    source_id TEXT,
-    title TEXT,
-    fetched_at INTEGER,
-    status TEXT NOT NULL,
-    summary TEXT,
-    reason TEXT,
-    published_at INTEGER,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    article_id TEXT NOT NULL,
-    from_status TEXT,
-    to_status TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS feeds (
-    site_id TEXT PRIMARY KEY,
-    etag TEXT,
-    last_modified TEXT,
-    last_fetched_at INTEGER
-);
-
-CREATE TABLE IF NOT EXISTS failed_entries (
-    canonical_url TEXT PRIMARY KEY,
-    last_failed_at INTEGER NOT NULL,
-    failure_count INTEGER NOT NULL,
-    last_error TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS excluded_urls (
-    canonical_url TEXT PRIMARY KEY,
-    reason TEXT NOT NULL,
-    excluded_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status);
-CREATE INDEX IF NOT EXISTS idx_articles_created_at ON articles(created_at);
-CREATE INDEX IF NOT EXISTS idx_history_article ON history(article_id);
-CREATE INDEX IF NOT EXISTS idx_failed_entries_last_failed_at
-    ON failed_entries(last_failed_at);
-CREATE INDEX IF NOT EXISTS idx_excluded_urls_excluded_at
-    ON excluded_urls(excluded_at);
-"""
-
 
 @dataclass(frozen=True)
 class Article:
@@ -126,6 +73,14 @@ def _row_to_article(row: sqlite3.Row) -> Article:
 
 
 class MetadataStore:
+    """Thin wrapper over the SQLite metadata DB.
+
+    The caller MUST run `loose_feeds.store.migrations.run_migrations` against
+    `path.parent` before constructing this store. The store assumes the DB
+    file is already at `BASELINE_VERSION` (or later) and does not bootstrap
+    schema itself.
+    """
+
     def __init__(self, path: str | Path) -> None:
         self._path = str(path)
         # check_same_thread=False: a single store instance is shared between the
@@ -135,16 +90,6 @@ class MetadataStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.executescript(SCHEMA)
-        # CON-305: schema migrations are not implemented; an older `articles`
-        # table that predates `published_at` is fatal. The CLAUDE.md upgrade
-        # note tells operators to wipe `data_dir` after a schema change.
-        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(articles)")}
-        if "published_at" not in cols:
-            raise RuntimeError(
-                "articles table is missing the `published_at` column; "
-                "wipe LOOSE_FEEDS_DATA_DIR and reingest (see CLAUDE.md)"
-            )
         # DEP-401: `ON CONFLICT` upsert (used by `record_failure` and
         # `upsert_feed_state`) requires SQLite 3.24+. Fail fast so a degraded
         # environment errors at startup rather than the first upsert call.

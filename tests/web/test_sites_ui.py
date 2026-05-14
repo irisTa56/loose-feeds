@@ -20,6 +20,7 @@ import pytest
 from loose_feeds.api.app import AppState, create_app
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests._site_fixtures import (
@@ -41,8 +42,9 @@ def _build_state(tmp_path: Path, handler: httpx.MockTransport | None = None) -> 
         sites_toml_path=sites_toml,
         scheduler_enabled=False,
     )
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     transport = handler or httpx.MockTransport(discovery_handler)
     http_client = httpx.AsyncClient(transport=transport)
     components = Components(

@@ -7,6 +7,7 @@ import pytest
 
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.ingest.pipeline import article_id_for, run_ingest
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -62,8 +63,9 @@ def _make_transport(
 
 @pytest.fixture
 def stores(tmp_path: Path) -> Iterator[tuple[MetadataStore, LanceVectorStore]]:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     try:
         yield meta, vec
     finally:
@@ -506,8 +508,9 @@ async def test_each_failure_site_records_expected_kind(
     transport = httpx.MockTransport(ok_handler)
     embedder: Any = FakeEmbedder()
 
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector_real = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector_real = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     vector_used: Any = vector_real
     try:
         if kind == "extract":

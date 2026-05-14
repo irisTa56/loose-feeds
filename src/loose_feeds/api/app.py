@@ -13,6 +13,7 @@ from loose_feeds.domain.components import Components
 from loose_feeds.embed.base import build_embedder
 from loose_feeds.scheduler.runner import IngestScheduler
 from loose_feeds.startup import run_startup_checks
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 
@@ -39,8 +40,10 @@ class AppState:
 
 def _build_default_components(settings: AppSettings) -> Components:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     embedder = build_embedder(settings)
+    # Stores assume migrations have already run against `data_dir`.
+    run_migrations(settings.data_dir, dim=embedder.dim)
+    meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
     http_client = httpx.AsyncClient(timeout=30.0)
     return Components(

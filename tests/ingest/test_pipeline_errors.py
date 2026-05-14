@@ -25,6 +25,7 @@ import pytest
 
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.ingest.pipeline import run_ingest
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import Article, MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -54,8 +55,9 @@ def _transport() -> httpx.MockTransport:
 
 @pytest.fixture
 def stores(tmp_path: Path) -> Iterator[tuple[MetadataStore, LanceVectorStore]]:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     try:
         yield meta, vec
     finally:
@@ -145,7 +147,8 @@ class _RaisingVectorStore:
 
 async def test_integrity_error_classifies_as_duplicate(tmp_path: Path) -> None:
     meta = _MetaFake(sqlite3.IntegrityError("UNIQUE constraint failed: articles.canonical_url"))
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     try:
         async with httpx.AsyncClient(transport=_transport()) as client:
             report = await run_ingest(meta, vec, FakeEmbedder(), [SITE], http_client=client)
@@ -161,7 +164,8 @@ async def test_integrity_error_classifies_as_duplicate(tmp_path: Path) -> None:
 async def test_other_sqlite_error_classifies_as_failed(tmp_path: Path) -> None:
     """Non-UNIQUE sqlite errors must NOT silently masquerade as duplicates."""
     meta = _MetaFake(sqlite3.OperationalError("disk I/O error"))
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     try:
         async with httpx.AsyncClient(transport=_transport()) as client:
             report = await run_ingest(meta, vec, FakeEmbedder(), [SITE], http_client=client)
@@ -211,8 +215,9 @@ async def test_run_ingest_creates_default_http_client_when_omitted(tmp_path: Pat
     `fetch_feed` is never called and ResourceWarning-as-error from
     pyproject.toml ensures the client is actually closed.
     """
-    meta = MetadataStore(tmp_path / "meta.db")
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     try:
         report = await run_ingest(meta, vec, FakeEmbedder(), [])
     finally:

@@ -18,6 +18,7 @@ from loose_feeds.domain.failures import (
     retry_failure,
     unexclude_url,
 )
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -25,8 +26,9 @@ from tests.conftest import FakeEmbedder
 
 @pytest.fixture
 async def components(tmp_path: Path) -> AsyncIterator[Components]:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vec = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient()
     try:
         yield Components(

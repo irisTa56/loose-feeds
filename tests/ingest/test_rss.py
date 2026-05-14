@@ -13,12 +13,15 @@ import pytest
 
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.ingest.rss import fetch_feed
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
+from tests.conftest import FakeEmbedder
 
 
 @pytest.fixture
 def meta(tmp_path: Path) -> Iterator[MetadataStore]:
-    store = MetadataStore(tmp_path / "meta.db")
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    store = MetadataStore(tmp_path / "loose-feeds.db")
     try:
         yield store
     finally:

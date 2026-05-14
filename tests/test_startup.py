@@ -19,10 +19,10 @@ from loose_feeds.startup import (
     warn_on_missing_sites,
     warn_on_orphan_pending,
 )
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
-
-from .conftest import FakeEmbedder
+from tests.conftest import FakeEmbedder
 
 LOGGER_NAME = "loose_feeds.startup"
 
@@ -33,8 +33,9 @@ def _make_state(tmp_path: Path, *, sites_toml: Path | None) -> AppState:
         sites_toml_path=sites_toml,
         scheduler_enabled=False,
     )
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "vec.lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     components = Components(
         meta=meta,
         vector=vector,

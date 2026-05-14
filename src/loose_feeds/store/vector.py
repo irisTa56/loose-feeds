@@ -3,7 +3,6 @@ from pathlib import Path
 from typing import Protocol
 
 import lancedb
-import pyarrow as pa
 
 from loose_feeds.domain.ids import validate_article_id
 
@@ -33,35 +32,34 @@ class VectorStore(Protocol):
 
 
 class LanceVectorStore:
+    """Thin wrapper over the LanceDB `articles` table.
+
+    The caller MUST run `loose_feeds.store.migrations.run_migrations` against
+    `path.parent` before constructing this store. The store assumes the
+    table already exists (created by the v1 migration) and does not bootstrap
+    schema itself.
+    """
+
     def __init__(self, path: str | Path, dim: int) -> None:
         self._path = str(path)
         self.dim = dim
         self._db = lancedb.connect(self._path)
-        schema = pa.schema(
-            [
-                pa.field("id", pa.string()),
-                pa.field("vector", pa.list_(pa.float32(), dim)),
-                pa.field("fetched_at", pa.int64()),
-                pa.field("content", pa.string()),
-            ]
-        )
-        # lancedb's `list_tables()` returns a paginated response object whose
-        # `tables` attribute is the actual list; the response itself is not
-        # iterable for `in` checks.
-        existing_tables = list(self._db.list_tables().tables)
-        if TABLE_NAME in existing_tables:
-            self._table = self._db.open_table(TABLE_NAME)
-            # RISK-103: turn an implicit write-time schema mismatch into an
-            # explicit, actionable startup-time failure.
-            existing = {f.name for f in self._table.schema}
-            if "content" not in existing:
-                raise RuntimeError(
-                    "LanceDB table predates the content-column migration; "
-                    f"remove `{self._path}` and re-ingest. "
-                    "See plan/refactor-content-storage-lancedb-1.md."
-                )
-        else:
-            self._table = self._db.create_table(TABLE_NAME, schema=schema)
+        self._table = self._db.open_table(TABLE_NAME)
+        # Fail fast if `dim` disagrees with the table's `vector` field width.
+        # The table's width is fixed at create time by the migration runner;
+        # if a caller constructs this store with a different dim (e.g.,
+        # because run_migrations was called with a different embedder),
+        # upserts would otherwise fail with confusing LanceDB-internal
+        # errors at first write.
+        vec_field = self._table.schema.field("vector")
+        actual_dim = getattr(vec_field.type, "list_size", None)
+        if actual_dim != dim:
+            raise RuntimeError(
+                f"LanceVectorStore opened with dim={dim} but the `articles` "
+                f"table's vector field is dim={actual_dim}. This usually "
+                f"means run_migrations was called with a different dim than "
+                f"the embedder this store was built for."
+            )
 
     def close(self) -> None:
         # lancedb has no explicit close; method exists for fixture symmetry

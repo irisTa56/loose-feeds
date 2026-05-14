@@ -18,6 +18,7 @@ from loose_feeds.domain.state_machine import (
 from loose_feeds.domain.submit import SubmitError
 from loose_feeds.domain.submit import submit_url as submit_url_domain
 from loose_feeds.embed.base import build_embedder
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import Article, MetadataStore, StaleStateError
 from loose_feeds.store.vector import LanceVectorStore
 
@@ -214,8 +215,10 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     settings = AppSettings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     embedder = build_embedder(settings)
+    # Stores assume migrations have already run against `data_dir`.
+    run_migrations(settings.data_dir, dim=embedder.dim)
+    meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
     http_client = httpx.AsyncClient(timeout=30.0)
     components = Components(

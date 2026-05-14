@@ -1,0 +1,279 @@
+"""Tests for the stack-style schema migration framework."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+
+import lancedb
+import pyarrow as pa
+import pytest
+
+from loose_feeds.store import migrations as migrations_mod
+from loose_feeds.store.migrations import (
+    BASELINE_VERSION,
+    LANCE_DIRNAME,
+    LANCE_TABLE,
+    SQLITE_FILENAME,
+    Migration,
+    _validate_registry,
+    run_migrations,
+)
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+
+DIM = 4
+
+
+# --- registry validator ---
+
+
+def _mig(v: int) -> Migration:
+    return Migration(version=v, description=f"v{v}", apply_sqlite=None, apply_lance=None)
+
+
+def test_validate_registry_rejects_gap() -> None:
+    with pytest.raises(AssertionError):
+        _validate_registry([_mig(1), _mig(3)])
+
+
+def test_validate_registry_rejects_missing_v1() -> None:
+    with pytest.raises(AssertionError):
+        _validate_registry([_mig(2), _mig(3)])
+
+
+def test_validate_registry_rejects_empty() -> None:
+    with pytest.raises(AssertionError):
+        _validate_registry([])
+
+
+def test_validate_registry_accepts_gapless() -> None:
+    _validate_registry([_mig(1), _mig(2), _mig(3)])
+
+
+# --- baseline behavior ---
+
+
+def test_fresh_data_dir_reaches_baseline(tmp_path: Path) -> None:
+    applied = run_migrations(tmp_path, dim=DIM)
+    assert applied == list(range(1, BASELINE_VERSION + 1))
+    conn = sqlite3.connect(str(tmp_path / SQLITE_FILENAME))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == BASELINE_VERSION
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+        names = {r[0] for r in rows}
+        assert {"articles", "history", "feeds", "failed_entries", "excluded_urls"} <= names
+    finally:
+        conn.close()
+    db = lancedb.connect(str(tmp_path / LANCE_DIRNAME))
+    assert LANCE_TABLE in list(db.list_tables().tables)
+
+
+def test_second_invocation_is_silent(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    run_migrations(tmp_path, dim=DIM)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=migrations_mod.logger.name):
+        applied = run_migrations(tmp_path, dim=DIM)
+    assert applied == []
+    assert caplog.records == []
+
+
+def test_metadata_store_opens_after_migration(tmp_path: Path) -> None:
+    run_migrations(tmp_path, dim=DIM)
+    store = MetadataStore(tmp_path / SQLITE_FILENAME)
+    try:
+        store.insert_article(
+            id="a" * 32,
+            canonical_url="https://example.test/a",
+            status="pending",
+        )
+        assert store.get_article("a" * 32) is not None
+    finally:
+        store.close()
+
+
+def test_either_order_construction(tmp_path: Path) -> None:
+    a = tmp_path / "a"
+    a.mkdir()
+    run_migrations(a, dim=DIM)
+    va = LanceVectorStore(a / LANCE_DIRNAME, dim=DIM)
+    ma = MetadataStore(a / SQLITE_FILENAME)
+    try:
+        conn = sqlite3.connect(str(a / SQLITE_FILENAME))
+        try:
+            assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == BASELINE_VERSION
+        finally:
+            conn.close()
+    finally:
+        ma.close()
+        va.close()
+
+    b = tmp_path / "b"
+    b.mkdir()
+    run_migrations(b, dim=DIM)
+    mb = MetadataStore(b / SQLITE_FILENAME)
+    vb = LanceVectorStore(b / LANCE_DIRNAME, dim=DIM)
+    mb.close()
+    vb.close()
+
+
+# --- synthetic v2 migration ---
+
+
+def _v2(
+    apply_sqlite: Callable[[sqlite3.Connection], None] | None = None,
+    apply_lance: Callable[[lancedb.DBConnection, int], None] | None = None,
+) -> Migration:
+    return Migration(
+        version=2,
+        description="synthetic v2",
+        apply_sqlite=apply_sqlite,
+        apply_lance=apply_lance,
+    )
+
+
+def test_v2_runs_lance_before_sqlite_commit(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sqlite_path = tmp_path / SQLITE_FILENAME
+    order: list[str] = []
+
+    def apply_lance(_db: lancedb.DBConnection, _dim: int) -> None:
+        side = sqlite3.connect(str(sqlite_path))
+        try:
+            v = int(side.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            side.close()
+        order.append(f"lance:user_version={v}")
+
+    def apply_sqlite(conn: sqlite3.Connection) -> None:
+        order.append("sqlite")
+        conn.execute("CREATE TABLE example (id TEXT PRIMARY KEY)")
+
+    v1 = migrations_mod.MIGRATIONS[0]
+    monkeypatch.setattr(migrations_mod, "MIGRATIONS", [v1, _v2(apply_sqlite, apply_lance)])
+
+    with caplog.at_level(logging.DEBUG, logger=migrations_mod.logger.name):
+        applied = run_migrations(tmp_path, dim=DIM)
+
+    assert applied == [1, 2]
+    assert order == ["lance:user_version=1", "sqlite"]
+
+    conn = sqlite3.connect(str(sqlite_path))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name = 'example'").fetchone()
+            is not None
+        )
+    finally:
+        conn.close()
+
+    info = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert any("synthetic v2" in r.getMessage() for r in info)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+def test_sqlite_failure_rolls_back_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def apply_sqlite(_: sqlite3.Connection) -> None:
+        raise RuntimeError("synthetic failure")
+
+    v1 = migrations_mod.MIGRATIONS[0]
+    monkeypatch.setattr(migrations_mod, "MIGRATIONS", [v1, _v2(apply_sqlite, None)])
+
+    with pytest.raises(RuntimeError, match="migration 2"):
+        run_migrations(tmp_path, dim=DIM)
+
+    conn = sqlite3.connect(str(tmp_path / SQLITE_FILENAME))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+    finally:
+        conn.close()
+
+
+def test_idempotent_retry_after_partial_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = {"sqlite_calls": 0}
+
+    def apply_lance(db: lancedb.DBConnection, _dim: int) -> None:
+        if "mig_demo" not in list(db.list_tables().tables):
+            db.create_table("mig_demo", schema=pa.schema([pa.field("id", pa.string())]))
+
+    def apply_sqlite(conn: sqlite3.Connection) -> None:
+        state["sqlite_calls"] += 1
+        if state["sqlite_calls"] == 1:
+            raise RuntimeError("synthetic transient")
+        conn.execute("CREATE TABLE IF NOT EXISTS example (id TEXT PRIMARY KEY)")
+
+    v1 = migrations_mod.MIGRATIONS[0]
+    monkeypatch.setattr(migrations_mod, "MIGRATIONS", [v1, _v2(apply_sqlite, apply_lance)])
+
+    with pytest.raises(RuntimeError):
+        run_migrations(tmp_path, dim=DIM)
+
+    db = lancedb.connect(str(tmp_path / LANCE_DIRNAME))
+    assert "mig_demo" in list(db.list_tables().tables)
+
+    applied = run_migrations(tmp_path, dim=DIM)
+    assert applied == [2]
+    conn = sqlite3.connect(str(tmp_path / SQLITE_FILENAME))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+    finally:
+        conn.close()
+
+
+def test_concurrent_runner_recheck_skips_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer wins the race between our initial `user_version` read and our
+    `BEGIN IMMEDIATE`. The in-txn recheck must skip rather than re-run the
+    migration with a stale `pending` list.
+
+    We simulate the race by having `apply_lance` (which runs BEFORE the
+    runner's `BEGIN IMMEDIATE`) open a side connection and bump
+    `user_version` to v2 — i.e., the peer "committed" while we were still
+    in our apply_lance step. When the runner then enters its own txn and
+    rechecks, it should observe the bumped version and ROLLBACK / continue.
+    """
+    run_migrations(tmp_path, dim=DIM)  # bring to v1
+    sqlite_path = tmp_path / SQLITE_FILENAME
+
+    apply_sqlite_calls: list[int] = []
+
+    def apply_lance_pre_bumps(_db: lancedb.DBConnection, _dim: int) -> None:
+        side = sqlite3.connect(str(sqlite_path))
+        try:
+            side.execute("PRAGMA user_version = 2")
+            side.commit()
+        finally:
+            side.close()
+
+    def apply_sqlite(_: sqlite3.Connection) -> None:
+        apply_sqlite_calls.append(1)
+
+    v1 = migrations_mod.MIGRATIONS[0]
+    monkeypatch.setattr(
+        migrations_mod, "MIGRATIONS", [v1, _v2(apply_sqlite, apply_lance_pre_bumps)]
+    )
+
+    applied = run_migrations(tmp_path, dim=DIM)
+    # The initial read saw user_version=1, so pending=[v2] and we entered
+    # the loop. apply_lance ran and pre-bumped to 2. Inside BEGIN IMMEDIATE
+    # the recheck saw 2 >= 2 and rolled back without calling apply_sqlite.
+    assert applied == []
+    assert apply_sqlite_calls == []
+    # And user_version is still 2 — the recheck did not write.
+    conn = sqlite3.connect(str(sqlite_path))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+    finally:
+        conn.close()

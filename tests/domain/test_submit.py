@@ -14,6 +14,7 @@ import pytest
 
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.submit import SubmitError, SubmitExcludedError, submit_url
+from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
@@ -51,8 +52,9 @@ def _empty_transport() -> httpx.MockTransport:
 
 
 def _build_components(tmp_path: Path, transport: httpx.MockTransport) -> Components:
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient(transport=transport)
     return Components(meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client)
 
@@ -120,8 +122,9 @@ async def test_submit_url_raises_when_embedder_fails(tmp_path: Path) -> None:
         def embed_query(self, texts: list[str]) -> list[list[float]]:
             return self.embed(texts)
 
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient(transport=_ok_transport())
     components = Components(
         meta=meta, vector=vector, embedder=BadEmbedder(), http_client=http_client
@@ -191,8 +194,9 @@ async def test_submit_url_concurrent_insert_returns_existing_id(
     canon = "https://example.com/race"
     winner_id = "f" * 32
 
-    meta = MetadataStore(tmp_path / "meta.db")
-    vector = LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
     http_client = httpx.AsyncClient(transport=_ok_transport())
     components = Components(
         meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client

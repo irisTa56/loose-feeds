@@ -8,12 +8,15 @@ from loose_feeds.domain.state_machine import (
     IllegalTransitionError,
     transition,
 )
+from loose_feeds.store.migrations import SQLITE_FILENAME, run_migrations
 from loose_feeds.store.sqlite import MetadataStore
+from tests.conftest import FakeEmbedder
 
 
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[MetadataStore]:
-    s = MetadataStore(tmp_path / "m.db")
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    s = MetadataStore(tmp_path / SQLITE_FILENAME)
     try:
         yield s
     finally:

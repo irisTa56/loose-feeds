@@ -4,6 +4,14 @@ from pathlib import Path
 
 import pytest
 
+from loose_feeds.store.migrations import (
+    LANCE_DIRNAME,
+    SQLITE_FILENAME,
+    run_migrations,
+)
+from loose_feeds.store.sqlite import MetadataStore
+from loose_feeds.store.vector import LanceVectorStore
+
 
 class FakeEmbedder:
     """Deterministic, fixed-dimension embedder for tests.
@@ -32,30 +40,29 @@ def fake_embedder() -> FakeEmbedder:
 
 
 @pytest.fixture
-def tmp_metadata_store(tmp_path: Path) -> Iterator[object]:
-    sqlite_mod = pytest.importorskip(
-        "loose_feeds.store.sqlite",
-        reason="MetadataStore is implemented in Phase 2 (TASK-012)",
-    )
-    store = sqlite_mod.MetadataStore(tmp_path / "meta.db")
-    try:
-        yield store
-    finally:
-        close = getattr(store, "close", None)
-        if callable(close):
-            close()
+def migrated_data_dir(tmp_path: Path) -> Path:
+    """`tmp_path` with the migration runner already applied at `FakeEmbedder.dim`.
+
+    Use this whenever a test constructs `MetadataStore` and/or `LanceVectorStore`
+    directly: the stores assume the DB has been migrated and will fail otherwise.
+    """
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    return tmp_path
 
 
 @pytest.fixture
-def tmp_vector_store(tmp_path: Path) -> Iterator[object]:
-    vector_mod = pytest.importorskip(
-        "loose_feeds.store.vector",
-        reason="LanceVectorStore is implemented in Phase 2 (TASK-016)",
-    )
-    store = vector_mod.LanceVectorStore(tmp_path / "lance", dim=FakeEmbedder.dim)
+def tmp_metadata_store(migrated_data_dir: Path) -> Iterator[MetadataStore]:
+    store = MetadataStore(migrated_data_dir / SQLITE_FILENAME)
     try:
         yield store
     finally:
-        close = getattr(store, "close", None)
-        if callable(close):
-            close()
+        store.close()
+
+
+@pytest.fixture
+def tmp_vector_store(migrated_data_dir: Path) -> Iterator[LanceVectorStore]:
+    store = LanceVectorStore(migrated_data_dir / LANCE_DIRNAME, dim=FakeEmbedder.dim)
+    try:
+        yield store
+    finally:
+        store.close()

@@ -116,6 +116,14 @@ async def test_ingest_dedupe_and_persist(
     state = meta.get_feed_state("ex")
     assert state is not None
     assert state.etag == "v1"
+    # Two NEW outcomes must each advance last_new_article_at — the counter
+    # path is per-NEW, not per-pass (RISK-603's "single producer" invariant).
+    # `last_new_article_at` is the latest stamp; we cannot count NEWs from
+    # the column alone, so test_pipeline does the count check via the report,
+    # and we verify here that the timestamp has actually been written.
+    assert state.last_new_article_at is not None
+    assert state.last_success_at is not None
+    assert state.consecutive_failures == 0
 
 
 async def test_ingest_rerun_is_noop(
@@ -208,7 +216,14 @@ async def test_ingest_does_not_advance_etag_on_parse_failure(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
 
-    assert meta.get_feed_state("ex") is None
+    # A parse failure is now recorded as a fetch failure (consecutive_failures
+    # incremented), but ETag/Last-Modified must remain unset so the next
+    # conditional GET does not lock us into a permanent 304 of broken content.
+    state = meta.get_feed_state("ex")
+    assert state is not None
+    assert state.etag is None
+    assert state.last_modified is None
+    assert state.consecutive_failures == 1
 
 
 async def test_ingest_routes_scrape_site(

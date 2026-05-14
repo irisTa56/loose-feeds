@@ -231,6 +231,69 @@ def test_idempotent_retry_after_partial_failure(
         conn.close()
 
 
+def test_v2_extends_feeds_with_health_columns(tmp_path: Path) -> None:
+    """A DB at v1 picks up the four health columns via ALTER, with defaults."""
+    sqlite_path = tmp_path / SQLITE_FILENAME
+    pre = sqlite3.connect(str(sqlite_path))
+    try:
+        pre.execute(
+            """
+            CREATE TABLE feeds (
+                site_id TEXT PRIMARY KEY,
+                etag TEXT,
+                last_modified TEXT,
+                last_fetched_at INTEGER
+            )
+            """
+        )
+        pre.execute("INSERT INTO feeds (site_id, last_fetched_at) VALUES (?, ?)", ("s1", 1))
+        pre.execute("PRAGMA user_version = 1")
+        pre.commit()
+    finally:
+        pre.close()
+
+    applied = run_migrations(tmp_path, dim=DIM)
+    assert 2 in applied
+
+    conn = sqlite3.connect(str(sqlite_path))
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == BASELINE_VERSION
+        info = {row[1]: row for row in conn.execute("PRAGMA table_info(feeds)").fetchall()}
+        for col in (
+            "last_success_at",
+            "consecutive_failures",
+            "last_entry_published_at",
+            "last_new_article_at",
+        ):
+            assert col in info, f"missing column {col}"
+        # consecutive_failures defaults to 0 for the pre-existing row.
+        row = conn.execute(
+            "SELECT consecutive_failures, last_success_at FROM feeds WHERE site_id = 's1'"
+        ).fetchone()
+        assert row == (0, None)
+    finally:
+        conn.close()
+
+
+def test_v2_apply_sqlite_is_idempotent(tmp_path: Path) -> None:
+    """Re-running `_apply_v2_sqlite` against an already-migrated DB is a no-op."""
+    run_migrations(tmp_path, dim=DIM)
+    conn = sqlite3.connect(str(tmp_path / SQLITE_FILENAME))
+    try:
+        # Direct re-apply (simulating a cross-process retry where the runner
+        # recheck somehow misses) must not raise duplicate-column errors.
+        migrations_mod._apply_v2_sqlite(conn)
+        info_cols = {row[1] for row in conn.execute("PRAGMA table_info(feeds)").fetchall()}
+        assert {
+            "last_success_at",
+            "consecutive_failures",
+            "last_entry_published_at",
+            "last_new_article_at",
+        } <= info_cols
+    finally:
+        conn.close()
+
+
 def test_concurrent_runner_recheck_skips_applied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

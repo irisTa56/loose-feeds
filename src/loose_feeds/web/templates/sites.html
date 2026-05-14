@@ -30,6 +30,13 @@
     .htmx-request .htmx-indicator { display: inline; }
     .badge { background: #fdecea; color: #b00020; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; margin-left: .3rem; }
     .badge-muted { background: #eef; color: #336; }
+    .badge-healthy { background: #e6f4ea; color: #137333; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
+    .badge-stale { background: #fef7e0; color: #8a6d00; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
+    .badge-dead { background: #fdecea; color: #b00020; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
+    .badge-unfetched { background: #eee; color: #555; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
+    .health-detail { font-size: .85rem; color: #444; margin-top: .4rem; }
+    .health-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .8rem; margin: .3rem 0 0; }
+    .health-detail dt { color: #666; }
   </style>
 </head>
 <body hx-ext="response-targets">
@@ -55,7 +62,9 @@
 
   <h2>Registered</h2>
   <div id="sites-table">
-    {% for s in sites %}
+    {% for row in rows %}
+      {% set s = row.site %}
+      {% set health = row.health %}
       {% include "_site_row.html" %}
     {% endfor %}
   </div>

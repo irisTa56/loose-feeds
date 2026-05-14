@@ -160,6 +160,30 @@ def _apply_v1_lance(db: lancedb.DBConnection, dim: int) -> None:
     )
 
 
+# --- v2: per-site fetch / ingest health columns on `feeds` ---
+
+
+_V2_FEEDS_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("last_success_at", "INTEGER"),
+    ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_entry_published_at", "INTEGER"),
+    ("last_new_article_at", "INTEGER"),
+)
+
+
+def _apply_v2_sqlite(conn: sqlite3.Connection) -> None:
+    """Extend the `feeds` table with health columns. DO NOT EDIT after landing.
+
+    Idempotent per the runner contract: `PRAGMA table_info` is consulted so an
+    `ADD COLUMN` already present (e.g., from a half-finished apply) is skipped.
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(feeds)").fetchall()}
+    for name, decl in _V2_FEEDS_COLUMNS:
+        if name in existing:
+            continue
+        conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {decl}")
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -178,6 +202,12 @@ MIGRATIONS: list[Migration] = [
         description="baseline",
         apply_sqlite=_apply_v1_sqlite,
         apply_lance=_apply_v1_lance,
+    ),
+    Migration(
+        version=2,
+        description="extend feeds with health columns",
+        apply_sqlite=_apply_v2_sqlite,
+        apply_lance=None,
     ),
 ]
 

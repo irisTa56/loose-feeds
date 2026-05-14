@@ -85,20 +85,19 @@ async def fetch_feed(
         )
     except httpx.HTTPError as exc:
         logger.error("feed fetch failed for %s: %s", site.id, exc)
+        store.record_fetch_failure(site.id, int(time.time()))
         return []
 
     now = int(time.time())
     if resp.status_code == 304:
-        # Refresh last_fetched_at only; ETag/Last-Modified are unchanged.
-        store.upsert_feed_state(
-            site.id,
-            etag=state.etag if state else None,
-            last_modified=state.last_modified if state else None,
-            last_fetched_at=now,
-        )
+        # 304 = source confirms our cached body. Counts as success for health
+        # purposes; the COALESCE semantic preserves the prior `etag` /
+        # `last_modified` without a special-case branch here.
+        store.record_fetch_success(site.id, now)
         return []
     if resp.status_code >= 400:
         logger.error("feed fetch %s returned %d", site.id, resp.status_code)
+        store.record_fetch_failure(site.id, now)
         return []
 
     parsed = feedparser.parse(resp.content)
@@ -108,12 +107,19 @@ async def fetch_feed(
             site.id,
             getattr(parsed, "bozo_exception", "unknown"),
         )
+        store.record_fetch_failure(site.id, now)
         return []
 
-    store.upsert_feed_state(
+    entries = _parsed_to_entries(parsed, site.id)
+    last_entry_published_at = max(
+        (e.published_at for e in entries if e.published_at is not None),
+        default=None,
+    )
+    store.record_fetch_success(
         site.id,
+        now,
         etag=resp.headers.get("ETag"),
         last_modified=resp.headers.get("Last-Modified"),
-        last_fetched_at=now,
+        last_entry_published_at=last_entry_published_at,
     )
-    return _parsed_to_entries(parsed, site.id)
+    return entries

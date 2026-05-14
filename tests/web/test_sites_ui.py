@@ -261,3 +261,91 @@ async def test_ui_delete_site_returns_empty_body(client: httpx.AsyncClient) -> N
 async def test_ui_delete_missing_returns_404(client: httpx.AsyncClient) -> None:
     resp = await client.post("/ui/sites/ghost/delete")
     assert resp.status_code == 404
+
+
+# --- site-health badges (REQ-605, TASK-620 / TASK-621) ---
+
+
+async def _seed_site(client: httpx.AsyncClient, sid: str = "hsite") -> None:
+    resp = await client.post(
+        "/ui/sites",
+        data={"id": sid, "name": "H", "feed_url": "https://example.com/feed.xml"},
+    )
+    assert resp.status_code == 201, resp.text
+
+
+async def test_sites_unfetched_badge_when_no_feed_state(
+    client: httpx.AsyncClient,
+) -> None:
+    await _seed_site(client)
+    resp = await client.get("/sites")
+    assert resp.status_code == 200
+    assert 'class="badge-unfetched"' in resp.text
+
+
+async def test_sites_dead_badge_at_threshold(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    await _seed_site(client)
+    import time
+
+    now = int(time.time())
+    for _ in range(3):
+        app_state.components.meta.record_fetch_failure("hsite", now)
+    resp = await client.get("/sites")
+    # The badge `<span class="badge-…">` carries the state class. The CSS
+    # block defines all four class names, so guard against false positives
+    # by matching the wrapper, not bare substrings.
+    assert 'class="badge-dead"' in resp.text
+    assert 'class="badge-healthy"' not in resp.text
+
+
+async def test_sites_stale_badge_when_last_new_article_old(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    await _seed_site(client)
+    import time
+
+    from loose_feeds.domain.health import STALE_THRESHOLD_SECONDS
+
+    now = int(time.time())
+    app_state.components.meta.record_fetch_success("hsite", now)
+    app_state.components.meta.record_new_article("hsite", now - STALE_THRESHOLD_SECONDS - 10)
+    resp = await client.get("/sites")
+    assert 'class="badge-stale"' in resp.text
+
+
+async def test_sites_healthy_badge_when_fresh(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    await _seed_site(client)
+    import time
+
+    now = int(time.time())
+    app_state.components.meta.record_fetch_success("hsite", now)
+    app_state.components.meta.record_new_article("hsite", now)
+    resp = await client.get("/sites")
+    assert 'class="badge-healthy"' in resp.text
+
+
+async def test_health_detail_returns_fragment(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    await _seed_site(client)
+    app_state.components.meta.record_fetch_success(
+        "hsite", now=1_700_000_000, last_entry_published_at=1_699_000_000
+    )
+    resp = await client.get("/sites/hsite/health-detail")
+    assert resp.status_code == 200
+    body = resp.text
+    assert "last success" in body
+    assert "consecutive failures" in body
+    assert "last new article" in body
+    assert "last entry published" in body
+
+
+async def test_health_detail_404_for_unknown_site(
+    client: httpx.AsyncClient,
+) -> None:
+    resp = await client.get("/sites/ghost/health-detail")
+    assert resp.status_code == 404

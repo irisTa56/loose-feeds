@@ -217,6 +217,10 @@ async def _process_entry(
     # that previously failed at embed/vector and is now being retried after
     # backoff).
     ctx.meta.clear_failure(canon)
+    # The site-health surface reads `last_new_article_at` for staleness.
+    # `_process_entry` is the single producer — `submit_url` has no
+    # `site_id` and intentionally never advances any site's staleness clock.
+    ctx.meta.record_new_article(entry.site_id, fetched_at)
     return _Outcome.NEW
 
 

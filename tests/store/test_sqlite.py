@@ -253,8 +253,82 @@ def test_feed_state_upsert(store: MetadataStore) -> None:
     )
     state = store.get_feed_state("site1")
     assert state is not None and state.etag == '"abc"'
-    store.upsert_feed_state("site1", etag='"new"', last_modified=None, last_fetched_at=2)
+    # The COALESCE contract introduced with the site-health surface treats a
+    # caller-supplied None as "do not update this column". `last_modified`
+    # therefore retains its prior value here.
+    store.upsert_feed_state("site1", etag='"new"', last_fetched_at=2)
     state2 = store.get_feed_state("site1")
     assert state2 is not None
     assert state2.etag == '"new"'
-    assert state2.last_modified is None
+    assert state2.last_modified == "Wed, 01 Jan 2025 00:00:00 GMT"
+    assert state2.last_fetched_at == 2
+
+
+def test_record_fetch_success_zeros_failures(store: MetadataStore) -> None:
+    store.record_fetch_failure("site1", now=100)
+    store.record_fetch_failure("site1", now=200)
+    s_mid = store.get_feed_state("site1")
+    assert s_mid is not None
+    assert s_mid.consecutive_failures == 2
+    assert s_mid.last_success_at is None
+
+    store.record_fetch_success("site1", now=300, last_entry_published_at=250)
+    s_ok = store.get_feed_state("site1")
+    assert s_ok is not None
+    assert s_ok.consecutive_failures == 0
+    assert s_ok.last_success_at == 300
+    assert s_ok.last_fetched_at == 300
+    assert s_ok.last_entry_published_at == 250
+
+
+def test_record_fetch_failure_leaves_last_success_at_untouched(
+    store: MetadataStore,
+) -> None:
+    store.record_fetch_success("site1", now=100)
+    store.record_fetch_failure("site1", now=200)
+    state = store.get_feed_state("site1")
+    assert state is not None
+    assert state.last_success_at == 100
+    assert state.last_fetched_at == 200
+    assert state.consecutive_failures == 1
+
+
+def test_record_new_article_only_touches_last_new_article_at(
+    store: MetadataStore,
+) -> None:
+    store.record_fetch_success("site1", now=100)
+    store.record_new_article("site1", now=500)
+    state = store.get_feed_state("site1")
+    assert state is not None
+    assert state.last_new_article_at == 500
+    assert state.last_success_at == 100
+    assert state.last_fetched_at == 100
+    assert state.consecutive_failures == 0
+
+
+def test_delete_feed_state_is_idempotent(store: MetadataStore) -> None:
+    """`delete_site` calls this on every removal; a no-op on missing row keeps
+    the call site cheap and the contract symmetric with `clear_failure`."""
+    store.delete_feed_state("ghost")  # no row -> no error
+    store.record_fetch_success("hsite", now=100)
+    assert store.get_feed_state("hsite") is not None
+    store.delete_feed_state("hsite")
+    assert store.get_feed_state("hsite") is None
+
+
+def test_record_fetch_success_304_path_preserves_etag(store: MetadataStore) -> None:
+    """A 304 path passes neither etag nor last_modified; COALESCE must keep them."""
+    store.upsert_feed_state(
+        "site1",
+        etag='"v1"',
+        last_modified="Wed, 01 Jan 2025 00:00:00 GMT",
+        last_fetched_at=100,
+        last_success_at=100,
+    )
+    store.record_fetch_success("site1", now=200)
+    state = store.get_feed_state("site1")
+    assert state is not None
+    assert state.etag == '"v1"'
+    assert state.last_modified == "Wed, 01 Jan 2025 00:00:00 GMT"
+    assert state.last_success_at == 200
+    assert state.last_fetched_at == 200

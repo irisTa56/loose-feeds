@@ -1,6 +1,10 @@
 <div class="site-row" id="site-{{ s.id }}">
   <div>
     <strong>{{ s.name }}</strong>
+    <span class="badge-{{ health }}"
+          hx-get="/sites/{{ s.id }}/health-detail"
+          hx-target="#health-detail-{{ s.id }}"
+          hx-swap="innerHTML">{{ health }}</span>
     <div class="meta">
       <code>{{ s.id }}</code> ·
       {% if s.feed_url %}
@@ -10,6 +14,7 @@
       {% endif %}
       · half-life {{ s.half_life_days }}d
     </div>
+    <div id="health-detail-{{ s.id }}" class="health-detail"></div>
   </div>
   <button hx-post="/ui/sites/{{ s.id }}/delete"
           hx-target="#site-{{ s.id }}"

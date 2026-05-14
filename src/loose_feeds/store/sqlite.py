@@ -31,6 +31,10 @@ class FeedState:
     etag: str | None
     last_modified: str | None
     last_fetched_at: int | None
+    last_success_at: int | None = None
+    consecutive_failures: int = 0
+    last_entry_published_at: int | None = None
+    last_new_article_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -247,6 +251,10 @@ class MetadataStore:
             etag=row["etag"],
             last_modified=row["last_modified"],
             last_fetched_at=row["last_fetched_at"],
+            last_success_at=row["last_success_at"],
+            consecutive_failures=row["consecutive_failures"],
+            last_entry_published_at=row["last_entry_published_at"],
+            last_new_article_at=row["last_new_article_at"],
         )
 
     def get_failure(self, canonical_url: str) -> tuple[int, int, str] | None:
@@ -382,19 +390,129 @@ class MetadataStore:
         self,
         site_id: str,
         *,
-        etag: str | None,
-        last_modified: str | None,
-        last_fetched_at: int | None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        last_fetched_at: int | None = None,
+        last_success_at: int | None = None,
+        consecutive_failures: int | None = None,
+        last_entry_published_at: int | None = None,
+        last_new_article_at: int | None = None,
     ) -> None:
+        """Upsert one `feeds` row using COALESCE-on-update semantics.
+
+        Every keyword argument defaults to `None`, which means "do not change
+        this column on UPDATE." Callers that want to clear a value cannot do
+        so through this accessor — by design, since none of the current
+        callers need to. `consecutive_failures=0` is a valid (and intended)
+        success-path payload distinct from `None`.
+
+        On INSERT the columns adopt the supplied values directly; missing
+        values fall through to the column DEFAULTs (`0` for
+        `consecutive_failures`, `NULL` for the rest).
+        """
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO feeds (site_id, etag, last_modified, last_fetched_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO feeds (
+                    site_id, etag, last_modified, last_fetched_at,
+                    last_success_at, consecutive_failures,
+                    last_entry_published_at, last_new_article_at
+                )
+                VALUES (?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?)
                 ON CONFLICT(site_id) DO UPDATE SET
-                    etag = excluded.etag,
-                    last_modified = excluded.last_modified,
-                    last_fetched_at = excluded.last_fetched_at
+                    etag = COALESCE(excluded.etag, feeds.etag),
+                    last_modified = COALESCE(excluded.last_modified, feeds.last_modified),
+                    last_fetched_at = COALESCE(excluded.last_fetched_at, feeds.last_fetched_at),
+                    last_success_at = COALESCE(excluded.last_success_at, feeds.last_success_at),
+                    consecutive_failures = COALESCE(?, feeds.consecutive_failures),
+                    last_entry_published_at = COALESCE(
+                        excluded.last_entry_published_at, feeds.last_entry_published_at
+                    ),
+                    last_new_article_at = COALESCE(
+                        excluded.last_new_article_at, feeds.last_new_article_at
+                    )
                 """,
-                (site_id, etag, last_modified, last_fetched_at),
+                (
+                    site_id,
+                    etag,
+                    last_modified,
+                    last_fetched_at,
+                    last_success_at,
+                    consecutive_failures,
+                    last_entry_published_at,
+                    last_new_article_at,
+                    consecutive_failures,
+                ),
             )
+
+    def record_fetch_success(
+        self,
+        site_id: str,
+        now: int,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        last_entry_published_at: int | None = None,
+    ) -> None:
+        """Record one successful fetch attempt for `site_id` in a single write.
+
+        Resets `consecutive_failures` to 0 and stamps `last_success_at` /
+        `last_fetched_at`. `etag` / `last_modified` / `last_entry_published_at`
+        are forwarded with `None`-means-preserve semantics, which is why the
+        304 path can call this with neither cache-header set and the prior
+        values carry through.
+
+        Collapsing all per-fetch updates into one upsert avoids leaking an
+        intermediate state on the shared SQLite connection used by the
+        scheduler thread and the FastAPI request thread.
+        """
+        self.upsert_feed_state(
+            site_id,
+            etag=etag,
+            last_modified=last_modified,
+            last_fetched_at=now,
+            last_success_at=now,
+            consecutive_failures=0,
+            last_entry_published_at=last_entry_published_at,
+        )
+
+    def record_fetch_failure(self, site_id: str, now: int) -> None:
+        """Record one failed fetch attempt for `site_id`.
+
+        Atomic INSERT-or-increment so `consecutive_failures` cannot lose an
+        update if a future change widens the writer set (today the ingest
+        scheduler is the sole writer; this hardening makes that invariant
+        non-load-bearing). `last_success_at` is intentionally untouched so
+        the staleness signal reflects only successful pulls.
+        """
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO feeds (site_id, last_fetched_at, consecutive_failures)
+                VALUES (?, ?, 1)
+                ON CONFLICT(site_id) DO UPDATE SET
+                    last_fetched_at = excluded.last_fetched_at,
+                    consecutive_failures = feeds.consecutive_failures + 1
+                """,
+                (site_id, now),
+            )
+
+    def delete_feed_state(self, site_id: str) -> None:
+        """Drop the `feeds` row for `site_id`. Idempotent (no row -> no-op).
+
+        Called from `delete_site` so that a delete-then-readd with the same
+        `id` starts fresh — without this, the new site would inherit the
+        previous `consecutive_failures` / `last_new_article_at` and could
+        immediately render as dead or stale.
+        """
+        with self._conn:
+            self._conn.execute("DELETE FROM feeds WHERE site_id = ?", (site_id,))
+
+    def record_new_article(self, site_id: str, now: int) -> None:
+        """Stamp `last_new_article_at = now` for `site_id`.
+
+        Called once per `_Outcome.NEW` from `_process_entry`. The "must not
+        regress" semantic is enforced by call ordering (ingest is
+        forward-only in time), not by SQL — keeping this a vanilla upsert.
+        """
+        self.upsert_feed_state(site_id, last_new_article_at=now)

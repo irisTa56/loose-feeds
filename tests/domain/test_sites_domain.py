@@ -96,6 +96,27 @@ async def test_delete_missing_raises(components: Components) -> None:
         delete_site("does-not-exist", components)
 
 
+async def test_delete_clears_feeds_row(components: Components) -> None:
+    """Delete-then-readd with the same id must not inherit prior health state.
+
+    Without `delete_feed_state` in `delete_site`, the readded site would
+    immediately render as dead/stale on `/sites` because the `feeds` row
+    survived the delete and carried `consecutive_failures` / `last_new_article_at`.
+    """
+    add_site(_entry(), components)
+    # Drive the row into a "dead" shape so the test fails loudly if cleanup
+    # is removed.
+    for _ in range(5):
+        components.meta.record_fetch_failure("example", now=100)
+    assert components.meta.get_feed_state("example") is not None
+
+    delete_site("example", components)
+    assert components.meta.get_feed_state("example") is None
+
+    add_site(_entry(), components)
+    assert components.meta.get_feed_state("example") is None
+
+
 async def test_delete_missing_file_raises(components: Components) -> None:
     with pytest.raises(SiteNotFoundError):
         delete_site("example", components)

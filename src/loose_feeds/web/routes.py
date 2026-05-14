@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -17,6 +18,7 @@ from loose_feeds.domain.failures import (
     retry_failure,
     unexclude_url,
 )
+from loose_feeds.domain.health import compute_health
 from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
@@ -79,13 +81,48 @@ def sites_page(
     # exist) — fine to recompute every render rather than caching.
     failures_count = len(list_failure_records(state.components))
     exclusions_count = len(list_exclusion_records(state.components))
+    now = int(time.time())
+    meta = state.components.meta
+    rows = [{"site": s, "health": compute_health(meta.get_feed_state(s.id), now)} for s in sites]
     return templates.TemplateResponse(
         request,
         "sites.html",
         {
-            "sites": sites,
+            "rows": rows,
             "failures_count": failures_count,
             "exclusions_count": exclusions_count,
+        },
+    )
+
+
+def _format_ts(value: int | None) -> str:
+    if value is None:
+        return "—"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(value))
+
+
+@router.get("/sites/{site_id}/health-detail", response_class=HTMLResponse)
+def sites_health_detail(
+    site_id: str,
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    if not any(s.id == site_id for s in list_sites(state.components)):
+        raise HTTPException(status_code=404, detail=f"unknown site {site_id!r}")
+    feed_state = state.components.meta.get_feed_state(site_id)
+    return templates.TemplateResponse(
+        request,
+        "_health_detail.html",
+        {
+            "site_id": site_id,
+            "last_success_at": _format_ts(feed_state.last_success_at if feed_state else None),
+            "consecutive_failures": (feed_state.consecutive_failures if feed_state else 0),
+            "last_new_article_at": _format_ts(
+                feed_state.last_new_article_at if feed_state else None
+            ),
+            "last_entry_published_at": _format_ts(
+                feed_state.last_entry_published_at if feed_state else None
+            ),
         },
     )
 
@@ -214,10 +251,11 @@ def ui_sites_add(
         site = add_site(entry, state.components)
     except SiteAlreadyExistsError as exc:
         return _render_error(request, exc)
+    health = compute_health(state.components.meta.get_feed_state(site.id), int(time.time()))
     return templates.TemplateResponse(
         request,
         "_site_row.html",
-        {"s": site},
+        {"s": site, "health": health},
         status_code=201,
     )
 

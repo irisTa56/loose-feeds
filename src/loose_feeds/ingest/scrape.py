@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 async def fetch_scrape(
     site: SiteConfig,
-    store: MetadataStore,  # noqa: ARG001 — kept for symmetry with `fetch_feed`
+    store: MetadataStore,
     *,
     client: httpx.AsyncClient,
 ) -> list[FeedEntry]:
@@ -40,25 +41,30 @@ async def fetch_scrape(
     """
     if not site.index_url or not site.article_url_pattern:
         return []
+    now = int(time.time())
     try:
         resp = await client.get(site.index_url, follow_redirects=True)
     except httpx.HTTPError as exc:
         logger.error("scrape fetch failed for %s: %s", site.id, exc)
+        store.record_fetch_failure(site.id, now)
         return []
     if resp.status_code >= 400:
         logger.error("scrape fetch %s returned %d", site.id, resp.status_code)
+        store.record_fetch_failure(site.id, now)
         return []
 
     try:
         tree = HTMLParser(resp.text)
     except Exception:  # noqa: BLE001
         logger.exception("scrape parse failed for %s", site.id)
+        store.record_fetch_failure(site.id, now)
         return []
 
     try:
         pattern = re.compile(site.article_url_pattern)
     except re.error as exc:
         logger.error("invalid article_url_pattern for %s: %s", site.id, exc)
+        store.record_fetch_failure(site.id, now)
         return []
 
     base_url = str(resp.url)
@@ -90,4 +96,8 @@ async def fetch_scrape(
                 published_at=None,
             )
         )
+    # Scrape sites had no feed_state write at all before site-health landed,
+    # so `last_fetched_at` was never updated for them. Recording success here
+    # fixes that as a side effect.
+    store.record_fetch_success(site.id, now)
     return out

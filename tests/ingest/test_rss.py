@@ -32,7 +32,7 @@ SITE = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xm
 
 
 async def test_fetch_feed_returns_empty_on_http_error(meta: MetadataStore) -> None:
-    """Transport failure surfaces as an empty entry list and does not write feed_state."""
+    """Transport failure surfaces empty entries and increments consecutive_failures."""
 
     def handler(_: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("boom")
@@ -41,11 +41,14 @@ async def test_fetch_feed_returns_empty_on_http_error(meta: MetadataStore) -> No
         entries = await fetch_feed(SITE, meta, client=client)
 
     assert entries == []
-    assert meta.get_feed_state("ex") is None
+    state = meta.get_feed_state("ex")
+    assert state is not None
+    assert state.consecutive_failures == 1
+    assert state.last_success_at is None
 
 
 async def test_fetch_feed_returns_empty_on_4xx(meta: MetadataStore) -> None:
-    """A 4xx/5xx response is logged and treated as an empty fetch (no feed_state write)."""
+    """A 4xx/5xx response is logged and recorded as a fetch failure."""
 
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(503)
@@ -54,7 +57,42 @@ async def test_fetch_feed_returns_empty_on_4xx(meta: MetadataStore) -> None:
         entries = await fetch_feed(SITE, meta, client=client)
 
     assert entries == []
-    assert meta.get_feed_state("ex") is None
+    state = meta.get_feed_state("ex")
+    assert state is not None
+    assert state.consecutive_failures == 1
+    assert state.last_success_at is None
+
+
+async def test_fetch_feed_failure_sequence_then_recovery(meta: MetadataStore) -> None:
+    """Three failures push consecutive_failures to 3; one success zeros it.
+
+    Guards against happy-path-only test regression: the counter must climb
+    monotonically and reset on success.
+    """
+    fail_handler = httpx.MockTransport(lambda _: httpx.Response(503))
+    feed_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel><title>F</title>'
+        b"<link>https://example.com/</link><description>x</description>"
+        b"<item><title>a</title><link>https://example.com/a</link>"
+        b"<description>y</description></item></channel></rss>"
+    )
+    ok_handler = httpx.MockTransport(
+        lambda _: httpx.Response(200, content=feed_xml, headers={"ETag": "v1"})
+    )
+
+    async with httpx.AsyncClient(transport=fail_handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+        await fetch_feed(SITE, meta, client=client)
+        await fetch_feed(SITE, meta, client=client)
+    state = meta.get_feed_state("ex")
+    assert state is not None and state.consecutive_failures == 3
+
+    async with httpx.AsyncClient(transport=ok_handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+    state = meta.get_feed_state("ex")
+    assert state is not None
+    assert state.consecutive_failures == 0
+    assert state.last_success_at is not None
 
 
 async def test_fetch_feed_304_refreshes_only_last_fetched_at(meta: MetadataStore) -> None:
@@ -82,6 +120,43 @@ async def test_fetch_feed_304_refreshes_only_last_fetched_at(meta: MetadataStore
     assert state.etag == 'W/"abc"'
     assert state.last_modified == "Wed, 01 Jan 2025 00:00:00 GMT"
     assert state.last_fetched_at is not None and state.last_fetched_at > 1
+
+
+async def test_fetch_feed_200_without_etag_preserves_prior_etag(
+    meta: MetadataStore,
+) -> None:
+    """A 200 response that omits ETag must not clear a previously-stored ETag.
+
+    Pins the COALESCE("None means preserve") contract on the success path;
+    a future regression that drops the COALESCE would silently strip the
+    conditional-GET headers and cost a full re-fetch every tick.
+    """
+    meta.upsert_feed_state(
+        "ex",
+        etag='W/"old"',
+        last_modified="Wed, 01 Jan 2025 00:00:00 GMT",
+        last_fetched_at=1,
+    )
+    feed_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel><title>F</title>'
+        b"<link>https://example.com/</link><description>x</description>"
+        b"<item><title>a</title><link>https://example.com/a</link>"
+        b"<description>y</description></item></channel></rss>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        # Deliberately no ETag / Last-Modified on the response.
+        return httpx.Response(200, content=feed_xml)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_feed(SITE, meta, client=client)
+
+    state = meta.get_feed_state("ex")
+    assert state is not None
+    assert state.etag == 'W/"old"'
+    assert state.last_modified == "Wed, 01 Jan 2025 00:00:00 GMT"
+    assert state.last_success_at is not None
+    assert state.consecutive_failures == 0
 
 
 async def test_fetch_feed_skips_entries_without_link(meta: MetadataStore) -> None:

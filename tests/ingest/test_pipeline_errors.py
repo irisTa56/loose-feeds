@@ -82,6 +82,15 @@ class _MetaFake:
     def upsert_feed_state(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
+    def record_fetch_success(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def record_fetch_failure(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def record_new_article(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
     def get_by_canonical_url(self, _canonical_url: str) -> Article | None:
         return None
 

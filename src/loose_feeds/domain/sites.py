@@ -286,3 +286,7 @@ def delete_site(site_id: str, components: Components) -> None:
         out.extend(_render_entry_from_dict(e).encode("utf-8"))
 
     _atomic_write(path, bytes(out))
+    # The `feeds` row is keyed by `site_id`, not by URL, so a delete-then-readd
+    # with the same id would otherwise carry forward the prior site's
+    # failure / staleness state.
+    components.meta.delete_feed_state(site_id)

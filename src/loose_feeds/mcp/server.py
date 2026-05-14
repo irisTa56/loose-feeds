@@ -115,35 +115,41 @@ def get_user_history_impl(
     return [_article_summary(a) for a in rows]
 
 
+def _apply_recommender_transition(
+    components: Components,
+    id: str,
+    to_state: Status,
+    *,
+    summary: str | None = None,
+    reason: str | None = None,
+) -> dict[str, str]:
+    """MCP analog of `api/transitions.py::apply_transition`.
+
+    Validates the id, runs a `recommender`-actor transition, and translates the
+    three domain exceptions into `ValueError` so the FastMCP layer surfaces them
+    as tool errors. Both `recommender` edges (`pending → recommended | rejected`)
+    flow through here, keeping the error-mapping in one place.
+    """
+    validate_article_id(id)
+    try:
+        transition(components, id, to_state, "recommender", summary=summary, reason=reason)
+    except ArticleNotFoundError as exc:
+        raise ValueError(f"article {id!r} not found") from exc
+    except (IllegalTransitionError, StaleStateError) as exc:
+        raise ValueError(str(exc)) from exc
+    return {"id": id, "to": to_state}
+
+
 def mark_recommended_impl(
     components: Components, id: str, summary: str, reason: str
 ) -> dict[str, str]:
-    validate_article_id(id)
-    try:
-        transition(
-            components,
-            id,
-            "recommended",
-            "recommender",
-            summary=summary,
-            reason=reason,
-        )
-    except ArticleNotFoundError as exc:
-        raise ValueError(f"article {id!r} not found") from exc
-    except (IllegalTransitionError, StaleStateError) as exc:
-        raise ValueError(str(exc)) from exc
-    return {"id": id, "to": "recommended"}
+    return _apply_recommender_transition(
+        components, id, "recommended", summary=summary, reason=reason
+    )
 
 
 def mark_rejected_impl(components: Components, id: str, reason: str) -> dict[str, str]:
-    validate_article_id(id)
-    try:
-        transition(components, id, "rejected", "recommender", reason=reason)
-    except ArticleNotFoundError as exc:
-        raise ValueError(f"article {id!r} not found") from exc
-    except (IllegalTransitionError, StaleStateError) as exc:
-        raise ValueError(str(exc)) from exc
-    return {"id": id, "to": "rejected"}
+    return _apply_recommender_transition(components, id, "rejected", reason=reason)
 
 
 def search_articles_impl(

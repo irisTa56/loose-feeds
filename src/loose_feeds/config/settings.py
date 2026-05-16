@@ -48,8 +48,8 @@ class AppSettings(BaseSettings):
     # and trigger duplicate ingest jobs). RISK-004 in plan/feature-mvp-1.md.
     scheduler_enabled: bool = True
     voyage_api_key: SecretStr | None = None
-    voyage_embed_model: str = "voyage-3"
-    # voyage-3 returns 1024-dim vectors natively. The model is Matryoshka-trained
+    voyage_embed_model: str = "voyage-4"
+    # voyage-4 returns 1024-dim vectors natively. The model is Matryoshka-trained
     # to also serve 256/512/2048 via truncation, but 1024 is the native untruncated
     # dim and the default the SDK returns when output_dimension is omitted.
     voyage_embed_dim: int = 1024

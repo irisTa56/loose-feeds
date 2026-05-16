@@ -14,7 +14,7 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.port == 8765
     assert s.ingest_interval_sec == 1800
     assert s.voyage_api_key is None
-    assert s.voyage_embed_model == "voyage-3"
+    assert s.voyage_embed_model == "voyage-4"
     assert s.voyage_embed_dim == 1024
     assert s.sites_toml_path is None
     assert s.data_dir == Path.home() / "Library" / "Application Support" / "loose-feeds"

@@ -94,7 +94,7 @@ class LanceVectorStore:
         if len(query_vec) != self.dim:
             raise ValueError(f"query vector dim {len(query_vec)} != expected {self.dim}")
         # CON-706: pin the distance metric to cosine. LanceDB defaults to L2,
-        # and `voyage-3` returns L2-normalized vectors, so L2 distance and
+        # and Voyage embeddings are L2-normalized, so L2 distance and
         # cosine distance occupy different threshold spaces. The anchor floor
         # threshold (ANCHOR_THRESHOLD_DISTANCE in domain/prefilter.py) is
         # derived as 1 - cos_sim and only makes sense under cosine.

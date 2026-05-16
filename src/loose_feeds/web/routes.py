@@ -54,6 +54,13 @@ ACTIONS: dict[str, Status] = {
     "rejected": "rejected",
 }
 
+_STATUS_DISPLAY_ORDER: tuple[Status, ...] = (
+    "pending",
+    "recommended",
+    "interested",
+    "rejected",
+)
+
 
 @router.get("/", response_class=HTMLResponse)
 def index(
@@ -134,6 +141,7 @@ def sites_health_detail(
     if not any(s.id == site_id for s in list_sites(state.components)):
         raise HTTPException(status_code=404, detail=f"unknown site {site_id!r}")
     feed_state = state.components.meta.get_feed_state(site_id)
+    counts = state.components.meta.count_by_status_for_source(site_id)
     return templates.TemplateResponse(
         request,
         "_health_detail.html",
@@ -147,6 +155,7 @@ def sites_health_detail(
             "last_entry_published_at": _format_ts(
                 feed_state.last_entry_published_at if feed_state else None
             ),
+            "status_counts": [(status, counts.get(status, 0)) for status in _STATUS_DISPLAY_ORDER],
         },
     )
 

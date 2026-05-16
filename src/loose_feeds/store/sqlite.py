@@ -219,6 +219,19 @@ class MetadataStore:
         row = cur.fetchone()
         return int(row["n"]) if row else 0
 
+    def count_by_status_for_source(self, source_id: str) -> dict[str, int]:
+        """Return per-status article counts for `source_id`.
+
+        Only counts rows where `articles.source_id` matches exactly — covers
+        feed / scrape ingest (pipeline writes `site.id` into `source_id`) but
+        not `submit_url` rows whose `source_hint` is a free-form string.
+        """
+        cur = self._conn.execute(
+            "SELECT status, COUNT(*) AS n FROM articles WHERE source_id = ? GROUP BY status",
+            (source_id,),
+        )
+        return {row["status"]: int(row["n"]) for row in cur.fetchall()}
+
     def transition_status(
         self,
         article_id: str,

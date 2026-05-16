@@ -90,7 +90,8 @@
     // close branch has no server interaction — htmx would either re-fetch
     // (which is what the previous version did, hence the "doesn't close"
     // bug) or require a contrived empty endpoint.
-    function toggleHealthDetail(btn, siteId) {
+    function toggleHealthDetail(btn) {
+      const siteId = btn.dataset.siteId;
       const target = document.getElementById('health-detail-' + siteId);
       if (!target || target.dataset.loading === '1') return;
       if (target.dataset.open === '1') {

@@ -3,9 +3,10 @@
     <strong>{{ s.name }}</strong>
     <button type="button"
             class="badge-health badge-{{ health }}"
+            data-site-id="{{ s.id }}"
             aria-expanded="false"
             aria-controls="health-detail-{{ s.id }}"
-            onclick="toggleHealthDetail(this, {{ s.id | tojson }})">{{ health }}</button>
+            onclick="toggleHealthDetail(this)">{{ health }}</button>
     <div class="meta">
       <code>{{ s.id }}</code> ·
       {% if s.feed_url %}

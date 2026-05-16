@@ -551,6 +551,47 @@ async def test_health_detail_returns_fragment(
     assert "last entry published" in body
 
 
+async def test_health_detail_includes_per_status_counts(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    await _seed_site(client)
+    meta = app_state.components.meta
+    # Two pending from this site, one interested from this site, one pending
+    # from a different source — only this site's rows must be counted.
+    meta.insert_article(
+        id="a1", canonical_url="https://example.com/a1", status="pending", source_id="hsite"
+    )
+    meta.insert_article(
+        id="a2", canonical_url="https://example.com/a2", status="pending", source_id="hsite"
+    )
+    meta.insert_article(
+        id="a3", canonical_url="https://example.com/a3", status="interested", source_id="hsite"
+    )
+    # Diversify foreign-source statuses so every zero-count assertion below
+    # is a real boundary check on the WHERE clause, not coincidence: if the
+    # source filter regressed, `rejected` and `recommended` would each pick
+    # up the stray row.
+    meta.insert_article(
+        id="a4", canonical_url="https://example.com/a4", status="rejected", source_id="other"
+    )
+    meta.insert_article(
+        id="a5",
+        canonical_url="https://example.com/a5",
+        status="recommended",
+        source_id="other",
+    )
+    resp = await client.get("/sites/hsite/health-detail")
+    assert resp.status_code == 200
+    body = resp.text
+    # Each status appears with its count in a <dt>/<dd> pair. Asserting on
+    # adjacent substrings rather than a regex keeps the failure message
+    # readable when the template layout shifts.
+    assert "<dt>pending</dt><dd>2</dd>" in body
+    assert "<dt>recommended</dt><dd>0</dd>" in body
+    assert "<dt>interested</dt><dd>1</dd>" in body
+    assert "<dt>rejected</dt><dd>0</dd>" in body
+
+
 async def test_health_detail_404_for_unknown_site(
     client: httpx.AsyncClient,
 ) -> None:
@@ -631,3 +672,25 @@ async def test_health_badge_is_a_button_with_aria(client: httpx.AsyncClient) -> 
     assert 'class="badge-health' in body
     assert 'aria-controls="health-detail-s1"' in body
     assert 'aria-expanded="false"' in body
+
+
+async def test_health_badge_onclick_attribute_is_well_formed(
+    client: httpx.AsyncClient,
+) -> None:
+    """Regression: interpolating the site id directly into the `onclick`
+    JS string (even via `tojson`) breaks the attribute because `tojson`
+    emits `"…"` which closes `onclick="…"` early — the click handler then
+    silently never fires. The id must flow through `data-site-id` and the
+    handler must read it from the element. This test pins both ends.
+    """
+    await _seed_three_sites(client)
+    resp = await client.get("/sites")
+    body = resp.text
+    # The attribute carries the id, not the JS string.
+    assert 'data-site-id="s1"' in body
+    # The onclick must be a bare function call — no string literals inside.
+    # `"` or `'` between `onclick="` and its closing `"` would be the bug.
+    import re
+
+    onclick_attrs = re.findall(r'onclick="([^"]*)"', body)
+    assert any(attr == "toggleHealthDetail(this)" for attr in onclick_attrs), onclick_attrs

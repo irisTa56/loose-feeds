@@ -363,6 +363,105 @@ def _rss_body(entry_links: list[str]) -> bytes:
     )
 
 
+async def test_dated_entry_count_reflects_pubdate_coverage(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """`dated_entry_count` mirrors how many feed entries had a parseable
+    `pubDate`/`updated`, so the registration UI can flag feeds where
+    ingest will fall back to source order (akash.network/blog.xml style)."""
+    mixed = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>Mixed</title>"
+        b"<item><title>a</title><link>https://example.com/a</link>"
+        b"<pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>"
+        b"<item><title>b</title><link>https://example.com/b</link></item>"
+        b"<item><title>c</title><link>https://example.com/c</link>"
+        b"<pubDate>Mon, 01 Jul 2024 00:00:00 GMT</pubDate></item>"
+        b"</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(
+                200, content=mixed, headers={"Content-Type": "application/rss+xml"}
+            )
+        return httpx.Response(
+            200, content=HTML_WITH_RSS_LINK, headers={"Content-Type": "text/html"}
+        )
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.entry_count == 3
+    assert cand.dated_entry_count == 2
+
+
+async def test_sample_urls_follow_ingest_order(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """Preview samples mirror the ingest order (`published_at` DESC, undated
+    tail in source order) so the operator's eyeball check at registration
+    matches what `per_pass_limit` will actually consume first."""
+    body = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>T</title>"
+        b"<item><title>old</title><link>https://example.com/old</link>"
+        b"<pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>"
+        b"<item><title>newest</title><link>https://example.com/new</link>"
+        b"<pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>"
+        b"<item><title>middle</title><link>https://example.com/mid</link>"
+        b"<pubDate>Mon, 01 Jul 2024 00:00:00 GMT</pubDate></item>"
+        b"</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(
+                200, content=body, headers={"Content-Type": "application/rss+xml"}
+            )
+        return httpx.Response(
+            200, content=HTML_WITH_RSS_LINK, headers={"Content-Type": "text/html"}
+        )
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    assert result.candidates[0].sample_urls == (
+        "https://example.com/new",
+        "https://example.com/mid",
+        "https://example.com/old",
+    )
+
+
+async def test_dated_entry_count_zero_for_feed_without_dates(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """Feed with no pubDate on any entry: `dated_entry_count == 0` so the UI
+    can warn the operator that ingest will use source order."""
+    no_dates = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>T</title>"
+        b"<item><title>a</title><link>https://example.com/a</link></item>"
+        b"<item><title>b</title><link>https://example.com/b</link></item>"
+        b"</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(
+                200, content=no_dates, headers={"Content-Type": "application/rss+xml"}
+            )
+        return httpx.Response(
+            200, content=HTML_WITH_RSS_LINK, headers={"Content-Type": "text/html"}
+        )
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c)
+    assert len(result.candidates) == 1
+    assert result.candidates[0].entry_count == 2
+    assert result.candidates[0].dated_entry_count == 0
+
+
 async def test_typical_path_probe_finds_hidden_rss(
     components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
 ) -> None:
@@ -525,6 +624,9 @@ async def test_scrape_detects_dominant_url_pattern(
     assert cand.entry_count == 60
     # DOM order preserved; first 5 only.
     assert cand.sample_urls == tuple(f"https://example.com/blog/post-{i}" for i in range(5))
+    # Scrape candidates carry no publish-date information; the UI uses this
+    # to suppress the "dates: M/N" row entirely for scrape kind.
+    assert cand.dated_entry_count == 0
 
 
 async def test_discover_non_html_body_returns_empty(

@@ -18,6 +18,19 @@
         {% endif %}
         <dt>title</dt><dd>{{ c.title }}</dd>
         <dt>entries</dt><dd>{{ c.entry_count }}</dd>
+        {% if c.feed_type in ("rss", "atom") %}
+          <dt>dates</dt>
+          <dd>
+            {{ c.dated_entry_count }}/{{ c.entry_count }}
+            {% if c.dated_entry_count == c.entry_count %}
+              (newest first at ingest)
+            {% elif c.dated_entry_count == 0 %}
+              <strong>(no publish dates &mdash; ingest follows source order)</strong>
+            {% else %}
+              <strong>(partial &mdash; dated entries first, undated tail in source order)</strong>
+            {% endif %}
+          </dd>
+        {% endif %}
       </dl>
       {% if c.sample_urls %}
         <details class="samples">

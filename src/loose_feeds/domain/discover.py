@@ -15,6 +15,7 @@ import logging
 import re
 import socket
 from dataclasses import dataclass
+from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
@@ -22,6 +23,7 @@ import httpx
 from selectolax.parser import HTMLParser
 
 from loose_feeds.domain.components import Components
+from loose_feeds.ingest.rss import entry_published_at
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +108,25 @@ class DiscoveryCandidate:
     # plus the regex it applies to in-host `<a href>` paths.
     index_url: str = ""
     article_url_pattern: str = ""
+    # How many of `entry_count` entries carried a parseable publication
+    # date. The ingest pipeline sorts dated entries first (see
+    # `ingest/rss.py::_parsed_to_entries`), so a value < `entry_count` means
+    # `per_pass_limit` will degrade to source order for the undated tail.
+    # Always 0 for scrape candidates (URL-pattern enumeration cannot derive
+    # a publication date).
+    dated_entry_count: int = 0
+
+
+class _ValidatedFeed(NamedTuple):
+    """Result of `_validate_candidate`. Named so adding a field doesn't
+    cascade through three tuple signatures in `_gather_validated`."""
+
+    feed_url: str
+    feed_type: str
+    title: str
+    entry_count: int
+    sample_urls: tuple[str, ...]
+    dated_entry_count: int
 
 
 @dataclass(frozen=True)
@@ -311,12 +332,19 @@ async def _validate_candidate(
     url: str,
     declared_type: str | None,
     http_client: httpx.AsyncClient,
-) -> tuple[str, str, str, int, tuple[str, ...]] | None:
-    """Return (feed_url, feed_type, title, entry_count, sample_urls) or None.
+) -> _ValidatedFeed | None:
+    """Validate `url` as a feed and return a `_ValidatedFeed` or `None`.
 
-    `feed_url` is the response's final URL after redirects. `sample_urls` is
-    up to 5 representative entry URLs taken from `parsed.entries[:5]` so the
-    caller can render them for human verification (REQ-303).
+    `feed_url` is the response's final URL after redirects. `sample_urls`
+    is up to 5 representative entry URLs in the order the ingest pipeline
+    will process them — i.e. `published_at` DESC with undated entries kept
+    in source order at the tail, matching `ingest/rss.py::_parsed_to_entries`.
+    This keeps "what the operator previews at registration" aligned with
+    "what `per_pass_limit` will actually consume first" (REQ-303).
+    `dated_entry_count` is how many of the parsed entries had a parseable
+    `published_parsed` / `updated_parsed`; surfaced at registration time so
+    the operator sees whether ingest can sort by date or will fall back to
+    source order.
     """
     try:
         resp = await _safe_fetch(url, http_client)
@@ -333,12 +361,29 @@ async def _validate_candidate(
     title = ""
     if feed_obj is not None:
         title = (getattr(feed_obj, "title", None) or "").strip()
+
+    # Mirror the ingest pipeline's order so the preview matches what
+    # `per_pass_limit` will consume first: dated entries DESC, undated tail
+    # in source order. The shared `entry_published_at` keeps the two sides
+    # from drifting on what counts as "dated".
+    timestamps = [entry_published_at(e) for e in entries]
+    dated_pairs = [(ts, e) for ts, e in zip(timestamps, entries, strict=True) if ts is not None]
+    undated = [e for ts, e in zip(timestamps, entries, strict=True) if ts is None]
+    dated_pairs.sort(key=lambda pair: pair[0], reverse=True)
+    ordered = [e for _, e in dated_pairs] + undated
     samples: list[str] = []
-    for entry in entries[:5]:
+    for entry in ordered[:5]:
         link = getattr(entry, "link", None)
         if link:
             samples.append(str(link))
-    return (resp.url, feed_type, title, len(entries), tuple(samples))
+    return _ValidatedFeed(
+        feed_url=resp.url,
+        feed_type=feed_type,
+        title=title,
+        entry_count=len(entries),
+        sample_urls=tuple(samples),
+        dated_entry_count=len(dated_pairs),
+    )
 
 
 _SLUG_TOKEN = "<slug>"
@@ -465,7 +510,7 @@ def _regex_for_cluster_key(key: str) -> str:
 async def _gather_validated(
     seed: list[tuple[str, str | None]],
     client: httpx.AsyncClient,
-) -> list[tuple[tuple[str, str | None], tuple[str, str, str, int, tuple[str, ...]]]]:
+) -> list[tuple[tuple[str, str | None], _ValidatedFeed]]:
     """Validate each (url, declared_type) seed in parallel; drop failures.
 
     Returns pairs of (seed, validation_result) for the candidates that
@@ -479,7 +524,7 @@ async def _gather_validated(
         *(_validate_candidate(u, t, client) for u, t in seed),
         return_exceptions=True,
     )
-    out: list[tuple[tuple[str, str | None], tuple[str, str, str, int, tuple[str, ...]]]] = []
+    out: list[tuple[tuple[str, str | None], _ValidatedFeed]] = []
     for entry, result in zip(seed, results, strict=True):
         if isinstance(result, BaseException) or result is None:
             continue
@@ -597,6 +642,10 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
                         sample_urls=tuple(cluster_urls[:5]),
                         index_url=final_url,
                         article_url_pattern=pattern,
+                        # URL-pattern enumeration can't derive a publish date;
+                        # explicit at the construction site rather than relying
+                        # on the dataclass default so the contract is local.
+                        dated_entry_count=0,
                     )
                 )
         elif clusters:
@@ -628,20 +677,20 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
     # we deliberately keep discovery free of sites.toml I/O.
     out: list[DiscoveryCandidate] = []
     for (seed_url, _), result in validated:
-        feed_url, feed_type, title, entry_count, samples = result
-        host = urlsplit(feed_url).hostname or urlsplit(seed_url).hostname or ""
+        host = urlsplit(result.feed_url).hostname or urlsplit(seed_url).hostname or ""
         base_id = _slugify_host(host)
         sid = _unique_id(base_id, {c.suggested_id for c in out})
-        name = title or html_title or host or feed_url
+        name = result.title or html_title or host or result.feed_url
         out.append(
             DiscoveryCandidate(
-                feed_url=feed_url,
-                feed_type=feed_type,
-                title=title,
-                entry_count=entry_count,
+                feed_url=result.feed_url,
+                feed_type=result.feed_type,
+                title=result.title,
+                entry_count=result.entry_count,
                 suggested_id=sid,
                 suggested_name=name,
-                sample_urls=samples,
+                sample_urls=result.sample_urls,
+                dated_entry_count=result.dated_entry_count,
             )
         )
 

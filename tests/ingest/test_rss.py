@@ -174,3 +174,90 @@ async def test_fetch_feed_skips_entries_without_link(meta: MetadataStore) -> Non
         entries = await fetch_feed(SITE, meta, client=client)
 
     assert [e.url for e in entries] == ["https://example.com/a"]
+
+
+async def test_fetch_feed_sorts_by_published_at_desc(meta: MetadataStore) -> None:
+    """Entries with parseable dates are returned newest-first; this guards the
+    `per_pass_limit` contract for sources whose source order is not reverse
+    chronological (e.g. akash.network/blog.xml is sorted by title)."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>old</title><link>https://example.com/old</link>
+  <pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>
+<item><title>newest</title><link>https://example.com/new</link>
+  <pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>
+<item><title>middle</title><link>https://example.com/mid</link>
+  <pubDate>Mon, 01 Jul 2024 00:00:00 GMT</pubDate></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == [
+        "https://example.com/new",
+        "https://example.com/mid",
+        "https://example.com/old",
+    ]
+
+
+async def test_fetch_feed_equal_published_at_preserves_source_order(
+    meta: MetadataStore,
+) -> None:
+    """When multiple entries share the exact same `pubDate` (e.g. a bulk
+    import stamped at midnight UTC), the stable sort keeps their source
+    order — otherwise `per_pass_limit` consumption becomes non-deterministic
+    across passes."""
+    same_date = "Wed, 01 Jan 2025 00:00:00 GMT"
+    feed_xml = f"""<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>first</title><link>https://example.com/a</link>
+  <pubDate>{same_date}</pubDate></item>
+<item><title>second</title><link>https://example.com/b</link>
+  <pubDate>{same_date}</pubDate></item>
+<item><title>third</title><link>https://example.com/c</link>
+  <pubDate>{same_date}</pubDate></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == [
+        "https://example.com/a",
+        "https://example.com/b",
+        "https://example.com/c",
+    ]
+
+
+async def test_fetch_feed_undated_entries_keep_source_order_at_tail(
+    meta: MetadataStore,
+) -> None:
+    """Mixed: dated entries come first sorted desc, undated entries keep
+    their original source order at the tail (stable sort)."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>no-date-first</title><link>https://example.com/u1</link></item>
+<item><title>dated-old</title><link>https://example.com/d1</link>
+  <pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>
+<item><title>no-date-second</title><link>https://example.com/u2</link></item>
+<item><title>dated-new</title><link>https://example.com/d2</link>
+  <pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == [
+        "https://example.com/d2",
+        "https://example.com/d1",
+        "https://example.com/u1",
+        "https://example.com/u2",
+    ]

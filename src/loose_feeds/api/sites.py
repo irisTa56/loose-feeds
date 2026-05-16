@@ -95,6 +95,7 @@ class DiscoveryCandidateOut(BaseModel):
     sample_urls: list[str] = []
     index_url: str = ""
     article_url_pattern: str = ""
+    dated_entry_count: int = 0
 
 
 class DiscoveryResultOut(BaseModel):
@@ -174,6 +175,7 @@ async def post_discover(
                 sample_urls=list(c.sample_urls),
                 index_url=c.index_url,
                 article_url_pattern=c.article_url_pattern,
+                dated_entry_count=c.dated_entry_count,
             )
             for c in result.candidates
         ],

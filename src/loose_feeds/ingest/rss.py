@@ -21,10 +21,19 @@ class FeedEntry:
     published_at: int | None
 
 
-def _entry_published_at(entry: object) -> int | None:
-    # feedparser returns *_parsed as UTC time.struct_time. time.mktime() would
-    # interpret them as local time and shift by the host TZ offset, so use
-    # calendar.timegm to keep the UTC contract.
+def entry_published_at(entry: object) -> int | None:
+    """Extract a UTC unix timestamp from a feedparser entry, or None.
+
+    Shared with `domain/discover.py` so the registration preview and the
+    ingest pipeline agree on what counts as "dated" and on the resulting
+    chronological order. If you teach this to recognize a new date field,
+    both the dated-count surfaced at registration and the per-pass order
+    update together — the whole point of having a single helper.
+
+    feedparser returns `*_parsed` as UTC `time.struct_time`. `time.mktime()`
+    would interpret them as local time and shift by the host TZ offset, so
+    use `calendar.timegm` to keep the UTC contract.
+    """
     for key in ("published_parsed", "updated_parsed"):
         v = getattr(entry, key, None)
         if v:
@@ -56,10 +65,21 @@ def _parsed_to_entries(parsed: object, site_id: str) -> list[FeedEntry]:
                 url=str(link),
                 title=getattr(entry, "title", None) or None,
                 summary=getattr(entry, "summary", None) or None,
-                published_at=_entry_published_at(entry),
+                published_at=entry_published_at(entry),
             )
         )
-    return out
+    # Stable sort by published_at DESC so `per_pass_limit` consumes newest
+    # entries first when the source order is something other than reverse
+    # chronological (e.g. akash.network/blog.xml is sorted by title). Entries
+    # without a parseable date keep their source order at the tail — the
+    # discover-side `dated_entry_count` surfaces this to the operator at
+    # registration time so the fallback is visible. Two passes (rather than
+    # one tuple key with an `or 0` fallback) so an entry with `published_at
+    # == 0` (epoch) is not silently sort-keyed alongside undated entries.
+    dated = [e for e in out if e.published_at is not None]
+    undated = [e for e in out if e.published_at is None]
+    dated.sort(key=lambda e: e.published_at if e.published_at is not None else 0, reverse=True)
+    return dated + undated
 
 
 async def fetch_feed(

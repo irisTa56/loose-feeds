@@ -134,15 +134,15 @@ def test_recommended_to_interested_invalidates_centroid(components: Components) 
     calls = {"n": 0}
     import loose_feeds.domain.prefilter as pre_mod
 
-    real = pre_mod._compute_centroid
+    real = pre_mod._compute_centroid_payload
 
-    def counting(c: Components) -> list[float] | None:
+    def counting(c: Components) -> pre_mod.CentroidPayload:
         calls["n"] += 1
         return real(c)
 
-    pre_mod._compute_centroid = counting  # type: ignore[attr-defined]
+    pre_mod._compute_centroid_payload = counting  # type: ignore[attr-defined]
     try:
-        # Populate cache (empty interested history -> None, but the call counts).
+        # Populate cache (empty interested history -> fallback payload, but the call counts).
         components.get_centroid()
         assert calls["n"] == 1
         components.get_centroid()
@@ -153,7 +153,7 @@ def test_recommended_to_interested_invalidates_centroid(components: Components) 
         components.get_centroid()
         assert calls["n"] == 2  # recomputed after invalidation
     finally:
-        pre_mod._compute_centroid = real  # type: ignore[attr-defined]
+        pre_mod._compute_centroid_payload = real  # type: ignore[attr-defined]
 
 
 def test_non_interested_transitions_do_not_invalidate_centroid(
@@ -168,13 +168,13 @@ def test_non_interested_transitions_do_not_invalidate_centroid(
     calls = {"n": 0}
     import loose_feeds.domain.prefilter as pre_mod
 
-    real = pre_mod._compute_centroid
+    real = pre_mod._compute_centroid_payload
 
-    def counting(c: Components) -> list[float] | None:
+    def counting(c: Components) -> pre_mod.CentroidPayload:
         calls["n"] += 1
         return real(c)
 
-    pre_mod._compute_centroid = counting  # type: ignore[attr-defined]
+    pre_mod._compute_centroid_payload = counting  # type: ignore[attr-defined]
     try:
         components.get_centroid()
         assert calls["n"] == 1
@@ -185,4 +185,4 @@ def test_non_interested_transitions_do_not_invalidate_centroid(
         components.get_centroid()
         assert calls["n"] == 1  # still cached — neither edge touched `interested`
     finally:
-        pre_mod._compute_centroid = real  # type: ignore[attr-defined]
+        pre_mod._compute_centroid_payload = real  # type: ignore[attr-defined]

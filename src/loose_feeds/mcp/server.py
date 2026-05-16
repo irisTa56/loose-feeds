@@ -26,7 +26,12 @@ from loose_feeds.store.vector import LanceVectorStore
 logger = logging.getLogger(__name__)
 
 PrefilterStrategy = Literal["none", "vector_topk", "hybrid"]
-StrategyApplied = Literal["none", "vector_topk_centroid", "vector_topk_fallback_history"]
+StrategyApplied = Literal[
+    "none",
+    "vector_topk_clusters",
+    "vector_topk_single_centroid",
+    "vector_topk_fallback_history",
+]
 
 
 def _article_summary(article: Article) -> dict[str, Any]:
@@ -38,6 +43,23 @@ def _article_summary(article: Article) -> dict[str, Any]:
         "summary": article.summary,
         "fetched_at": article.fetched_at,
         "created_at": article.created_at,
+    }
+
+
+def _empty_prefilter_metadata() -> dict[str, Any]:
+    """Per-item triage fields with default values.
+
+    Used by the `prefilter_strategy="none"` branch so the response shape is
+    uniform across strategies (REQ-810). The dict-mapping does NOT widen
+    `_article_summary` per REQ-811 — `get_user_history` / `search_articles`
+    continue to use the bare-article shape.
+    """
+    return {
+        "cluster_id": None,
+        "centroid_distance": None,
+        "nearest_interested_distance": None,
+        "matched_anchors": [],
+        "is_exploration": False,
     }
 
 
@@ -66,20 +88,35 @@ def list_pending_articles_impl(
     detect an unbounded response and adjust prompt budget.
     """
     strategy_applied: StrategyApplied
+    items: list[dict[str, Any]]
     if prefilter_strategy == "none":
         rows = components.meta.list_by_status("pending", limit=limit, since=since)
         strategy_applied = "none"
+        items = [{**_article_summary(a), **_empty_prefilter_metadata()} for a in rows]
     elif prefilter_strategy == "vector_topk":
-        rows, strategy_applied = prefilter_vector_topk(components, limit=limit, since=since)
+        prefilter_items, strategy_applied = prefilter_vector_topk(
+            components, limit=limit, since=since
+        )
+        items = [
+            {
+                **_article_summary(it.article),
+                "cluster_id": it.cluster_id,
+                "centroid_distance": it.centroid_distance,
+                "nearest_interested_distance": it.nearest_interested_distance,
+                "matched_anchors": list(it.matched_anchors),
+                "is_exploration": it.is_exploration,
+            }
+            for it in prefilter_items
+        ]
     elif prefilter_strategy == "hybrid":
-        # Phase 2 ships the negative centroid + time decay. Until then the
-        # runtime guard rejects the literal so out-of-band clients can't
-        # silently get the wrong behavior.
+        # Until the negative centroid + time decay ship, the runtime guard
+        # rejects the literal so out-of-band clients can't silently get the
+        # wrong behavior.
         raise ValueError("prefilter_strategy='hybrid' is not supported until Phase 2")
     else:  # pragma: no cover — Literal narrows this away at the schema layer
         raise ValueError(f"unknown prefilter_strategy={prefilter_strategy!r}")
     return {
-        "items": [_article_summary(a) for a in rows],
+        "items": items,
         "current_recommended_count": components.meta.count_by_status("recommended"),
         "strategy_applied": strategy_applied,
     }

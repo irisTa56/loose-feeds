@@ -102,7 +102,7 @@ def test_below_history_threshold_returns_unfiltered_pending(components: Componen
 
     items, strategy = prefilter_vector_topk(components, limit=10, since=None)
     assert strategy == "vector_topk_fallback_history"
-    assert {a.id for a in items} == {_aid(100 + i) for i in range(5)}
+    assert {it.article.id for it in items} == {_aid(100 + i) for i in range(5)}
 
 
 def test_centroid_ranks_pending_by_similarity(components: Components) -> None:
@@ -121,8 +121,8 @@ def test_centroid_ranks_pending_by_similarity(components: Components) -> None:
     _seed_article(components, aid=far, status="pending", vector=_unit(999, axis=5))
 
     items, strategy = prefilter_vector_topk(components, limit=10, since=None)
-    assert strategy == "vector_topk_centroid"
-    ids = [a.id for a in items]
+    assert strategy == "vector_topk_single_centroid"
+    ids = [it.article.id for it in items]
     # Both pending should appear; the near-centroid one should come earlier.
     assert near in ids and far in ids
     assert ids.index(near) < ids.index(far)
@@ -149,7 +149,7 @@ def test_since_filter_respected(components: Components) -> None:
     )
 
     items, _ = prefilter_vector_topk(components, limit=10, since=50)
-    ids = {a.id for a in items}
+    ids = {it.article.id for it in items}
     assert new in ids
     assert boundary in ids
     assert old not in ids
@@ -187,15 +187,16 @@ def test_anchor_floor_force_inserts_outside_topn(components: Components) -> None
     sim = sum(a * b for a, b in zip(anchor_vec_list, anchor_vec_list, strict=False))
     assert math.isclose(sim, 1.0, abs_tol=1e-5)
 
-    items, strategy = prefilter_vector_topk(components, limit=3, since=None)
-    assert strategy == "vector_topk_centroid"
-    ids = [a.id for a in items]
+    items, strategy = prefilter_vector_topk(components, limit=10, since=None)
+    assert strategy == "vector_topk_single_centroid"
+    ids = [it.article.id for it in items]
     assert forced in ids
-    # Anchor-forced articles come first per REQ-704 step 6.
+    # Anchor-forced articles come first (PAT-803 ordering preserves the
+    # recall-safety semantic under truncation by the caller).
     assert ids[0] == forced
-    # And the centroid set still fills up to `limit`.
+    # The remaining slots are filled by the centroid set (5 axis=0 pendings).
     centroid_ids = [i for i in ids if i != forced]
-    assert len(centroid_ids) == 3
+    assert len(centroid_ids) == 5
 
 
 def test_anchor_floor_does_not_duplicate_centroid_hit(components: Components) -> None:
@@ -219,7 +220,7 @@ def test_anchor_floor_does_not_duplicate_centroid_hit(components: Components) ->
     )
 
     items, _ = prefilter_vector_topk(components, limit=10, since=None)
-    ids = [a.id for a in items]
+    ids = [it.article.id for it in items]
     assert ids.count(overlap) == 1
 
 
@@ -254,7 +255,7 @@ def test_anchor_above_threshold_does_not_force_insert(components: Components) ->
     )
 
     items, _ = prefilter_vector_topk(components, limit=10, since=None)
-    ids = [a.id for a in items]
+    ids = [it.article.id for it in items]
     # Both pending rows are present via the centroid path.
     assert set(ids) == {near_centroid, off_axis}
     # Order is centroid-by-distance (near_centroid first), NOT anchor-first.

@@ -170,7 +170,7 @@ def test_list_pending_articles_vector_topk_centroid_path(
     )
 
     result = list_pending_articles_impl(components, limit=2, prefilter_strategy="vector_topk")
-    assert result["strategy_applied"] == "vector_topk_centroid"
+    assert result["strategy_applied"] == "vector_topk_single_centroid"
     ids = [it["id"] for it in result["items"]]
     # `forced` is present ONLY because the anchor floor fired — the centroid
     # over-fetch of 8 is filled entirely by interested rows, which the

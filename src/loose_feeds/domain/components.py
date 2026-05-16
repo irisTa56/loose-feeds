@@ -13,6 +13,7 @@ from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import VectorStore
 
 if TYPE_CHECKING:
+    from loose_feeds.domain.prefilter import CentroidPayload
     from loose_feeds.store.sqlite import Anchor
 
 
@@ -39,31 +40,36 @@ class Components:
     http_client: httpx.AsyncClient
     sites_toml_path: Path | None = None
 
-    _centroid: list[float] | None = field(default=None, init=False, repr=False)
+    _centroid_payload: CentroidPayload | None = field(default=None, init=False, repr=False)
     _centroid_loaded: bool = field(default=False, init=False, repr=False)
     _anchors: list[tuple[Anchor, list[float]]] | None = field(default=None, init=False, repr=False)
     _centroid_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _anchors_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
-    def get_centroid(self) -> list[float] | None:
-        """Return the cached positive-interest centroid, computing on first call.
+    def get_centroid(self) -> CentroidPayload:
+        """Return the cached centroid payload, computing on first call.
 
-        `None` means the `interested` history is below `HISTORY_THRESHOLD` —
-        the caller (`prefilter_vector_topk`) interprets this as "fall back to
-        unfiltered pending."
+        The payload's `mode` field communicates cold-start gradation:
+        `fallback_history` (below `HISTORY_THRESHOLD` — caller treats as
+        unfiltered pending), `single` (single-mean centroid), or `clusters`
+        (multi-modal k-means).
         """
         # Local import to avoid circular: prefilter imports Components.
-        from loose_feeds.domain.prefilter import _compute_centroid
+        from loose_feeds.domain.prefilter import _compute_centroid_payload
 
         with self._centroid_lock:
             if not self._centroid_loaded:
-                self._centroid = _compute_centroid(self)
+                self._centroid_payload = _compute_centroid_payload(self)
                 self._centroid_loaded = True
-            return self._centroid
+            # `_compute_centroid_payload` always returns a CentroidPayload;
+            # the `| None` covers only the pre-load state, which the
+            # `_centroid_loaded` flag has just cleared.
+            assert self._centroid_payload is not None
+            return self._centroid_payload
 
     def invalidate_centroid_cache(self) -> None:
         with self._centroid_lock:
-            self._centroid = None
+            self._centroid_payload = None
             self._centroid_loaded = False
 
     def get_anchors(self) -> list[tuple[Anchor, list[float]]]:

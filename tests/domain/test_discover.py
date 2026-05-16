@@ -433,6 +433,89 @@ async def test_sample_urls_follow_ingest_order(
     )
 
 
+async def test_discover_applies_max_article_age_filter_to_preview(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """When `max_article_age_days` is set, the preview reflects what ingest will
+    actually consume: out-of-window dated entries drop from `entry_count`,
+    `dated_entry_count`, and `sample_urls`; undated entries pass through.
+
+    Two in-window dated entries with different pubDates pin the
+    "filter before ordering" invariant — a refactor that orders the raw
+    entries then truncates the top 5 would still pass an assertion with
+    only one in-window dated entry. With two, the ordering must put the
+    newer in-window entry first AND the year-0001 entry must be gone."""
+    mixed = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>T</title>"
+        b"<item><title>year-0001</title><link>https://example.com/a</link>"
+        b"<pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>"
+        b"<item><title>recent-older</title><link>https://example.com/b</link>"
+        b"<pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>"
+        b"<item><title>recent-newer</title><link>https://example.com/d</link>"
+        b"<pubDate>Sat, 01 Mar 2025 00:00:00 GMT</pubDate></item>"
+        b"<item><title>undated</title><link>https://example.com/c</link></item>"
+        b"</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(
+                200, content=mixed, headers={"Content-Type": "application/rss+xml"}
+            )
+        return httpx.Response(
+            200, content=HTML_WITH_RSS_LINK, headers={"Content-Type": "text/html"}
+        )
+
+    c = components_factory(handler)
+    # 100-year window: drops year-0001, keeps year-2025 regardless of system
+    # clock at test time (see test_fetch_feed_drops_dated_entries_older_than_max_age).
+    result = await discover_site("https://example.com/", c, max_article_age_days=365 * 100)
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.entry_count == 3
+    assert cand.dated_entry_count == 2
+    # March-2025 (newer dated) first, then January-2025, then undated tail.
+    # If filter ran after ordering, the year-0001 entry would steal the top
+    # slot (year-0001 is the absolute newest in DESC if we sort the raw set
+    # incorrectly — wait, no: year-0001 is the oldest. The actual trap is
+    # the opposite: if filter ran after `[:5]` truncation, a feed with many
+    # year-0001 entries followed by recent ones could surface only year-0001
+    # in the slice and then filter to empty. Locking entry_count=3 plus the
+    # full sample tuple guards both failure modes.)
+    assert cand.sample_urls == (
+        "https://example.com/d",
+        "https://example.com/b",
+        "https://example.com/c",
+    )
+
+
+async def test_discover_max_age_dropping_all_entries_excludes_candidate(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """If the age filter empties the entry list, the candidate is dropped — same
+    contract as a feed that parsed with zero entries. The preview must NOT
+    surface a candidate whose actual ingest would yield nothing, otherwise the
+    operator registers a site that produces no articles."""
+    all_old = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>T</title>"
+        b"<item><title>old</title><link>https://example.com/a</link>"
+        b"<pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>"
+        b"</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        # Same RSS body for any path: layer (a) and any layer (c) probe
+        # arrive at the same all-filtered-out feed.
+        return httpx.Response(200, content=all_old, headers={"Content-Type": "application/rss+xml"})
+
+    c = components_factory(handler)
+    # 100-year window drops the year-0001 entry deterministically.
+    result = await discover_site("https://example.com/feed.xml", c, max_article_age_days=365 * 100)
+    assert result.candidates == ()
+
+
 async def test_dated_entry_count_zero_for_feed_without_dates(
     components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
 ) -> None:

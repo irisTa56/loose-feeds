@@ -43,6 +43,7 @@ def make_ingest_job(
             embedder,
             sites,
             ingest_interval_sec=settings.ingest_interval_sec,
+            max_article_age_days=settings.max_article_age_days,
         )
         logger.info(
             "ingest complete: fetched=%d new=%d dup=%d failed=%d "

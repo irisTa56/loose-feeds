@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +38,17 @@ class AppSettings(BaseSettings):
     # dim and the default the SDK returns when output_dimension is omitted.
     voyage_embed_dim: int = 1024
     sites_toml_path: Path | None = None
+    # Drop feed entries whose source-side `published_at` is older than this
+    # window. Applies only to entries that carry a parseable date — undated
+    # entries pass through unchanged so feeds that legitimately omit dates
+    # are not silently filtered. `None` disables the filter (default). The
+    # motivating case is feeds like Hugo's `index.xml` for an undated docs
+    # site, which emits `pubDate: Mon, 01 Jan 0001 00:00:00 +0000` for every
+    # page and would otherwise pollute the pending queue on every pass.
+    # `PositiveInt` rejects `0` at config load — "drop every dated entry"
+    # has no operational meaning and would only mask the
+    # `if max_article_age_days` truthiness footgun at the use sites.
+    max_article_age_days: PositiveInt | None = None
 
     @property
     def resolved_sites_toml_path(self) -> Path:

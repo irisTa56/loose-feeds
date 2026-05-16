@@ -227,7 +227,11 @@ async def ui_sites_discover(
     url: Annotated[str, Form()],
 ) -> HTMLResponse:
     try:
-        result = await discover_site(url, state.components)
+        result = await discover_site(
+            url,
+            state.components,
+            max_article_age_days=state.settings.max_article_age_days,
+        )
     except DiscoveryRejection as exc:
         # `DiscoveryRejection` subclasses `DiscoveryError`, so without this
         # branch the `_render_error` fallback would map it to 502. The JSON

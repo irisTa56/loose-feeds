@@ -27,6 +27,7 @@ async def trigger_ingest(
             state.components.embedder,
             sites,
             ingest_interval_sec=state.settings.ingest_interval_sec,
+            max_article_age_days=state.settings.max_article_age_days,
             http_client=state.components.http_client,
         )
         logger.info(

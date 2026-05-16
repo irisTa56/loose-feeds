@@ -34,6 +34,31 @@ def test_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert s.voyage_api_key.get_secret_value() == "secret-key"
 
 
+def test_max_article_age_days_rejects_zero_and_negative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`max_article_age_days=0` would silently mean 'drop every dated entry',
+    which has no operational meaning, and `0` also collides with the
+    `if max_article_age_days` truthiness pattern that would otherwise quietly
+    re-enable 'filter off' at the use sites. Pydantic's `PositiveInt`
+    rejection makes the invalid value impossible to construct."""
+    monkeypatch.setenv("LOOSE_FEEDS_MAX_ARTICLE_AGE_DAYS", "0")
+    with pytest.raises(ValueError):
+        AppSettings()
+    monkeypatch.setenv("LOOSE_FEEDS_MAX_ARTICLE_AGE_DAYS", "-1")
+    with pytest.raises(ValueError):
+        AppSettings()
+
+
+def test_max_article_age_days_accepts_positive_and_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOOSE_FEEDS_MAX_ARTICLE_AGE_DAYS", raising=False)
+    assert AppSettings().max_article_age_days is None
+    monkeypatch.setenv("LOOSE_FEEDS_MAX_ARTICLE_AGE_DAYS", "30")
+    assert AppSettings().max_article_age_days == 30
+
+
 def test_resolved_sites_toml_path_explicit_wins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

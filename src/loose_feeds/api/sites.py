@@ -138,7 +138,11 @@ async def post_discover(
     state: Annotated[AppState, Depends(get_state)],
 ) -> DiscoveryResultOut:
     try:
-        result = await discover_site(str(body.url), state.components)
+        result = await discover_site(
+            str(body.url),
+            state.components,
+            max_article_age_days=state.settings.max_article_age_days,
+        )
     except DiscoveryRejection as exc:
         # `reason` is the machine-readable category; the HTTP code is fixed
         # at 422 because the URL is well-formed but the site is structurally

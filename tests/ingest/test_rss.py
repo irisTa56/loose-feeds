@@ -176,6 +176,194 @@ async def test_fetch_feed_skips_entries_without_link(meta: MetadataStore) -> Non
     assert [e.url for e in entries] == ["https://example.com/a"]
 
 
+async def test_fetch_feed_resolves_relative_entry_links(meta: MetadataStore) -> None:
+    """Feeds without `xml:base` sometimes emit relative `<link>` paths even when
+    the channel-level `<link>` is absolute (the actual shape behind the original
+    bug report). feedparser hands the entry link back verbatim; the ingester
+    resolves it against the feed URL so downstream `httpx.get` doesn't raise
+    `unknown url type` and the failure UI carries an identifiable host."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>rel</title><link>/blog/2019/09/25/2.7.0/</link><description>y</description></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == ["https://example.com/blog/2019/09/25/2.7.0/"]
+
+
+async def test_fetch_feed_resolves_against_redirected_feed_url(
+    meta: MetadataStore,
+) -> None:
+    """When the feed URL 301s to a different host, relative entry links must
+    resolve against the *post-redirect* URL — that is the host that's actually
+    serving the entries, and the host the operator needs to see in the failure
+    UI. Resolving against `site.feed_url` instead would silently rewrite every
+    entry to the stale pre-redirect host."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://new.example.org/</link><description>x</description>
+<item><title>rel</title><link>/posts/42</link><description>y</description></item>
+</channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "example.com":
+            return httpx.Response(301, headers={"Location": "https://new.example.org/feed.xml"})
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == ["https://new.example.org/posts/42"]
+
+
+async def test_fetch_feed_preserves_cross_host_entry_links(meta: MetadataStore) -> None:
+    """Syndication aggregators legitimately point entries at third-party hosts;
+    REQ-002 dedupe handles the resulting overlap across sites. Locks in the
+    intentional asymmetry vs. `ingest/scrape.py` (which enforces same-host
+    because `sites.toml` binds a single index host)."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>off</title><link>https://other.example.net/a</link><description>y</description></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == ["https://other.example.net/a"]
+
+
+async def test_fetch_feed_drops_non_http_entry_links(meta: MetadataStore) -> None:
+    """`javascript:` / `mailto:` and similar non-http(s) links would round-trip
+    through `urljoin` unchanged and explode in httpx; drop them at ingest."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>js</title><link>javascript:void(0)</link><description>y</description></item>
+<item><title>ok</title><link>https://example.com/a</link><description>z</description></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == ["https://example.com/a"]
+
+
+async def test_fetch_feed_drops_dated_entries_older_than_max_age(
+    meta: MetadataStore,
+) -> None:
+    """`max_article_age_days` filters dated entries whose `published_at` is
+    older than the cutoff. Undated entries pass through. The motivating case
+    is Hugo's `index.xml` for an undated docs site emitting
+    `pubDate: Mon, 01 Jan 0001 ...` for every page; the year-0001 timestamp
+    is a large negative epoch and gets dropped here."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>year-0001</title><link>https://example.com/a</link>
+  <pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>
+<item><title>recent</title><link>https://example.com/b</link>
+  <pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>
+<item><title>undated</title><link>https://example.com/c</link></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    # Use a 100-year window so year-2025 stays in regardless of when the test
+    # actually runs (avoids a system-clock-dependent assertion). The point of
+    # the filter is to drop the year-0001 Hugo placeholder, not to enforce a
+    # specific recency threshold.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client, max_article_age_days=365 * 100)
+
+    assert [e.url for e in entries] == [
+        "https://example.com/b",
+        "https://example.com/c",
+    ]
+
+
+async def test_fetch_feed_records_last_entry_published_from_unfiltered_set(
+    meta: MetadataStore,
+) -> None:
+    """`last_entry_published_at` is the *declared* latest pubDate, computed
+    before the age filter runs. Site-health uses `last_new_article_at` for the
+    staleness badge — `last_entry_published_at` is informational metadata on
+    the detail page. Computing it from the unfiltered set preserves the
+    diagnostic signal: a Hugo year-0001 feed shows year-0001 here (telling
+    the operator why `max_article_age_days` is doing work), and a feed whose
+    newest entry is older than the configured window still shows that age
+    (so the operator can see the feed has gone quiet)."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>old</title><link>https://example.com/a</link>
+  <pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>
+<item><title>kept</title><link>https://example.com/b</link>
+  <pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # Window dropping the year-0001 entry but keeping year-2025.
+        entries = await fetch_feed(SITE, meta, client=client, max_article_age_days=365 * 100)
+
+    # year-0001 is filtered out of the returned entries...
+    assert [e.url for e in entries] == ["https://example.com/b"]
+    # ...but the feed-state row records the unfiltered max — in this case the
+    # year-2025 entry, which is the actual latest declared pubDate.
+    state = meta.get_feed_state("ex")
+    assert state is not None
+    assert state.last_entry_published_at is not None
+    # 2025-01-01 UTC is 1735689600.
+    assert state.last_entry_published_at == 1735689600
+
+
+async def test_fetch_feed_max_age_none_passes_all_entries(meta: MetadataStore) -> None:
+    """`max_article_age_days=None` (default) disables the filter; even the
+    year-0001 placeholder gets through. Pins the opt-in contract."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>year-0001</title><link>https://example.com/a</link>
+  <pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == ["https://example.com/a"]
+
+
+async def test_fetch_feed_drops_fragment_only_entry_links(meta: MetadataStore) -> None:
+    """`<link>#section</link>` resolves to `feed_url#section` and then loses
+    its fragment via `canonicalize`, leaving a phantom article record keyed at
+    the feed URL itself. Drop fragment-only hrefs at the resolver."""
+    feed_xml = """<?xml version="1.0"?><rss version="2.0"><channel>
+<title>F</title><link>https://example.com/</link><description>x</description>
+<item><title>frag</title><link>#section</link><description>y</description></item>
+<item><title>ok</title><link>https://example.com/a</link><description>z</description></item>
+</channel></rss>"""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=feed_xml.encode("utf-8"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        entries = await fetch_feed(SITE, meta, client=client)
+
+    assert [e.url for e in entries] == ["https://example.com/a"]
+
+
 async def test_fetch_feed_sorts_by_published_at_desc(meta: MetadataStore) -> None:
     """Entries with parseable dates are returned newest-first; this guards the
     `per_pass_limit` contract for sources whose source order is not reverse

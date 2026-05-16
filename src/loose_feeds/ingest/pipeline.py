@@ -44,6 +44,7 @@ _FAILURE_BACKOFF_MAX_SECONDS = 86400
 # guard required.
 DEFAULT_INGEST_INTERVAL_SEC: int = AppSettings.model_fields["ingest_interval_sec"].default
 DEFAULT_HTTP_TIMEOUT_SEC: float = AppSettings.model_fields["http_timeout_sec"].default
+DEFAULT_MAX_ARTICLE_AGE_DAYS: int | None = AppSettings.model_fields["max_article_age_days"].default
 
 
 def _backoff_seconds(failure_count: int, *, base_seconds: int) -> int:
@@ -99,6 +100,7 @@ async def run_ingest(
     sites: list[SiteConfig],
     *,
     ingest_interval_sec: int = DEFAULT_INGEST_INTERVAL_SEC,
+    max_article_age_days: int | None = DEFAULT_MAX_ARTICLE_AGE_DAYS,
     http_client: httpx.AsyncClient | None = None,
 ) -> IngestReport:
     """Run one ingest pass: feed fetch -> entry enumeration -> dedupe ->
@@ -126,9 +128,18 @@ async def run_ingest(
     try:
         for site in sites:
             if site.kind == "scrape":
+                # Scrape entries have no `published_at` (URL-pattern enumeration
+                # cannot derive one), so `max_article_age_days` is a no-op here
+                # by construction — the filter only drops entries with a
+                # parseable date.
                 entries = await fetch_scrape(site, meta, client=http_client)
             else:
-                entries = await fetch_feed(site, meta, client=http_client)
+                entries = await fetch_feed(
+                    site,
+                    meta,
+                    client=http_client,
+                    max_article_age_days=max_article_age_days,
+                )
             fetched += len(entries)
             # REQ-305 / GUD-302: per-pass rate limit on *new* entries. Dedupe
             # against existing canonical URLs happens inside `_process_entry`,

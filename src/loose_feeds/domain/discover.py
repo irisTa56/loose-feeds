@@ -14,6 +14,7 @@ import ipaddress
 import logging
 import re
 import socket
+import time
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
@@ -23,6 +24,7 @@ import httpx
 from selectolax.parser import HTMLParser
 
 from loose_feeds.domain.components import Components
+from loose_feeds.domain.url import resolve_link
 from loose_feeds.ingest.rss import entry_published_at
 
 logger = logging.getLogger(__name__)
@@ -332,6 +334,8 @@ async def _validate_candidate(
     url: str,
     declared_type: str | None,
     http_client: httpx.AsyncClient,
+    *,
+    age_cutoff_ts: int | None = None,
 ) -> _ValidatedFeed | None:
     """Validate `url` as a feed and return a `_ValidatedFeed` or `None`.
 
@@ -345,6 +349,11 @@ async def _validate_candidate(
     `published_parsed` / `updated_parsed`; surfaced at registration time so
     the operator sees whether ingest can sort by date or will fall back to
     source order.
+
+    `age_cutoff_ts` mirrors `ingest/rss.py::_parsed_to_entries`: dated entries
+    older than the cutoff are excluded from `sample_urls`, `entry_count`, and
+    `dated_entry_count` so the preview reflects what ingest will actually
+    consume. Undated entries pass through. `None` disables the filter.
     """
     try:
         resp = await _safe_fetch(url, http_client)
@@ -352,8 +361,8 @@ async def _validate_candidate(
         logger.info("candidate fetch dropped %s: %s", url, exc)
         return None
     parsed = feedparser.parse(resp.content)
-    entries = getattr(parsed, "entries", []) or []
-    if len(entries) < 1:
+    raw_entries = getattr(parsed, "entries", []) or []
+    if len(raw_entries) < 1:
         return None
     content_type = declared_type or resp.headers.get("Content-Type", "")
     feed_type = _classify_feed_type(content_type, getattr(parsed, "version", "") or "")
@@ -362,20 +371,41 @@ async def _validate_candidate(
     if feed_obj is not None:
         title = (getattr(feed_obj, "title", None) or "").strip()
 
+    # Apply the same age filter the ingest pipeline applies (see
+    # `ingest/rss.py::_parsed_to_entries`) so the preview reflects what
+    # `run_ingest` will actually consume. Filter before ordering so the
+    # counts and the sample list agree.
+    timestamps = [entry_published_at(e) for e in raw_entries]
+    if age_cutoff_ts is not None:
+        entries = [
+            e
+            for e, ts in zip(raw_entries, timestamps, strict=True)
+            if ts is None or ts >= age_cutoff_ts
+        ]
+        timestamps = [ts for ts in timestamps if ts is None or ts >= age_cutoff_ts]
+    else:
+        entries = raw_entries
+    if len(entries) < 1:
+        return None
+
     # Mirror the ingest pipeline's order so the preview matches what
     # `per_pass_limit` will consume first: dated entries DESC, undated tail
     # in source order. The shared `entry_published_at` keeps the two sides
     # from drifting on what counts as "dated".
-    timestamps = [entry_published_at(e) for e in entries]
     dated_pairs = [(ts, e) for ts, e in zip(timestamps, entries, strict=True) if ts is not None]
     undated = [e for ts, e in zip(timestamps, entries, strict=True) if ts is None]
     dated_pairs.sort(key=lambda pair: pair[0], reverse=True)
     ordered = [e for _, e in dated_pairs] + undated
     samples: list[str] = []
+    base = str(resp.url)
     for entry in ordered[:5]:
-        link = getattr(entry, "link", None)
-        if link:
-            samples.append(str(link))
+        # Mirror `ingest/rss.py::_parsed_to_entries`: resolve relative entry
+        # links against the feed URL (post-redirect) so previews are clickable
+        # and so the preview matches exactly what ingest would record. Same
+        # cross-host policy: no host guard.
+        absolute = resolve_link(base, getattr(entry, "link", None))
+        if absolute is not None:
+            samples.append(absolute)
     return _ValidatedFeed(
         feed_url=resp.url,
         feed_type=feed_type,
@@ -410,19 +440,13 @@ def _cluster_link_patterns(html: str, base_url: str) -> list[tuple[str, list[str
         tree = HTMLParser(html)
     except Exception:  # noqa: BLE001
         return []
-    base_host = urlsplit(base_url).hostname or ""
     clusters: dict[str, list[str]] = {}
     seen_urls: set[str] = set()
     for link in tree.css("a"):
-        href = (link.attributes.get("href") or "").strip()
-        if not href:
+        absolute = resolve_link(base_url, link.attributes.get("href"), require_same_host=True)
+        if absolute is None:
             continue
-        absolute = urljoin(base_url, href)
         parts = urlsplit(absolute)
-        if parts.scheme not in ("http", "https"):
-            continue
-        if (parts.hostname or "") != base_host:
-            continue
         # Drop query and fragment.
         clean = f"{parts.scheme}://{parts.netloc}{parts.path}"
         if clean in seen_urls:
@@ -510,6 +534,8 @@ def _regex_for_cluster_key(key: str) -> str:
 async def _gather_validated(
     seed: list[tuple[str, str | None]],
     client: httpx.AsyncClient,
+    *,
+    age_cutoff_ts: int | None = None,
 ) -> list[tuple[tuple[str, str | None], _ValidatedFeed]]:
     """Validate each (url, declared_type) seed in parallel; drop failures.
 
@@ -521,7 +547,7 @@ async def _gather_validated(
     if not seed:
         return []
     results = await asyncio.gather(
-        *(_validate_candidate(u, t, client) for u, t in seed),
+        *(_validate_candidate(u, t, client, age_cutoff_ts=age_cutoff_ts) for u, t in seed),
         return_exceptions=True,
     )
     out: list[tuple[tuple[str, str | None], _ValidatedFeed]] = []
@@ -532,7 +558,12 @@ async def _gather_validated(
     return out
 
 
-async def discover_site(url: str, components: Components) -> DiscoveryResult:
+async def discover_site(
+    url: str,
+    components: Components,
+    *,
+    max_article_age_days: int | None = None,
+) -> DiscoveryResult:
     """Discover RSS / Atom feed candidates for an arbitrary site URL (REQ-001).
 
     Layers (PAT-301): (a) input URL is itself a feed; (b) `<link rel="alternate">`
@@ -551,6 +582,11 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
     there because the cluster algorithm only meaningfully applies to HTML.
     """
     client = components.http_client
+    age_cutoff_ts = (
+        int(time.time()) - max_article_age_days * 86400
+        if max_article_age_days is not None
+        else None
+    )
     fetched = await _safe_fetch(url, client)
     final_url = fetched.url
     body = fetched.content
@@ -579,7 +615,7 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
         alt_seed.append((u, t))
 
     first_pass = self_seed + alt_seed
-    validated = await _gather_validated(first_pass, client)
+    validated = await _gather_validated(first_pass, client, age_cutoff_ts=age_cutoff_ts)
 
     # Layer (c): typical-path probing. Only fires when no candidate from
     # layers (a) or (b) validated — REQ-301 (b) covers the `influxdata.com`
@@ -592,7 +628,7 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
                 continue
             seen.add(u)
             typical_seed.append((u, None))
-        validated = await _gather_validated(typical_seed, client)
+        validated = await _gather_validated(typical_seed, client, age_cutoff_ts=age_cutoff_ts)
 
     # Layer (d): URL-pattern scrape of the index page (REQ-302, GUD-301).
     # Only fires when no feed-shaped candidate validated above AND the body

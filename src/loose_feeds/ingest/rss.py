@@ -7,6 +7,7 @@ import feedparser
 import httpx
 
 from loose_feeds.config.sites import SiteConfig
+from loose_feeds.domain.url import resolve_link
 from loose_feeds.store.sqlite import FeedState, MetadataStore
 
 logger = logging.getLogger(__name__)
@@ -53,19 +54,45 @@ def _conditional_headers(state: FeedState | None) -> dict[str, str]:
     return headers
 
 
-def _parsed_to_entries(parsed: object, site_id: str) -> list[FeedEntry]:
+def _parsed_to_entries(
+    parsed: object,
+    site_id: str,
+    base_url: str,
+    *,
+    age_cutoff_ts: int | None = None,
+) -> list[FeedEntry]:
     out: list[FeedEntry] = []
     for entry in getattr(parsed, "entries", []):
-        link = getattr(entry, "link", None)
-        if not link:
+        # Feeds occasionally emit relative `<link>` values (no `xml:base`,
+        # no `<link rel="self">`). feedparser returns those as-is, which
+        # then explodes downstream in `httpx.get` with `ValueError: unknown
+        # url type`. `resolve_link` normalizes against the feed's final URL
+        # (post-redirect — `str(resp.url)`) so the entry always carries an
+        # absolute URL keyed off the actually-serving host.
+        # No same-host guard: cross-host links are legitimate for syndication
+        # aggregators; downstream dedupe via `canonicalize` (REQ-002) handles
+        # the resulting duplication across sites.
+        absolute = resolve_link(base_url, getattr(entry, "link", None))
+        if absolute is None:
+            continue
+        published_at = entry_published_at(entry)
+        # `age_cutoff_ts` filters only entries that carry a parseable date;
+        # undated entries pass through so feeds that legitimately omit dates
+        # are not silently filtered (settings docstring in `config/settings.py`
+        # spells out the rationale). The motivating case is Hugo-generated
+        # docs feeds emitting `pubDate: Mon, 01 Jan 0001 ...` for every page;
+        # the timestamp parses far below any reasonable cutoff and is dropped
+        # by the generic `published_at < age_cutoff_ts` check below — nothing
+        # in this branch depends on the value being negative.
+        if age_cutoff_ts is not None and published_at is not None and published_at < age_cutoff_ts:
             continue
         out.append(
             FeedEntry(
                 site_id=site_id,
-                url=str(link),
+                url=absolute,
                 title=getattr(entry, "title", None) or None,
                 summary=getattr(entry, "summary", None) or None,
-                published_at=entry_published_at(entry),
+                published_at=published_at,
             )
         )
     # Stable sort by published_at DESC so `per_pass_limit` consumes newest
@@ -87,6 +114,7 @@ async def fetch_feed(
     store: MetadataStore,
     *,
     client: httpx.AsyncClient,
+    max_article_age_days: int | None = None,
 ) -> list[FeedEntry]:
     """Fetch a single feed using a conditional GET when ETag/Last-Modified is known.
 
@@ -130,11 +158,42 @@ async def fetch_feed(
         store.record_fetch_failure(site.id, now)
         return []
 
-    entries = _parsed_to_entries(parsed, site.id)
+    # `last_entry_published_at` records what the feed *declared* — used by the
+    # site-health detail page as informational metadata. Compute it from the
+    # unfiltered parse so the filter does not erase the diagnostic signal
+    # (a Hugo year-0001 feed shows year-0001 here, which tells the operator
+    # exactly why `max_article_age_days` is doing work; a feed whose newest
+    # entry is older than the window shows that age, so the operator can see
+    # the feed has gone quiet rather than seeing a blank field).
     last_entry_published_at = max(
-        (e.published_at for e in entries if e.published_at is not None),
+        (
+            ts
+            for ts in (entry_published_at(e) for e in getattr(parsed, "entries", []))
+            if ts is not None
+        ),
         default=None,
     )
+
+    age_cutoff_ts = now - max_article_age_days * 86400 if max_article_age_days is not None else None
+    if age_cutoff_ts is not None:
+        # Count exact age-filter drops separately from `_parsed_to_entries`'s
+        # other rejections (relative-link / non-http schemes via `resolve_link`)
+        # so the log line reflects only what `max_article_age_days` did. The
+        # per-entry re-eval is O(entries) and not load-bearing — feed sizes
+        # are small.
+        age_dropped = sum(
+            1
+            for e in getattr(parsed, "entries", [])
+            if (ts := entry_published_at(e)) is not None and ts < age_cutoff_ts
+        )
+        if age_dropped > 0:
+            logger.info(
+                "max_article_age_days=%d dropped %d entries from feed %s",
+                max_article_age_days,
+                age_dropped,
+                site.id,
+            )
+    entries = _parsed_to_entries(parsed, site.id, str(resp.url), age_cutoff_ts=age_cutoff_ts)
     store.record_fetch_success(
         site.id,
         now,

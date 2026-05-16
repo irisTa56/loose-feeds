@@ -14,12 +14,13 @@ from __future__ import annotations
 import logging
 import re
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 from selectolax.parser import HTMLParser
 
 from loose_feeds.config.sites import SiteConfig
+from loose_feeds.domain.url import resolve_link
 from loose_feeds.ingest.rss import FeedEntry
 from loose_feeds.store.sqlite import MetadataStore
 
@@ -68,19 +69,15 @@ async def fetch_scrape(
         return []
 
     base_url = str(resp.url)
-    base_host = urlsplit(base_url).hostname or ""
     seen: set[str] = set()
     out: list[FeedEntry] = []
     for link in tree.css("a"):
-        href = (link.attributes.get("href") or "").strip()
-        if not href:
+        absolute = resolve_link(base_url, link.attributes.get("href"), require_same_host=True)
+        if absolute is None:
             continue
-        absolute = urljoin(base_url, href)
         parts = urlsplit(absolute)
-        if parts.scheme not in ("http", "https"):
-            continue
-        if (parts.hostname or "") != base_host:
-            continue
+        # Drop query / fragment so a single article URL with rotating tracking
+        # params (e.g. `?utm_source=...`) does not produce multiple entries.
         clean = f"{parts.scheme}://{parts.netloc}{parts.path}"
         if clean in seen:
             continue

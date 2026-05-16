@@ -1,6 +1,6 @@
 import pytest
 
-from loose_feeds.domain.url import canonicalize
+from loose_feeds.domain.url import canonicalize, resolve_link
 
 
 @pytest.mark.parametrize(
@@ -42,3 +42,47 @@ def test_default_port_stripped() -> None:
 
 def test_nonstandard_port_kept() -> None:
     assert canonicalize("http://example.com:8080/x") == "http://example.com:8080/x"
+
+
+_BASE = "https://example.com/feed.xml"
+
+
+@pytest.mark.parametrize(
+    ("href", "expected"),
+    [
+        ("/blog/x", "https://example.com/blog/x"),
+        ("https://other.example.net/a", "https://other.example.net/a"),
+        ("https://example.com/a?utm_source=x", "https://example.com/a?utm_source=x"),
+        ("  /padded  ", "https://example.com/padded"),
+    ],
+)
+def test_resolve_link_accepts(href: str, expected: str) -> None:
+    assert resolve_link(_BASE, href) == expected
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        None,
+        "",
+        "   ",
+        "#section",
+        "javascript:void(0)",
+        "mailto:a@example.com",
+        "data:text/plain,hi",
+        "ftp://example.com/x",
+    ],
+)
+def test_resolve_link_rejects(href: str | None) -> None:
+    assert resolve_link(_BASE, href) is None
+
+
+def test_resolve_link_same_host_guard_drops_cross_host() -> None:
+    assert resolve_link(_BASE, "https://other.example.net/a", require_same_host=True) is None
+
+
+def test_resolve_link_same_host_guard_keeps_same_host() -> None:
+    assert (
+        resolve_link(_BASE, "https://example.com/a", require_same_host=True)
+        == "https://example.com/a"
+    )

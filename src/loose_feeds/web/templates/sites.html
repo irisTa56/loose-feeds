@@ -34,10 +34,12 @@
     .htmx-request .htmx-indicator { display: inline; }
     .badge { background: #fdecea; color: #b00020; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; margin-left: .3rem; }
     .badge-muted { background: #eef; color: #336; }
-    .badge-healthy { background: #e6f4ea; color: #137333; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
-    .badge-stale { background: #fef7e0; color: #8a6d00; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
-    .badge-dead { background: #fdecea; color: #b00020; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
-    .badge-unfetched { background: #eee; color: #555; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; }
+    .badge-health { border: none; padding: .1rem .5rem; border-radius: 10px; font-size: .85rem; cursor: pointer; font: inherit; }
+    .badge-healthy { background: #e6f4ea; color: #137333; }
+    .badge-stale { background: #fef7e0; color: #8a6d00; }
+    .badge-dead { background: #fdecea; color: #b00020; }
+    .badge-unfetched { background: #eee; color: #555; }
+    .sort-row { margin-bottom: .8rem; }
     .health-detail { font-size: .85rem; color: #444; margin-top: .4rem; }
     .health-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .8rem; margin: .3rem 0 0; }
     .health-detail dt { color: #666; }
@@ -67,6 +69,15 @@
   <div id="discovery-result"></div>
 
   <h2>Registered</h2>
+  <form class="row sort-row" method="get" action="/sites">
+    <label for="sort">Sort:</label>
+    <select id="sort" name="sort" onchange="this.form.submit()">
+      <option value="registered_asc" {% if sort == 'registered_asc' %}selected{% endif %}>Registered (oldest first)</option>
+      <option value="registered_desc" {% if sort == 'registered_desc' %}selected{% endif %}>Registered (newest first)</option>
+      <option value="name_asc" {% if sort == 'name_asc' %}selected{% endif %}>Title (A→Z)</option>
+    </select>
+    <noscript><button type="submit">Apply</button></noscript>
+  </form>
   <div id="sites-table">
     {% for row in rows %}
       {% set s = row.site %}
@@ -74,5 +85,40 @@
       {% include "_site_row.html" %}
     {% endfor %}
   </div>
+  <script>
+    // Click-to-toggle health detail. Plain JS rather than htmx because the
+    // close branch has no server interaction — htmx would either re-fetch
+    // (which is what the previous version did, hence the "doesn't close"
+    // bug) or require a contrived empty endpoint.
+    function toggleHealthDetail(btn, siteId) {
+      const target = document.getElementById('health-detail-' + siteId);
+      if (!target || target.dataset.loading === '1') return;
+      if (target.dataset.open === '1') {
+        target.innerHTML = '';
+        target.dataset.open = '0';
+        btn.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      target.dataset.loading = '1';
+      fetch('/sites/' + encodeURIComponent(siteId) + '/health-detail')
+        .then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.text();
+        })
+        .then(html => {
+          target.innerHTML = html;
+          target.dataset.open = '1';
+          btn.setAttribute('aria-expanded', 'true');
+        })
+        .catch(() => {
+          target.textContent = 'health detail failed to load';
+          target.dataset.open = '0';
+          btn.setAttribute('aria-expanded', 'false');
+        })
+        .finally(() => {
+          target.dataset.loading = '0';
+        });
+    }
+  </script>
 </body>
 </html>

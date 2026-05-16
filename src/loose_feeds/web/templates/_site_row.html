@@ -1,10 +1,11 @@
 <div class="site-row" id="site-{{ s.id }}">
   <div>
     <strong>{{ s.name }}</strong>
-    <span class="badge-{{ health }}"
-          hx-get="/sites/{{ s.id }}/health-detail"
-          hx-target="#health-detail-{{ s.id }}"
-          hx-swap="innerHTML">{{ health }}</span>
+    <button type="button"
+            class="badge-health badge-{{ health }}"
+            aria-expanded="false"
+            aria-controls="health-detail-{{ s.id }}"
+            onclick="toggleHealthDetail(this, {{ s.id | tojson }})">{{ health }}</button>
     <div class="meta">
       <code>{{ s.id }}</code> ·
       {% if s.feed_url %}

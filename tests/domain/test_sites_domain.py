@@ -215,6 +215,22 @@ async def test_update_site_preserves_other_rows_verbatim(
     assert 'name = "Renamed"' in after
 
 
+async def test_update_site_preserves_position_in_file(
+    components: Components,
+) -> None:
+    """The `/sites` page's `sort=registered_*` UX uses `sites.toml` file
+    order as a proxy for registration time. That contract only holds if
+    `update_site` rewrites the matching row in place, never reordering.
+    If a future refactor (e.g., re-emitting entries alphabetically)
+    shuffles the file, the sort dropdown would silently mislead users —
+    this test pins the invariant."""
+    add_site(_entry(id="first", name="First", feed_url="https://a.example.com/feed"), components)
+    add_site(_entry(id="second", name="Second", feed_url="https://b.example.com/feed"), components)
+    add_site(_entry(id="third", name="Third", feed_url="https://c.example.com/feed"), components)
+    update_site("second", SitePatchInput(name="Renamed"), components)
+    assert [s.id for s in list_sites(components)] == ["first", "second", "third"]
+
+
 async def test_update_site_preserves_own_feed_url(components: Components, tmp_path: Path) -> None:
     """Editing a row must not re-canonicalize its own `feed_url` either —
     the patch model deliberately omits URL fields, and the rewrite path is

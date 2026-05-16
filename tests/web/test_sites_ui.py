@@ -484,7 +484,8 @@ async def test_sites_unfetched_badge_when_no_feed_state(
     await _seed_site(client)
     resp = await client.get("/sites")
     assert resp.status_code == 200
-    assert 'class="badge-unfetched"' in resp.text
+    # State class is the trailing token of `class="badge-health badge-…"`.
+    assert 'badge-unfetched"' in resp.text
 
 
 async def test_sites_dead_badge_at_threshold(
@@ -500,8 +501,10 @@ async def test_sites_dead_badge_at_threshold(
     # The badge `<span class="badge-…">` carries the state class. The CSS
     # block defines all four class names, so guard against false positives
     # by matching the wrapper, not bare substrings.
-    assert 'class="badge-dead"' in resp.text
-    assert 'class="badge-healthy"' not in resp.text
+    assert 'badge-dead"' in resp.text
+    # Match the class-attr token, not the bare substring — `.badge-healthy`
+    # always appears in the inline `<style>` block as a CSS selector.
+    assert 'badge-healthy"' not in resp.text
 
 
 async def test_sites_stale_badge_when_last_new_article_old(
@@ -516,7 +519,7 @@ async def test_sites_stale_badge_when_last_new_article_old(
     app_state.components.meta.record_fetch_success("hsite", now)
     app_state.components.meta.record_new_article("hsite", now - STALE_THRESHOLD_SECONDS - 10)
     resp = await client.get("/sites")
-    assert 'class="badge-stale"' in resp.text
+    assert 'badge-stale"' in resp.text
 
 
 async def test_sites_healthy_badge_when_fresh(
@@ -529,7 +532,7 @@ async def test_sites_healthy_badge_when_fresh(
     app_state.components.meta.record_fetch_success("hsite", now)
     app_state.components.meta.record_new_article("hsite", now)
     resp = await client.get("/sites")
-    assert 'class="badge-healthy"' in resp.text
+    assert 'badge-healthy"' in resp.text
 
 
 async def test_health_detail_returns_fragment(
@@ -553,3 +556,78 @@ async def test_health_detail_404_for_unknown_site(
 ) -> None:
     resp = await client.get("/sites/ghost/health-detail")
     assert resp.status_code == 404
+
+
+async def _seed_three_sites(client: httpx.AsyncClient) -> None:
+    """Three sites added in order: zulu, alpha, mike — names chosen so
+    'registration order' and 'name order' diverge and the sort assertions
+    cannot accidentally pass both ways."""
+    for sid, name in (("s1", "Zulu"), ("s2", "alpha"), ("s3", "Mike")):
+        resp = await client.post(
+            "/ui/sites",
+            data={"id": sid, "name": name, "feed_url": f"https://{sid}.example.com/feed.xml"},
+        )
+        assert resp.status_code == 201, resp.text
+
+
+def _site_id_order(body: str) -> list[str]:
+    """Return ids in DOM order by scanning for `id="site-..."` markers."""
+    import re
+
+    return re.findall(r'id="site-([^"]+)"', body)
+
+
+async def test_sites_sort_default_is_registration_order(
+    client: httpx.AsyncClient,
+) -> None:
+    await _seed_three_sites(client)
+    resp = await client.get("/sites")
+    assert resp.status_code == 200
+    assert _site_id_order(resp.text) == ["s1", "s2", "s3"]
+
+
+async def test_sites_sort_registered_desc_reverses(client: httpx.AsyncClient) -> None:
+    await _seed_three_sites(client)
+    resp = await client.get("/sites?sort=registered_desc")
+    assert resp.status_code == 200
+    assert _site_id_order(resp.text) == ["s3", "s2", "s1"]
+
+
+async def test_sites_sort_name_asc_is_case_insensitive(
+    client: httpx.AsyncClient,
+) -> None:
+    """`alpha` (lowercase) must precede `Mike` and `Zulu` despite ASCII
+    ordering putting uppercase first. Pins the `casefold` choice."""
+    await _seed_three_sites(client)
+    resp = await client.get("/sites?sort=name_asc")
+    assert resp.status_code == 200
+    assert _site_id_order(resp.text) == ["s2", "s3", "s1"]
+
+
+async def test_sites_sort_invalid_value_returns_422(client: httpx.AsyncClient) -> None:
+    """`SiteSort` is a `Literal`, so FastAPI must reject unknown values at
+    the boundary rather than silently coercing to the default."""
+    resp = await client.get("/sites?sort=bogus")
+    assert resp.status_code == 422
+
+
+async def test_sites_sort_selected_option_echoes_current(
+    client: httpx.AsyncClient,
+) -> None:
+    resp = await client.get("/sites?sort=name_asc")
+    assert resp.status_code == 200
+    # The selected attribute must be on the option matching the request.
+    assert 'value="name_asc" selected' in resp.text
+
+
+async def test_health_badge_is_a_button_with_aria(client: httpx.AsyncClient) -> None:
+    """Replacing the htmx-driven `<span>` with a `<button>` is what gives
+    the toggle keyboard accessibility — if a future change reverts to a
+    span, this test fails before users discover the regression."""
+    await _seed_three_sites(client)
+    resp = await client.get("/sites")
+    body = resp.text
+    assert '<button type="button"' in body
+    assert 'class="badge-health' in body
+    assert 'aria-controls="health-detail-s1"' in body
+    assert 'aria-expanded="false"' in body

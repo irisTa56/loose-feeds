@@ -1,6 +1,6 @@
 import time
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
@@ -82,12 +82,24 @@ def ui_action(
     return Response(status_code=200, content="")
 
 
+SiteSort = Literal["registered_asc", "registered_desc", "name_asc"]
+
+
 @router.get("/sites", response_class=HTMLResponse)
 def sites_page(
     request: Request,
     state: Annotated[AppState, Depends(get_state)],
+    sort: SiteSort = "registered_asc",
 ) -> HTMLResponse:
+    # `list_sites` returns sites in `sites.toml` order. Since `add_site`
+    # appends and `update_site` rewrites the matching row in place, file
+    # order == registration ascending — a contract the sort UX relies on
+    # and `test_update_site_preserves_position` pins.
     sites = list_sites(state.components)
+    if sort == "registered_desc":
+        sites = list(reversed(sites))
+    elif sort == "name_asc":
+        sites = sorted(sites, key=lambda s: s.name.casefold())
     # REQ-407: counts are read-only on page load. Cheap COUNT(*) (the indexes
     # exist) — fine to recompute every render rather than caching.
     failures_count = len(list_failure_records(state.components))
@@ -102,6 +114,7 @@ def sites_page(
             "rows": rows,
             "failures_count": failures_count,
             "exclusions_count": exclusions_count,
+            "sort": sort,
         },
     )
 

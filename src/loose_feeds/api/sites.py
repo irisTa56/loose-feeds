@@ -26,9 +26,11 @@ from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
     SiteNotFoundError,
+    SitePatchInput,
     add_site,
     delete_site,
     list_sites,
+    update_site,
 )
 
 router = APIRouter(prefix="/api/sites")
@@ -198,6 +200,19 @@ def post_site(
     try:
         site = add_site(body, state.components)
     except SiteAlreadyExistsError as exc:
+        raise map_site_error(exc) from exc
+    return _site_to_out(site)
+
+
+@router.patch("/{site_id}", response_model=SiteOut)
+def patch_site(
+    site_id: str,
+    body: SitePatchInput,
+    state: Annotated[AppState, Depends(get_state)],
+) -> SiteOut:
+    try:
+        site = update_site(site_id, body, state.components)
+    except SiteNotFoundError as exc:
         raise map_site_error(exc) from exc
     return _site_to_out(site)
 

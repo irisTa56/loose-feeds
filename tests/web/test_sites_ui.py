@@ -297,6 +297,161 @@ async def test_ui_delete_missing_returns_404(client: httpx.AsyncClient) -> None:
     assert resp.status_code == 404
 
 
+async def test_ui_sites_edit_form_renders(client: httpx.AsyncClient) -> None:
+    await client.post(
+        "/ui/sites",
+        data={"id": "e1", "name": "E1", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.get("/sites/e1/edit")
+    assert resp.status_code == 200
+    body = resp.text
+    assert 'id="site-e1"' in body
+    assert 'name="name"' in body
+    assert 'name="half_life_days"' in body
+    assert 'name="per_pass_limit"' in body
+
+
+async def test_ui_sites_edit_form_404(client: httpx.AsyncClient) -> None:
+    resp = await client.get("/sites/ghost/edit")
+    assert resp.status_code == 404
+
+
+async def test_ui_sites_row_renders_for_cancel(client: httpx.AsyncClient) -> None:
+    await client.post(
+        "/ui/sites",
+        data={"id": "e1", "name": "E1", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.get("/sites/e1/row")
+    assert resp.status_code == 200
+    body = resp.text
+    assert 'id="site-e1"' in body
+    # Cancel-rendered fragment is the read-only row, not the edit form.
+    assert 'name="name"' not in body
+
+
+async def test_ui_sites_edit_submit_returns_updated_row(
+    client: httpx.AsyncClient,
+) -> None:
+    await client.post(
+        "/ui/sites",
+        data={"id": "e1", "name": "E1", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.post(
+        "/ui/sites/e1/edit",
+        data={"name": "Renamed", "half_life_days": "21", "per_pass_limit": "5"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    assert 'id="site-e1"' in body
+    assert "Renamed" in body
+    assert "half-life 21d" in body
+
+
+async def test_ui_sites_edit_submit_invalid_preserves_form(
+    client: httpx.AsyncClient,
+) -> None:
+    """A 422 must re-render the edit form itself (with an inline error and
+    the operator's in-flight values), NOT replace the row with a bare
+    error fragment. The previous implementation returned
+    `_discovery_error.html` into the form's own `outerHTML` target, which
+    destroyed the form on successful swap and silently dropped on htmx 1.x
+    default skip-swap-on-4xx. The structural fix is asserted on three axes
+    so a regression to "return error fragment" or "return success template"
+    is caught:
+    """
+    await client.post(
+        "/ui/sites",
+        data={"id": "e1", "name": "E1", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.post(
+        "/ui/sites/e1/edit",
+        data={"name": "Renamed", "half_life_days": "14", "per_pass_limit": "0"},
+    )
+    assert resp.status_code == 422
+    body = resp.text
+    # 1. The form itself is in the response, not a bare error fragment.
+    assert 'name="name"' in body
+    assert 'id="site-e1"' in body
+    # 2. The operator's in-flight value survives so they can correct it
+    # without re-typing every field.
+    assert 'value="Renamed"' in body
+    # 3. The error message is visible inline.
+    assert _error_fragment_rendered(body)
+    # 4. `hx-target-422` on the form makes the response-targets extension
+    # swap this 422 into the form itself — without it, htmx 1.x silently
+    # ignores the response and the operator sees nothing.
+    assert "hx-target-422" in body
+
+
+async def test_ui_sites_edit_blank_input_is_no_change(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """Blank `per_pass_limit` input means 'do not change this field' — NOT
+    'coerce to whatever the input defaulted to'. Pins the defensive
+    behavior added for REQ-305 (None-as-unlimited semantic): if a future
+    code path lands an on-disk `per_pass_limit=None`, the edit form must
+    not silently round-trip it to an int because the operator clicked Save
+    without touching that input. Today the operator-reachable case is just
+    'edited name only' — the blank-pass-through contract is what protects
+    the future case.
+    """
+    await client.post(
+        "/ui/sites",
+        data={
+            "id": "k1",
+            "name": "K1",
+            "feed_url": "https://example.com/feed.xml",
+            # per_pass_limit defaults to 20 on the API side
+        },
+    )
+    sites_toml = app_state.settings.sites_toml_path
+    assert sites_toml is not None
+    before = sites_toml.read_text(encoding="utf-8")
+    assert "per_pass_limit = 20" in before
+
+    resp = await client.post(
+        "/ui/sites/k1/edit",
+        data={"name": "Renamed", "half_life_days": "14", "per_pass_limit": ""},
+    )
+    assert resp.status_code == 200, resp.text
+    after = sites_toml.read_text(encoding="utf-8")
+    # The line is still there with its prior value — Save did not omit nor
+    # rewrite it.
+    assert "per_pass_limit = 20" in after
+    # And the field the operator did edit is applied.
+    assert 'name = "Renamed"' in after
+
+
+async def test_ui_sites_edit_form_renders_placeholder_hint(
+    client: httpx.AsyncClient,
+) -> None:
+    """The edit form input for `per_pass_limit` carries the `(unchanged)`
+    placeholder — the visible signal to the operator that blank means
+    'do not change this field', which pairs with the
+    `test_ui_sites_edit_blank_input_is_no_change` server-side contract.
+    Without the placeholder, the blank-as-no-change semantic is invisible
+    UI and the operator might leave a blank field thinking it means
+    'unlimited' or '0'.
+    """
+    await client.post(
+        "/ui/sites",
+        data={"id": "p1", "name": "P1", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.get("/sites/p1/edit")
+    assert resp.status_code == 200
+    assert 'placeholder="(unchanged)"' in resp.text
+
+
+async def test_ui_sites_edit_submit_missing_returns_404(
+    client: httpx.AsyncClient,
+) -> None:
+    resp = await client.post(
+        "/ui/sites/ghost/edit",
+        data={"name": "x", "half_life_days": "14", "per_pass_limit": "5"},
+    )
+    assert resp.status_code == 404
+
+
 # --- site-health badges (REQ-605, TASK-620 / TASK-621) ---
 
 

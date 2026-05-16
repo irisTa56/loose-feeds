@@ -15,7 +15,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from pydantic_core import Url
 
 from loose_feeds.config.sites import SiteConfig, load_sites
@@ -120,6 +120,30 @@ class SiteEntryInput(BaseModel):
         if has_feed and self.index_url:
             raise ValueError("index_url must be empty when feed_url is set")
         return self
+
+
+class SitePatchInput(BaseModel):
+    """Editable subset of `SiteEntryInput` for in-place updates.
+
+    Limited by design to fields that do not affect referential integrity
+    (`articles.site_id` / `feeds.site_id` / `failed_entries`) and do not
+    change ingest topology. Identity (`id`), backing kind (`feed_url` /
+    `index_url` / `article_url_pattern`), and any url-shaped field are
+    intentionally absent — changing them is semantically a "different site"
+    and the operator's path for that is delete + re-add.
+
+    `model_config = {"extra": "forbid"}` so a typo in the JSON body becomes
+    a 422 instead of a silently-ignored field. All three fields are
+    `Optional` to make PATCH semantics explicit: only fields present on the
+    request are applied. The HTMX form always sends all three, so this
+    matters mainly for the JSON API.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    half_life_days: int | None = Field(default=None, ge=1)
+    per_pass_limit: int | None = Field(default=None, ge=1)
 
 
 def _require_path(components: Components) -> Path:
@@ -251,6 +275,72 @@ def add_site(entry: SiteEntryInput, components: Components) -> SiteConfig:
         half_life_days=entry.half_life_days,
         per_pass_limit=entry.per_pass_limit,
     )
+
+
+def update_site(site_id: str, patch: SitePatchInput, components: Components) -> SiteConfig:
+    """Apply *patch* to the matching `[[site]]` block. Raises `SiteNotFoundError`.
+
+    Uses the same parse-rewrite path as `delete_site`: every survivor is
+    re-emitted via `_render_entry_from_dict`, so non-edited fields
+    (including `feed_url`, `css_selectors`, and any operator-added keys)
+    round-trip verbatim. The target entry is mutated in-place inside the
+    parsed dict before rewrite, which means a patched site's `feed_url` is
+    NOT re-canonicalized either — preserving the same "delete must not
+    rewrite siblings' URLs" guarantee for the patch path.
+
+    Returns the post-update `SiteConfig` for the caller to render. Re-reads
+    via `load_sites` rather than synthesizing to keep type / default
+    handling consistent with cold reads (e.g., `per_pass_limit=None`
+    semantic when an entry's value is `null` in TOML).
+    """
+    path = _require_path(components)
+    if not path.exists():
+        raise SiteNotFoundError(f"site {site_id!r} not found")
+
+    raw = path.read_bytes()
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SitesConfigError(f"sites.toml unreadable: {exc}") from exc
+
+    entries = data.get("site", []) or []
+    target_index: int | None = None
+    for i, e in enumerate(entries):
+        if isinstance(e, dict) and e.get("id") == site_id:
+            target_index = i
+            break
+    if target_index is None:
+        raise SiteNotFoundError(f"site {site_id!r} not found")
+
+    target = dict(entries[target_index])
+    # Two layers: `exclude_unset` drops fields the caller did not specify,
+    # and the explicit `is not None` guard turns an explicit `null` into a
+    # no-op rather than a `_render_toml_value(None)` failure. The patch
+    # model's URL-fields exclusion is the boundary that decides *what* can
+    # be changed; this loop is the boundary that decides *how* the change
+    # is applied (no nulls flow to the renderer).
+    fields = patch.model_dump(exclude_unset=True)
+    for key, value in fields.items():
+        if value is None:
+            continue
+        target[key] = value
+    entries[target_index] = target
+
+    out = bytearray()
+    for e in entries:
+        if not isinstance(e, dict):
+            raise SitesConfigError(f"sites.toml: non-table site entry blocks rewrite: {e!r}")
+        out.extend(_render_entry_from_dict(e).encode("utf-8"))
+
+    _atomic_write(path, bytes(out))
+
+    for s in load_sites(path):
+        if s.id == site_id:
+            return s
+    # Unreachable in practice: we just wrote the row. Surfacing as
+    # `SitesConfigError` rather than asserting keeps the rewrite path's
+    # error contract uniform if the loader ever rejects what we just wrote.
+    raise SitesConfigError(f"site {site_id!r} disappeared after update")
 
 
 def delete_site(site_id: str, components: Components) -> None:

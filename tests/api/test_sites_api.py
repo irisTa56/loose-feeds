@@ -165,6 +165,51 @@ async def test_delete_missing_returns_404(client: httpx.AsyncClient) -> None:
     assert resp.status_code == 404
 
 
+async def test_patch_site_updates_editable_fields(client: httpx.AsyncClient) -> None:
+    await client.post(
+        "/api/sites",
+        json={"id": "ed", "name": "Old", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.patch(
+        "/api/sites/ed",
+        json={"name": "New", "half_life_days": 30, "per_pass_limit": 5},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["name"] == "New"
+    assert body["half_life_days"] == 30
+    assert body["per_pass_limit"] == 5
+
+
+async def test_patch_site_missing_returns_404(client: httpx.AsyncClient) -> None:
+    resp = await client.patch("/api/sites/ghost", json={"name": "x"})
+    assert resp.status_code == 404
+
+
+async def test_patch_site_rejects_extra_field(client: httpx.AsyncClient) -> None:
+    """`SitePatchInput.model_config = extra=forbid` is the contract preventing
+    silent drops of url-shaped fields. A typo like `feed_url=...` must surface
+    as 422, not be accepted and ignored."""
+    await client.post(
+        "/api/sites",
+        json={"id": "x", "name": "X", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.patch(
+        "/api/sites/x",
+        json={"feed_url": "https://other.example.com/feed.xml"},
+    )
+    assert resp.status_code == 422
+
+
+async def test_patch_site_rejects_invalid_value(client: httpx.AsyncClient) -> None:
+    await client.post(
+        "/api/sites",
+        json={"id": "x", "name": "X", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.patch("/api/sites/x", json={"per_pass_limit": 0})
+    assert resp.status_code == 422
+
+
 async def test_post_site_scrape_shape_round_trips(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:

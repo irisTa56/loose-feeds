@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from loose_feeds.api.sites import NEEDS_JS_MESSAGE, NO_ARTICLE_CLUSTERS_MESSAGE, map_site_error
 from loose_feeds.api.state import AppState, get_state
 from loose_feeds.api.transitions import apply_transition
+from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.anchors import (
     AnchorExistsError,
     AnchorNotFoundError,
@@ -30,9 +31,11 @@ from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
     SiteNotFoundError,
+    SitePatchInput,
     add_site,
     delete_site,
     list_sites,
+    update_site,
 )
 from loose_feeds.domain.state_machine import Status
 from loose_feeds.store.sqlite import Anchor
@@ -346,6 +349,133 @@ def ui_anchors_delete(
     except AnchorNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return _render_anchors_section(request, state)
+
+
+def _find_site(state: AppState, site_id: str) -> SiteConfig:
+    """Locate a site by id or raise `SiteNotFoundError`.
+
+    Raises the domain exception (not `HTTPException`) so callers route it
+    through `map_site_error`, preserving the PAT-002 single-mapping-table
+    invariant across every site surface.
+    """
+    for s in list_sites(state.components):
+        if s.id == site_id:
+            return s
+    raise SiteNotFoundError(f"site {site_id!r} not found")
+
+
+@router.get("/sites/{site_id}/edit", response_class=HTMLResponse)
+def ui_sites_edit_form(
+    site_id: str,
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    try:
+        site = _find_site(state, site_id)
+    except SiteNotFoundError as exc:
+        raise map_site_error(exc) from exc
+    return templates.TemplateResponse(request, "_site_edit_row.html", {"s": site})
+
+
+@router.get("/sites/{site_id}/row", response_class=HTMLResponse)
+def ui_sites_row(
+    site_id: str,
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    # Cancel button on the edit form swaps the form back to the read-only row.
+    # Re-rendering here (vs. caching the original markup client-side) keeps the
+    # row in sync with concurrent updates and avoids JS state.
+    try:
+        site = _find_site(state, site_id)
+    except SiteNotFoundError as exc:
+        raise map_site_error(exc) from exc
+    health = compute_health(state.components.meta.get_feed_state(site_id), int(time.time()))
+    return templates.TemplateResponse(
+        request,
+        "_site_row.html",
+        {"s": site, "health": health},
+    )
+
+
+def _coerce_optional_int(value: str, field_name: str) -> int | None:
+    """Treat an empty form input as 'omit this field from the patch'.
+
+    Lets the operator open the edit form without being forced to re-confirm
+    every field. Critically: when the underlying site has
+    `per_pass_limit=None` (in-memory unlimited semantic, REQ-305), the
+    template renders an empty input — without the omit-on-blank rule, the
+    Save would silently coerce the value to whatever the input defaulted to
+    and round-trip None → int on disk.
+    """
+    if value == "":
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"{field_name} must be an integer") from exc
+
+
+@router.post("/ui/sites/{site_id}/edit", response_class=HTMLResponse)
+def ui_sites_edit_submit(
+    site_id: str,
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+    name: Annotated[str, Form()],
+    half_life_days: Annotated[str, Form()],
+    per_pass_limit: Annotated[str, Form()] = "",
+) -> HTMLResponse:
+    # Build the patch from only the fields the operator actually filled in.
+    # Empty `per_pass_limit` (rendered when the on-disk value is `None`)
+    # round-trips as "no change" rather than silently rewriting to an int.
+    # `SitePatchInput`'s `update_site` loop drops `None` values, so passing
+    # `None` for an unedited field is the supported "skip" signal.
+    half_life = _coerce_optional_int(half_life_days, "half_life_days")
+    per_pass = _coerce_optional_int(per_pass_limit, "per_pass_limit")
+    try:
+        patch = SitePatchInput(
+            name=name,
+            half_life_days=half_life,
+            per_pass_limit=per_pass,
+        )
+    except ValidationError as exc:
+        # Re-render the edit form itself with an inline error so the
+        # operator can correct the value without losing the row from the
+        # DOM. The previous implementation returned `_discovery_error.html`
+        # into the form's own `outerHTML` target, which (a) silently
+        # vanished under htmx 1.x's default skip-swap-on-4xx, and (b)
+        # destroyed the form entirely if the swap did fire. Returning the
+        # form fragment + `hx-target-422="this"` on the form means the
+        # error path is structurally indistinguishable from a normal
+        # re-render — the form cannot disappear.
+        try:
+            site = _find_site(state, site_id)
+        except SiteNotFoundError as nf:
+            raise map_site_error(nf) from nf
+        return templates.TemplateResponse(
+            request,
+            "_site_edit_row.html",
+            {
+                "s": site,
+                "error": f"invalid input: {exc.errors()[0]['msg']}",
+                "form_values": {
+                    "name": name,
+                    "half_life_days": half_life_days,
+                    "per_pass_limit": per_pass_limit,
+                },
+            },
+            status_code=422,
+        )
+    try:
+        site = update_site(site_id, patch, state.components)
+    except SiteNotFoundError as exc:
+        raise map_site_error(exc) from exc
+    health = compute_health(state.components.meta.get_feed_state(site.id), int(time.time()))
+    return templates.TemplateResponse(
+        request,
+        "_site_row.html",
+        {"s": site, "health": health},
+    )
 
 
 @router.post("/ui/sites/{site_id}/delete")

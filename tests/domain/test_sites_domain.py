@@ -18,10 +18,12 @@ from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
     SiteNotFoundError,
+    SitePatchInput,
     SitesConfigError,
     add_site,
     delete_site,
     list_sites,
+    update_site,
 )
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
@@ -162,6 +164,115 @@ async def test_delete_on_malformed_entry_raises(components: Components, tmp_path
         delete_site("doomed", components)
     # File untouched on failure (atomic write never ran).
     assert "broken" in path.read_text(encoding="utf-8")
+
+
+async def test_update_site_changes_editable_fields(components: Components) -> None:
+    add_site(_entry(), components)
+    updated = update_site(
+        "example",
+        SitePatchInput(name="New Name", half_life_days=30, per_pass_limit=5),
+        components,
+    )
+    assert updated.name == "New Name"
+    assert updated.half_life_days == 30
+    assert updated.per_pass_limit == 5
+    rows = list_sites(components)
+    assert rows[0].name == "New Name"
+    assert rows[0].half_life_days == 30
+    assert rows[0].per_pass_limit == 5
+
+
+async def test_update_site_missing_raises(components: Components) -> None:
+    with pytest.raises(SiteNotFoundError):
+        update_site("ghost", SitePatchInput(name="x"), components)
+
+
+async def test_update_site_missing_file_raises(components: Components) -> None:
+    with pytest.raises(SiteNotFoundError):
+        update_site("example", SitePatchInput(name="x"), components)
+
+
+async def test_update_site_preserves_other_rows_verbatim(
+    components: Components, tmp_path: Path
+) -> None:
+    """Mirror of `test_delete_preserves_survivor_fields_verbatim` for the
+    update path: editing one row must NOT canonicalize sibling rows'
+    `feed_url` or drop their `css_selectors`."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '[[site]]\nid = "keep"\nname = "K"\n'
+        'feed_url = "https://keep.example.com/rss/?utm_source=manual"\n'
+        "half_life_days = 7\n"
+        'css_selectors = ["article", ".content"]\n'
+        '[[site]]\nid = "target"\nname = "T"\n'
+        'feed_url = "https://target.example.com/rss"\nhalf_life_days = 14\n',
+        encoding="utf-8",
+    )
+    update_site("target", SitePatchInput(name="Renamed"), components)
+    after = path.read_text(encoding="utf-8")
+    assert "https://keep.example.com/rss/?utm_source=manual" in after
+    assert "article" in after and ".content" in after
+    assert 'name = "Renamed"' in after
+
+
+async def test_update_site_preserves_own_feed_url(components: Components, tmp_path: Path) -> None:
+    """Editing a row must not re-canonicalize its own `feed_url` either —
+    the patch model deliberately omits URL fields, and the rewrite path is
+    dict-based so the original bytes survive verbatim."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '[[site]]\nid = "target"\nname = "T"\n'
+        'feed_url = "https://target.example.com/rss/?utm_source=manual"\n'
+        "half_life_days = 14\n",
+        encoding="utf-8",
+    )
+    update_site("target", SitePatchInput(half_life_days=21), components)
+    after = path.read_text(encoding="utf-8")
+    assert "https://target.example.com/rss/?utm_source=manual" in after
+
+
+async def test_update_site_partial_patch_leaves_other_fields(
+    components: Components,
+) -> None:
+    add_site(_entry(half_life_days=7, per_pass_limit=10), components)
+    updated = update_site("example", SitePatchInput(name="Renamed"), components)
+    assert updated.name == "Renamed"
+    assert updated.half_life_days == 7
+    assert updated.per_pass_limit == 10
+
+
+async def test_update_site_treats_explicit_none_as_skip(components: Components) -> None:
+    """`SitePatchInput` allows explicit `None` (the API surface for the
+    field is `int | None`), but `update_site` must NOT propagate that
+    `None` to `_render_toml_value`, which has no `NoneType` branch and
+    would raise `SitesConfigError`. Treating explicit `None` as 'skip'
+    keeps the patch model's `int | None` type honest (a caller can pass
+    `None` for "unchanged") without forcing the renderer to handle nulls.
+    """
+    add_site(_entry(half_life_days=7, per_pass_limit=10), components)
+    updated = update_site(
+        "example",
+        SitePatchInput(name="Renamed", per_pass_limit=None),
+        components,
+    )
+    assert updated.name == "Renamed"
+    # per_pass_limit unchanged — `None` in patch did not blow up the
+    # rewrite and did not propagate to the file.
+    assert updated.per_pass_limit == 10
+
+
+async def test_update_site_rejects_invalid_per_pass_limit() -> None:
+    with pytest.raises(ValueError):
+        SitePatchInput(per_pass_limit=0)
+
+
+async def test_update_site_rejects_extra_field() -> None:
+    """Forbidding extras turns a typo (`feed_url=...`) into a 422 instead of
+    a silent no-op — without `extra=forbid` the field would be accepted by
+    pydantic and dropped on the way through, leaving the operator with no
+    feedback that the change did not apply."""
+    with pytest.raises(ValueError):
+        SitePatchInput(feed_url="https://example.com/feed")  # type: ignore[call-arg]
 
 
 async def test_invalid_id_rejected() -> None:

@@ -1,0 +1,39 @@
+<form class="site-row site-edit" id="site-{{ s.id }}"
+      hx-post="/ui/sites/{{ s.id }}/edit"
+      hx-target="#site-{{ s.id }}"
+      hx-target-422="#site-{{ s.id }}"
+      hx-swap="outerHTML">
+  <div>
+    <div class="meta">
+      <code>{{ s.id }}</code> ·
+      {% if s.feed_url %}
+        <a href="{{ s.feed_url }}" target="_blank" rel="noopener">{{ s.feed_url }}</a>
+      {% else %}
+        Scrape <a href="{{ s.index_url }}" target="_blank" rel="noopener">{{ s.index_url }}</a>
+      {% endif %}
+    </div>
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <label>Name
+      <input type="text" name="name"
+             value="{{ form_values.name if form_values else s.name }}"
+             required maxlength="120">
+    </label>
+    <label>Half-life (days)
+      <input type="number" name="half_life_days"
+             value="{{ form_values.half_life_days if form_values else s.half_life_days }}"
+             min="1" required>
+    </label>
+    <label>Per-pass limit
+      <input type="number" name="per_pass_limit"
+             value="{{ form_values.per_pass_limit if form_values else (s.per_pass_limit if s.per_pass_limit is not none else '') }}"
+             min="1" placeholder="(unchanged)">
+    </label>
+  </div>
+  <div class="site-edit-actions">
+    <button type="submit">Save</button>
+    <button type="button"
+            hx-get="/sites/{{ s.id }}/row"
+            hx-target="#site-{{ s.id }}"
+            hx-swap="outerHTML">Cancel</button>
+  </div>
+</form>

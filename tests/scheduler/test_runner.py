@@ -81,3 +81,54 @@ async def test_scheduler_disabled_does_not_start(
     sched.start()
     assert not sched._scheduler.running
     sched.shutdown()
+
+
+async def test_make_ingest_job_propagates_ingest_interval_sec(
+    stores: tuple[MetadataStore, LanceVectorStore],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ASSUMPTION-401 guard: the scheduled job MUST pass the live
+    `settings.ingest_interval_sec` into `run_ingest` so the per-URL
+    backoff schedule stays coupled to the actual tick cadence.
+
+    A regression that drops the kwarg from the production call falls
+    through to `DEFAULT_INGEST_INTERVAL_SEC` and silently desyncs backoff
+    from a non-default scheduler interval. Captures the kwargs at the
+    `run_ingest` boundary so the propagation is observable.
+    """
+    meta, vec = stores
+    sites_toml = tmp_path / "sites.toml"
+    sites_toml.write_text(
+        '[[site]]\nid = "ex"\nname = "Example"\nfeed_url = "https://example.com/feed.xml"\n'
+    )
+    custom_interval = 7777
+    settings = AppSettings(
+        data_dir=tmp_path,
+        ingest_interval_sec=custom_interval,
+        sites_toml_path=sites_toml,
+    )
+
+    captured: dict[str, object] = {}
+
+    async def fake_run_ingest(*args: object, **kwargs: object) -> object:
+        captured.update(kwargs)
+        # Return a stub IngestReport-shaped object so the job's logging
+        # statement does not crash.
+        from loose_feeds.ingest.pipeline import IngestReport
+
+        return IngestReport(
+            fetched_entries=0,
+            new_articles=0,
+            skipped_duplicates=0,
+            failed=0,
+            skipped_recent_failure=0,
+            skipped_excluded=0,
+        )
+
+    monkeypatch.setattr("loose_feeds.scheduler.runner.run_ingest", fake_run_ingest)
+
+    job = make_ingest_job(settings, meta, vec, FakeEmbedder())
+    await job()
+
+    assert captured.get("ingest_interval_sec") == custom_interval

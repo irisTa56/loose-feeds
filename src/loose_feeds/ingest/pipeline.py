@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import httpx
 
+from loose_feeds.config.settings import AppSettings
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.embed.base import Embedder
@@ -18,21 +19,35 @@ from loose_feeds.store.vector import VectorStore
 
 logger = logging.getLogger(__name__)
 
-# REQ-404 (revised in Phase 5): per-URL exponential backoff. `BASE = 1800`
-# is chosen so `backoff(1) = 3600 > ingest_interval_sec (default 1800)`,
-# i.e. the next scheduled tick after a first failure is suppressed; the
-# tick after that (~60 min post-failure) retries. ASSUMPTION-401 ties this
-# to `ingest_interval_sec`; if the scheduler interval changes, revisit the
-# constants. Cap is 24 hr (`MAX`), reached at failure_count = 6.
-_FAILURE_BACKOFF_BASE_SECONDS = 1800
+# REQ-404 (revised in Phase 5): per-URL exponential backoff.
+#
+# Schedule: `backoff(N) = ingest_interval_sec * 2**N`, capped at
+# `_FAILURE_BACKOFF_MAX_SECONDS` (24 hr, reached at failure_count = 6).
+# The base equals one ingest tick, so after the first failure the URL waits
+# at least 2 ticks before the next retry (ASSUMPTION-401: the tick after the
+# failure is always suppressed; the tick after that retries).
+#
+# The base is sourced from the caller's `ingest_interval_sec` rather than a
+# module constant so an operator changing the scheduler interval does not
+# silently desync the backoff schedule from the tick cadence. Tests can rely
+# on the default via `DEFAULT_INGEST_INTERVAL_SEC`; production callers must
+# pass `settings.ingest_interval_sec` explicitly (see scheduler/runner.py
+# and api/routes_jobs.py).
 _FAILURE_BACKOFF_MAX_SECONDS = 86400
 
+# Test-ergonomics defaults. Production callers MUST pass the live
+# `AppSettings` values; the defaults here exist only so tests that do not
+# exercise the affected behavior can omit the kwarg. Sourcing from
+# `AppSettings.model_fields[...].default` makes the link to settings a
+# single declaration: an operator changing the AppSettings default
+# automatically updates the run_ingest default, with no separate drift
+# guard required.
+DEFAULT_INGEST_INTERVAL_SEC: int = AppSettings.model_fields["ingest_interval_sec"].default
+DEFAULT_HTTP_TIMEOUT_SEC: float = AppSettings.model_fields["http_timeout_sec"].default
 
-def _backoff_seconds(failure_count: int) -> int:
-    return min(
-        _FAILURE_BACKOFF_BASE_SECONDS * (2**failure_count),
-        _FAILURE_BACKOFF_MAX_SECONDS,
-    )
+
+def _backoff_seconds(failure_count: int, *, base_seconds: int) -> int:
+    return min(base_seconds * (2**failure_count), _FAILURE_BACKOFF_MAX_SECONDS)
 
 
 def article_id_for(canonical_url: str) -> str:
@@ -72,6 +87,9 @@ class _Context:
     vector: VectorStore
     embedder: Embedder
     http_client: httpx.AsyncClient
+    # Backoff base derived from the caller's scheduler interval — see the
+    # `_FAILURE_BACKOFF_MAX_SECONDS` block comment for the coupling.
+    backoff_base_seconds: int
 
 
 async def run_ingest(
@@ -80,6 +98,7 @@ async def run_ingest(
     embedder: Embedder,
     sites: list[SiteConfig],
     *,
+    ingest_interval_sec: int = DEFAULT_INGEST_INTERVAL_SEC,
     http_client: httpx.AsyncClient | None = None,
 ) -> IngestReport:
     """Run one ingest pass: feed fetch -> entry enumeration -> dedupe ->
@@ -93,8 +112,14 @@ async def run_ingest(
     """
     owns_http = http_client is None
     if http_client is None:
-        http_client = httpx.AsyncClient(timeout=30.0)
-    ctx = _Context(meta=meta, vector=vector, embedder=embedder, http_client=http_client)
+        http_client = httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+    ctx = _Context(
+        meta=meta,
+        vector=vector,
+        embedder=embedder,
+        http_client=http_client,
+        backoff_base_seconds=ingest_interval_sec,
+    )
 
     fetched = 0
     counts = dict.fromkeys(_Outcome, 0)
@@ -170,7 +195,9 @@ async def _process_entry(
     failure = ctx.meta.get_failure(canon)
     if failure is not None:
         last_failed_at, failure_count, _ = failure
-        if int(time.time()) - last_failed_at < _backoff_seconds(failure_count):
+        if int(time.time()) - last_failed_at < _backoff_seconds(
+            failure_count, base_seconds=ctx.backoff_base_seconds
+        ):
             return _Outcome.SKIPPED
 
     text = await _safe_extract(entry, ctx.http_client)

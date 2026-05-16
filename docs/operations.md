@@ -101,6 +101,60 @@ launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/$LABEL.plist" || tr
 rm "$HOME/Library/LaunchAgents/$LABEL.plist"
 ```
 
+## Tuning knobs
+
+These are the operational tuning constants — values measured against observed
+data, changed at a roughly weekly cadence per [PRD §8 OQ](prd.md#8-phasing).
+They live in source rather than `AppSettings` / `sites.toml` because the
+operator is the developer, and `git log -p <file>` is then the tuning history
+(see CON-801 in [`plan/feature-prefilter-multimodal-1.md`](../plan/feature-prefilter-multimodal-1.md) and CON-703 in
+[`plan/feature-prefilter-anchor-1.md`](../plan/feature-prefilter-anchor-1.md) for the rationale).
+
+The name links to `file:line` for the current value — open the link to read the
+authoritative value and the in-source docstring rather than relying on a
+duplicated table value here.
+
+Algorithmic safety bounds (k-means convergence parameters, RNG seeds) are NOT
+listed here; those are not "observe-and-tune" knobs.
+
+### Pre-filter (`domain/prefilter.py`)
+
+| Knob | Role | When to tune | Observable signal |
+|------|------|--------------|-------------------|
+| [`HISTORY_THRESHOLD`](../src/loose_feeds/domain/prefilter.py#L37) | Below this many `interested` interactions, fall back to unfiltered pending | Lift if early top-N feels noisy; lower if useful ranking is delayed too long after onboarding | `strategy_applied == "vector_topk_fallback_history"` in `list_pending_articles` responses |
+| [`CLUSTER_COUNT`](../src/loose_feeds/domain/prefilter.py#L41) | k for the multi-modal positive centroid (range 3–5 per PRD §8 OQ) | Raise after observing one cluster dominates assignment for ≥1 week | `cluster_id` distribution across returned items; per-cluster hit rate in the recommender |
+| [`EXPLORATION_RATIO`](../src/loose_feeds/domain/prefilter.py#L45) | Fraction of `limit` reserved for uniformly-sampled exploration / random-bypass (PRD §7) | Lower if `is_exploration=true` items consistently waste recommender tokens; raise if recall regressions go undetected | Count of `is_exploration=true` items in `list_pending_articles` and their downstream `recommended`-rate |
+| [`ANCHOR_THRESHOLD_SIMILARITY`](../src/loose_feeds/domain/prefilter.py#L56) | Cosine-similarity floor for anchor force-insertion | Likely too permissive at 0.5 for category-level anchors under `voyage-3` — raise toward 0.6–0.65 from operational `forced`-count observation (PRD §8 OQ) | Count of items where `matched_anchors` is non-empty; manual judgement of `forced` precision |
+
+### Ingest backoff (`ingest/pipeline.py`)
+
+The per-URL exponential backoff base is **not** a separate knob: it is sourced
+from `ingest_interval_sec` at every `run_ingest` call so changing the
+scheduler cadence stretches the backoff windows automatically (formula:
+`backoff(N) = ingest_interval_sec * 2**N`, capped at the row below). To
+shorten or lengthen retries, change `LOOSE_FEEDS_INGEST_INTERVAL_SEC`.
+
+| Knob | Role | When to tune | Observable signal |
+|------|------|--------------|-------------------|
+| [`_FAILURE_BACKOFF_MAX_SECONDS`](../src/loose_feeds/ingest/pipeline.py#L35) | Ceiling on the backoff schedule (default 24 h, reached at ~6 failures) | Lower if a transient outage starves a high-priority feed for a day; raise if recovery hammers a flaky origin too aggressively | `failure_count` distribution in `failed_entries` |
+
+### `AppSettings`-backed knobs
+
+These knobs read from environment variables (`LOOSE_FEEDS_*`) and propagate
+to every consumer through `AppSettings`, so a single override applies
+everywhere the value is used.
+
+| Knob | Role | When to tune | Observable signal |
+|------|------|--------------|-------------------|
+| [`http_timeout_sec`](../src/loose_feeds/config/settings.py#L29) (`LOOSE_FEEDS_HTTP_TIMEOUT_SEC`) | Per-request timeout for every outbound `httpx.AsyncClient` (HTTP API, MCP stdio, ingest fallback) | Raise if slow origins routinely exceed the cap; lower to fail-fast on a flaky network | `httpx.ReadTimeout` / `httpx.ConnectTimeout` lines in `loose-feeds.err.log` |
+
+### Other module-level operational knobs
+
+| Knob | Role | When to tune | Observable signal |
+|------|------|--------------|-------------------|
+| [`search.py` over-fetch multiplier `k * 4`](../src/loose_feeds/domain/search.py#L38) | Status post-filter requires LanceDB to return more candidates than `k`; multiplier is the heuristic budget | Raise if a status filter on a sparse cohort (e.g., `recommended` in a sea of `pending`) systematically returns short results | Returned `len(hits) < k` despite ample matching candidates |
+| [`VoyageEmbedder.batch_size`](../src/loose_feeds/embed/voyage.py#L28) | Per-call batch to the Voyage API | Raise to amortize HTTPS round-trips; lower if hitting rate limits | Embedding RPS in logs / Voyage dashboard |
+
 ## Troubleshooting
 
 - **`launchctl bootstrap` complains the service is already loaded.** The installer calls `launchctl bootout` first and ignores its exit code, so this should not occur via the script. If you bootstrapped by hand, run `launchctl bootout "gui/$(id -u)" <plist>` once and retry.

@@ -186,6 +186,68 @@ async def test_jobs_ingest_returns_started(client: httpx.AsyncClient) -> None:
     assert resp.json() == {"started": True}
 
 
+async def test_jobs_ingest_propagates_ingest_interval_sec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ASSUMPTION-401 guard: the manual-trigger route MUST pass the live
+    `state.settings.ingest_interval_sec` into `run_ingest`. Companion to the
+    scheduler-side test in tests/scheduler/test_runner.py — a regression that
+    dropped the kwarg from `routes_jobs.py` would silently use
+    `DEFAULT_INGEST_INTERVAL_SEC` even when the operator configured a
+    non-default tick.
+    """
+    sites_toml = tmp_path / "sites.toml"
+    sites_toml.write_text(
+        '[[site]]\nid = "ex"\nname = "Example"\nfeed_url = "https://example.com/feed.xml"\n'
+    )
+    custom_interval = 7777
+    settings = AppSettings(
+        data_dir=tmp_path,
+        sites_toml_path=sites_toml,
+        ingest_interval_sec=custom_interval,
+        scheduler_enabled=False,
+    )
+    run_migrations(tmp_path, dim=FakeEmbedder.dim)
+    meta = MetadataStore(tmp_path / "loose-feeds.db")
+    vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
+    http_client = httpx.AsyncClient(transport=_submit_transport())
+    components = Components(
+        meta=meta, vector=vector, embedder=FakeEmbedder(), http_client=http_client
+    )
+    state = AppState(settings=settings, components=components)
+
+    captured: dict[str, object] = {}
+
+    async def fake_run_ingest(*args: object, **kwargs: object) -> object:
+        captured.update(kwargs)
+        from loose_feeds.ingest.pipeline import IngestReport
+
+        return IngestReport(
+            fetched_entries=0,
+            new_articles=0,
+            skipped_duplicates=0,
+            failed=0,
+            skipped_recent_failure=0,
+            skipped_excluded=0,
+        )
+
+    monkeypatch.setattr("loose_feeds.api.routes_jobs.run_ingest", fake_run_ingest)
+
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/api/jobs/ingest")
+            assert resp.status_code == 200
+    finally:
+        await http_client.aclose()
+        meta.close()
+        vector.close()
+
+    assert captured.get("ingest_interval_sec") == custom_interval
+
+
 async def test_transition_stale_state_returns_409(
     client: httpx.AsyncClient,
     app_state: AppState,

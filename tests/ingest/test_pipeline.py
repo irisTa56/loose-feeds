@@ -12,6 +12,23 @@ from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
 
+
+def test_backoff_schedule_scales_with_ingest_interval() -> None:
+    """The per-URL backoff is `base * 2**failure_count` where `base` is the
+    ingest tick. Confirms the structural coupling: an operator who raises
+    `ingest_interval_sec` also stretches the backoff windows proportionally,
+    rather than silently desyncing the two (the bug this refactor fixes).
+    """
+    from loose_feeds.ingest.pipeline import _FAILURE_BACKOFF_MAX_SECONDS, _backoff_seconds
+
+    # Default tick = 1800 → backoff(1) = 3600 (one tick suppressed).
+    assert _backoff_seconds(1, base_seconds=1800) == 3600
+    # Double the tick → double the window at each failure count.
+    assert _backoff_seconds(1, base_seconds=3600) == 7200
+    # The 24 hr ceiling still caps regardless of base.
+    assert _backoff_seconds(10, base_seconds=1800) == _FAILURE_BACKOFF_MAX_SECONDS
+
+
 RSS_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
   <channel>

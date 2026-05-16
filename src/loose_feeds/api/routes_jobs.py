@@ -26,6 +26,7 @@ async def trigger_ingest(
             state.components.vector,
             state.components.embedder,
             sites,
+            ingest_interval_sec=state.settings.ingest_interval_sec,
             http_client=state.components.http_client,
         )
         logger.info(

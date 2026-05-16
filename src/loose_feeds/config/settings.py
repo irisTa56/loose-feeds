@@ -19,6 +19,14 @@ class AppSettings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     ingest_interval_sec: int = 1800
+    # Per-request HTTP timeout for outbound fetches (RSS feeds, article
+    # bodies, submit-flow URLs). Single source of truth — every
+    # `httpx.AsyncClient` constructed at an entry point reads this value
+    # so an operator override propagates to all three transports
+    # (FastAPI default-components, MCP stdio entry, and the `run_ingest`
+    # fallback client). See docs/operations.md "Tuning knobs" for the
+    # operational signal that warrants tuning.
+    http_timeout_sec: float = 30.0
     # Disable in dev when running uvicorn --reload (the reloader spawns the
     # app in both supervisor and worker, so the scheduler would start twice
     # and trigger duplicate ingest jobs). RISK-004 in plan/feature-mvp-1.md.

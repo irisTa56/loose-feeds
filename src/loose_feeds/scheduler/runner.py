@@ -37,7 +37,13 @@ def make_ingest_job(
         if not sites:
             logger.warning("ingest skipped: no sites configured")
             return
-        report = await run_ingest(meta, vector, embedder, sites)
+        report = await run_ingest(
+            meta,
+            vector,
+            embedder,
+            sites,
+            ingest_interval_sec=settings.ingest_interval_sec,
+        )
         logger.info(
             "ingest complete: fetched=%d new=%d dup=%d failed=%d "
             "skipped_backoff=%d skipped_excluded=%d",

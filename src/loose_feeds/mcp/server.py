@@ -281,7 +281,7 @@ def main() -> None:
     run_migrations(settings.data_dir, dim=embedder.dim)
     meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
-    http_client = httpx.AsyncClient(timeout=30.0)
+    http_client = httpx.AsyncClient(timeout=settings.http_timeout_sec)
     components = Components(
         meta=meta,
         vector=vector,

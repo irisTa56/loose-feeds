@@ -45,16 +45,7 @@ def make_ingest_job(
             ingest_interval_sec=settings.ingest_interval_sec,
             max_article_age_days=settings.max_article_age_days,
         )
-        logger.info(
-            "ingest complete: fetched=%d new=%d dup=%d failed=%d "
-            "skipped_backoff=%d skipped_excluded=%d",
-            report.fetched_entries,
-            report.new_articles,
-            report.skipped_duplicates,
-            report.failed,
-            report.skipped_recent_failure,
-            report.skipped_excluded,
-        )
+        logger.info("ingest complete: %s", report.format_summary())
 
     return _job
 

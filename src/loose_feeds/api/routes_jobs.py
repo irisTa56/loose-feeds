@@ -30,16 +30,7 @@ async def trigger_ingest(
             max_article_age_days=state.settings.max_article_age_days,
             http_client=state.components.http_client,
         )
-        logger.info(
-            "manual ingest complete: fetched=%d new=%d dup=%d failed=%d "
-            "skipped_backoff=%d skipped_excluded=%d",
-            report.fetched_entries,
-            report.new_articles,
-            report.skipped_duplicates,
-            report.failed,
-            report.skipped_recent_failure,
-            report.skipped_excluded,
-        )
+        logger.info("manual ingest complete: %s", report.format_summary())
 
     background.add_task(_run)
     return {"started": True}

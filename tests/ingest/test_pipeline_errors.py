@@ -164,7 +164,7 @@ async def test_integrity_error_classifies_as_duplicate(tmp_path: Path) -> None:
     finally:
         vec.close()
 
-    assert report.fetched_entries == 1
+    assert report.seen_entries == 1
     assert report.skipped_duplicates == 1
     assert report.new_articles == 0
     assert report.failed == 0
@@ -233,4 +233,4 @@ async def test_run_ingest_creates_default_http_client_when_omitted(tmp_path: Pat
         meta.close()
         vec.close()
 
-    assert report.fetched_entries == 0
+    assert report.seen_entries == 0

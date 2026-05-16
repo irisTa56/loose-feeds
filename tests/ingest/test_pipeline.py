@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from loose_feeds.config.sites import SiteConfig
-from loose_feeds.ingest.pipeline import article_id_for, run_ingest
+from loose_feeds.ingest.pipeline import IngestReport, article_id_for, run_ingest
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
@@ -27,6 +27,29 @@ def test_backoff_schedule_scales_with_ingest_interval() -> None:
     assert _backoff_seconds(1, base_seconds=3600) == 7200
     # The 24 hr ceiling still caps regardless of base.
     assert _backoff_seconds(10, base_seconds=1800) == _FAILURE_BACKOFF_MAX_SECONDS
+
+
+def test_format_summary_field_set_matches_dataclass() -> None:
+    """`IngestReport.format_summary` is the single source of truth shared by
+    the scheduler loop and the manual-ingest endpoint. Pin the field set so a
+    future field addition to `IngestReport` that forgets to update the summary
+    fails here (otherwise the new field would silently never appear in logs).
+    """
+    report = IngestReport(
+        seen_entries=11,
+        new_articles=2,
+        skipped_duplicates=3,
+        failed=1,
+        skipped_recent_failure=4,
+        skipped_excluded=1,
+    )
+    summary = report.format_summary()
+    assert "new=2" in summary
+    assert "dup=3" in summary
+    assert "failed=1" in summary
+    assert "backoff=4" in summary
+    assert "excluded=1" in summary
+    assert "seen=11" in summary
 
 
 RSS_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
@@ -113,10 +136,21 @@ async def test_ingest_dedupe_and_persist(
     async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
         report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
 
-    assert report.fetched_entries == 3
+    assert report.seen_entries == 3
     assert report.new_articles == 2
     assert report.skipped_duplicates == 1
     assert report.failed == 0
+    # Accounting identity asserted by IngestReport's docstring: every entry
+    # enumerated from the feed must land in exactly one outcome bucket. A
+    # future _Outcome variant that does not also bump seen_entries would
+    # silently break this — keep the assertion close to a real run.
+    assert report.seen_entries == (
+        report.new_articles
+        + report.skipped_duplicates
+        + report.failed
+        + report.skipped_recent_failure
+        + report.skipped_excluded
+    )
 
     pending = meta.list_by_status("pending")
     assert len(pending) == 2
@@ -326,7 +360,7 @@ async def test_ingest_routes_scrape_site(
         report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
     after = int(_time.time())
 
-    assert report.fetched_entries == 2
+    assert report.seen_entries == 2
     assert report.new_articles == 2
     rows = meta.list_by_status("pending")
     assert {a.canonical_url for a in rows} == {

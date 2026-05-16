@@ -118,7 +118,7 @@ async def test_make_ingest_job_propagates_ingest_interval_sec(
         from loose_feeds.ingest.pipeline import IngestReport
 
         return IngestReport(
-            fetched_entries=0,
+            seen_entries=0,
             new_articles=0,
             skipped_duplicates=0,
             failed=0,

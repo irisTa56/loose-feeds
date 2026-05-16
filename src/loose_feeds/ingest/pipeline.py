@@ -58,7 +58,14 @@ def article_id_for(canonical_url: str) -> str:
 
 @dataclass(frozen=True)
 class IngestReport:
-    fetched_entries: int
+    # Count of entries enumerated from feed / scrape index pages, before
+    # dedupe and before any per-entry HTTP fetch. NOT the count of articles
+    # actually downloaded — most are typically duplicates of known canonical
+    # URLs and are short-circuited before `fetch_and_extract` runs. The
+    # accounting identity is
+    # `seen_entries == new_articles + skipped_duplicates + failed
+    #               + skipped_recent_failure + skipped_excluded`.
+    seen_entries: int
     new_articles: int
     skipped_duplicates: int
     failed: int
@@ -67,6 +74,17 @@ class IngestReport:
     # `skipped_excluded` (permanent operator-initiated exclusion).
     skipped_recent_failure: int
     skipped_excluded: int
+
+    def format_summary(self) -> str:
+        """Single source of truth for the human log line. Both the scheduler
+        loop and the manual-ingest HTTP endpoint render the same body via
+        this method so a future field addition only has to land here."""
+        return (
+            f"new={self.new_articles} dup={self.skipped_duplicates} "
+            f"failed={self.failed} backoff={self.skipped_recent_failure} "
+            f"excluded={self.skipped_excluded} "
+            f"(seen={self.seen_entries} entries from feed/index pages)"
+        )
 
 
 class _Outcome(enum.Enum):
@@ -167,7 +185,7 @@ async def run_ingest(
             await http_client.aclose()
 
     return IngestReport(
-        fetched_entries=fetched,
+        seen_entries=fetched,
         new_articles=counts[_Outcome.NEW],
         skipped_duplicates=counts[_Outcome.DUPLICATE],
         failed=counts[_Outcome.FAILED],

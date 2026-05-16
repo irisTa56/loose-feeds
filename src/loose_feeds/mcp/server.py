@@ -273,7 +273,10 @@ def build_mcp_server(components: Components) -> FastMCP:
 
 def main() -> None:
     """Entry point registered as `loose-feeds-mcp` for stdio transport."""
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     settings = AppSettings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     embedder = build_embedder(settings)

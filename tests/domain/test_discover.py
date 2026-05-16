@@ -656,7 +656,7 @@ async def test_scrape_reports_no_article_clusters_when_only_siblings_qualify(
 
     c = components_factory(handler)
     with pytest.raises(DiscoveryRejection) as exc_info:
-        await discover_site("https://vast.ai/blog", c)
+        await discover_site("https://example.com/blog", c)
     assert exc_info.value.reason == "no_article_clusters"
 
 

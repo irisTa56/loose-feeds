@@ -2,6 +2,11 @@ from typing import Literal
 
 from loose_feeds.domain.components import Components
 
+# `ArticleNotFoundError` lives in the store layer (it describes a SQL-row
+# absence), but is re-exported here so callers that historically imported
+# it from `domain.state_machine` keep working without churn.
+from loose_feeds.store.sqlite import ArticleNotFoundError as ArticleNotFoundError
+
 Status = Literal["pending", "recommended", "rejected", "interested"]
 Actor = Literal["recommender", "user"]
 
@@ -19,10 +24,6 @@ class IllegalTransitionError(Exception):
         self.from_status = from_status
         self.to_status = to_status
         self.actor = actor
-
-
-class ArticleNotFoundError(Exception):
-    pass
 
 
 def transition(

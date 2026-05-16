@@ -16,7 +16,12 @@
   </style>
 </head>
 <body>
-  <nav><a href="/sites">Manage sites →</a></nav>
+  <nav>
+    <a href="/pending">Pending</a>
+    <a href="/sites">Sites</a>
+    <a href="/anchors">Anchors</a>
+    <a href="/failures">Failures</a>
+  </nav>
   <h1>Recommended</h1>
   <div id="cards">
     {% for a in articles %}
@@ -25,9 +30,9 @@
         {% if a.summary %}<p>{{ a.summary }}</p>{% endif %}
         <div class="actions">
           <button hx-post="/ui/articles/{{ a.id }}/interested"
-                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">興味あり</button>
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Interested</button>
           <button hx-post="/ui/articles/{{ a.id }}/rejected"
-                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">興味なし</button>
+                  hx-target="#card-{{ a.id }}" hx-swap="outerHTML">Not interested</button>
         </div>
       </div>
     {% else %}

@@ -79,6 +79,36 @@ class StaleStateError(Exception):
     """Raised when a guarded UPDATE matched zero rows (concurrent transition)."""
 
 
+class ArticleNotFoundError(Exception):
+    """Raised when a SQL primitive observes that no row exists for the given id.
+
+    Lives at the store layer (not the domain layer) because the condition
+    is a SQL-row absence, not a state-machine concept; this keeps the store
+    self-contained without function-local imports from domain. Re-exported
+    from `domain/state_machine.py` for backward compatibility with callers
+    that previously imported it from there.
+    """
+
+
+class WrongStatusForDeleteError(Exception):
+    """Raised by `delete_pending_article` when the row exists but is not pending.
+
+    A status-mismatch on a delete is structurally different from an
+    `IllegalTransitionError` (which describes a forbidden edge in the
+    4-edge state-machine table). Surfacing it as its own type keeps the
+    state-machine vocabulary unambiguous and lets the route map both
+    classes to 409 without conflating them.
+    """
+
+    def __init__(self, article_id: str, actual_status: str) -> None:
+        super().__init__(
+            f"article {article_id!r} is in status {actual_status!r}, "
+            "delete-pending requires 'pending'"
+        )
+        self.article_id = article_id
+        self.actual_status = actual_status
+
+
 class AnchorExistsError(Exception):
     """Raised when `add_anchor` collides with an existing `text` (UNIQUE constraint)."""
 
@@ -281,6 +311,67 @@ class MetadataStore:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (article_id, from_status, to_status, actor, now),
+            )
+
+    def delete_pending_article(self, article_id: str, exclusion_reason: str) -> None:
+        """Logical delete of a `pending` article (REQ-009 / NFR-002).
+
+        Inside one transaction: verify the row is `pending`, insert an
+        `excluded_urls` row, clear any colocated `failed_entries` row, then
+        delete history and article rows.
+
+        Order is load-bearing — see `plan/feature-pending-delete-ui-1.md`
+        TASK-001 and RISK-101. The exclusion insert and the article delete
+        share one `with self._conn:` block so an interleaving ingest worker
+        cannot observe the gap-state (no article AND no exclusion); the
+        single-transaction guarantee is what closes the resurrection window.
+
+        Raises:
+            ArticleNotFoundError: row with `article_id` does not exist.
+                The exclusion insert is rolled back together with the raise.
+            WrongStatusForDeleteError: row exists but `status != 'pending'`.
+                A dedicated store-level exception (not `IllegalTransitionError`,
+                which describes edges in the 4-edge state-machine table) so
+                the two error categories never get conflated.
+
+        Inlining the exclusion / failure SQL rather than calling
+        `add_exclusion` / `clear_failure` is deliberate: those methods each
+        open their own `with self._conn:`, which commits on context exit and
+        would split this transaction into two.
+        """
+        now = int(time.time())
+        with self._conn:
+            cur = self._conn.execute(
+                "SELECT status, canonical_url FROM articles WHERE id = ?",
+                (article_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise ArticleNotFoundError(article_id)
+            if row["status"] != "pending":
+                raise WrongStatusForDeleteError(article_id, row["status"])
+            canonical_url: str = row["canonical_url"]
+            self._conn.execute(
+                """
+                INSERT INTO excluded_urls (canonical_url, reason, excluded_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(canonical_url) DO UPDATE SET
+                    reason = excluded.reason,
+                    excluded_at = excluded.excluded_at
+                """,
+                (canonical_url, exclusion_reason, now),
+            )
+            self._conn.execute(
+                "DELETE FROM failed_entries WHERE canonical_url = ?",
+                (canonical_url,),
+            )
+            self._conn.execute(
+                "DELETE FROM history WHERE article_id = ?",
+                (article_id,),
+            )
+            self._conn.execute(
+                "DELETE FROM articles WHERE id = ?",
+                (article_id,),
             )
 
     def get_history(self, article_id: str) -> list[dict[str, Any]]:

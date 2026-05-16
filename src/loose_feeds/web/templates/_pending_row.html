@@ -1,0 +1,16 @@
+<div class="pending-row" id="pending-{{ entry.article.id }}">
+  <div class="pending-meta">
+    <a href="{{ entry.article.canonical_url }}" target="_blank" rel="noopener noreferrer">
+      {{ entry.article.canonical_url }}
+    </a>
+    <div class="meta">
+      inserted {{ entry.created_at_human }} · id {{ entry.article.id[:8] }}…
+    </div>
+  </div>
+  <form hx-post="/ui/pending/{{ entry.article.id }}/delete"
+        hx-target="#pending-{{ entry.article.id }}"
+        hx-swap="outerHTML"
+        hx-confirm="Delete this article and exclude its URL from future ingest?">
+    <button type="submit">Delete</button>
+  </form>
+</div>

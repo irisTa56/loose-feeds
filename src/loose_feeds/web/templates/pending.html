@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>loose-feeds — pending</title>
+  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    nav { margin-bottom: 1.5rem; }
+    nav a { color: #0366d6; text-decoration: none; margin-right: 1rem; }
+    h1 { margin-top: 0; }
+    h2 { font-size: 1.1rem; margin-top: 2rem; }
+    .hint { font-size: .9rem; color: #555; margin: .5rem 0 1rem; }
+    .hint a { color: #0366d6; }
+    .sort-row { margin-bottom: .8rem; font-size: .9rem; }
+    .sort-row a { color: #0366d6; text-decoration: none; margin-right: .8rem; }
+    .sort-row a.active { font-weight: bold; color: #222; text-decoration: underline; }
+    .pending-row { border: 1px solid #ddd; border-radius: 8px; padding: .8rem; margin-bottom: .6rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+    .pending-row-degraded { border-color: #b25500; background: #feefe3; color: #8a3a00; }
+    .pending-row-degraded code { background: #fdfaf6; padding: 0 .2rem; border-radius: 3px; }
+    .pending-meta { flex: 1; min-width: 0; }
+    .pending-meta a { word-break: break-all; color: #0366d6; }
+    .pending-meta .meta { font-size: .85rem; color: #666; margin-top: .2rem; }
+    button { padding: .3rem .7rem; cursor: pointer; }
+    .empty { color: #888; text-align: center; padding: 1.5rem 0; }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">← Recommended</a>
+    <a href="/sites">Sites</a>
+    <a href="/anchors">Anchors</a>
+    <a href="/failures">Failures</a>
+  </nav>
+  <h1>Pending ({{ total_count }})</h1>
+  <p class="hint">
+    Deleted URLs are added to the exclusion list and skipped on future ingest.
+    To restore one, unexclude it from the <a href="/failures">/failures</a> exclusion list.
+  </p>
+
+  <div class="sort-row">
+    Sort by inserted at:
+    <a href="/pending?order=desc" {% if order == 'desc' %}class="active"{% endif %}>newest first</a>
+    <a href="/pending?order=asc" {% if order == 'asc' %}class="active"{% endif %}>oldest first</a>
+  </div>
+
+  {% for label, rows in groups %}
+    <h2>{{ label }} ({{ rows|length }})</h2>
+    {% for entry in rows %}
+      {% include "_pending_row.html" %}
+    {% endfor %}
+  {% else %}
+    <div class="empty">No pending articles.</div>
+  {% endfor %}
+</body>
+</html>

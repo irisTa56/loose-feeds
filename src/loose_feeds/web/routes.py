@@ -18,6 +18,12 @@ from loose_feeds.domain.anchors import (
     create_anchor,
     delete_anchor,
 )
+from loose_feeds.domain.delete import (
+    ArticleNotFoundError,
+    OrphanVectorError,
+    WrongStatusForDeleteError,
+    delete_pending_article,
+)
 from loose_feeds.domain.discover import DiscoveryError, DiscoveryRejection, discover_site
 from loose_feeds.domain.failures import (
     exclude_url,
@@ -39,7 +45,7 @@ from loose_feeds.domain.sites import (
     update_site,
 )
 from loose_feeds.domain.state_machine import Status
-from loose_feeds.store.sqlite import Anchor
+from loose_feeds.store.sqlite import Anchor, Article
 
 # Resolved relative to this module so the path stays correct under both
 # editable installs and wheel installs (templates ship as package data).
@@ -88,6 +94,101 @@ def ui_action(
     apply_transition(state.components, article_id, target, "user")
     # HTMX hx-swap="outerHTML" replaces the card with this empty body.
     return Response(status_code=200, content="")
+
+
+PendingOrder = Literal["asc", "desc"]
+_UNGROUPED_LABEL = "(no site)"
+
+
+@router.get("/pending", response_class=HTMLResponse)
+def pending_page(
+    request: Request,
+    state: Annotated[AppState, Depends(get_state)],
+    order: PendingOrder = "desc",
+) -> HTMLResponse:
+    """Operator-facing list of pending articles, grouped by source site (REQ-001/002/003).
+
+    Grouping rule: `source_id` matching a current `site.id` lands the row in
+    that site's group; any other value (`None`, or a `submit_url` row's
+    free-form `source_hint`, or a row from a site that has since been
+    deleted) falls into the catch-all group. REQ-005's group ordering is
+    `sites.toml` order followed by the catch-all; empty groups are dropped.
+    """
+    rows = state.components.meta.list_by_status("pending")
+    if order == "desc":
+        rows = list(reversed(rows))
+    sites = list_sites(state.components)
+    site_name_by_id = {s.id: s.name for s in sites}
+    buckets: dict[str, list[Article]] = {s.id: [] for s in sites}
+    ungrouped: list[Article] = []
+    for r in rows:
+        if r.source_id is not None and r.source_id in buckets:
+            buckets[r.source_id].append(r)
+        else:
+            ungrouped.append(r)
+    groups: list[tuple[str, list[dict[str, object]]]] = []
+    for s in sites:
+        site_rows = buckets[s.id]
+        if site_rows:
+            groups.append((site_name_by_id[s.id], [_pending_entry(a) for a in site_rows]))
+    if ungrouped:
+        groups.append((_UNGROUPED_LABEL, [_pending_entry(a) for a in ungrouped]))
+    return templates.TemplateResponse(
+        request,
+        "pending.html",
+        {
+            "groups": groups,
+            "order": order,
+            "total_count": len(rows),
+        },
+    )
+
+
+def _pending_entry(article: Article) -> dict[str, object]:
+    return {
+        "article": article,
+        "created_at_human": _format_ts(article.created_at),
+    }
+
+
+_ORPHAN_VECTOR_FRAGMENT = (
+    '<div class="pending-row pending-row-degraded" role="status">'
+    '<div class="pending-meta">'
+    "Deleted, but vector cleanup failed (article id <code>{aid}</code>). "
+    "Reload the page to clear this notice; check server logs to reconcile."
+    "</div></div>"
+)
+
+
+@router.post("/ui/pending/{article_id}/delete", response_class=HTMLResponse)
+def ui_pending_delete(
+    article_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    """Delete a pending article and exclude its URL (REQ-009).
+
+    On full success: empty 200 → hx-swap removes the row.
+
+    On `OrphanVectorError` (SQLite committed but LanceDB delete failed):
+    return 200 with a small inline fragment that replaces the row in place,
+    so the operator can *see* that the operation was partial — relying on
+    server logs alone is responsibility-abdication for surface-visible
+    state (CLAUDE.md "Error handling lifecycle"). The fragment replaces the
+    row via the same `hx-swap="outerHTML"` the success path uses, and the
+    operator can reload to clear it once they have acted on the log.
+    """
+    try:
+        delete_pending_article(state.components, article_id)
+    except ArticleNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="article not found") from exc
+    except WrongStatusForDeleteError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OrphanVectorError as exc:
+        return HTMLResponse(
+            content=_ORPHAN_VECTOR_FRAGMENT.format(aid=exc.article_id),
+            status_code=200,
+        )
+    return HTMLResponse(content="", status_code=200)
 
 
 SiteSort = Literal["registered_asc", "registered_desc", "name_asc"]

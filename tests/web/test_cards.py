@@ -73,8 +73,8 @@ async def test_index_renders_two_action_buttons(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
     """REQ-004: each recommended card renders exactly the two-button signal
-    UI (`興味あり` / `興味なし`) and no leftover `Read` / `Stock` buttons from
-    the pre-refactor three-button layout."""
+    UI (`Interested` / `Not interested`) and no leftover `Read` / `Stock`
+    buttons from the pre-refactor three-button layout."""
     aid = "b" * 32
     app_state.components.meta.insert_article(
         id=aid, canonical_url="https://example.com/b", status="recommended", title="Rec"
@@ -83,8 +83,8 @@ async def test_index_renders_two_action_buttons(
     body = resp.text
     assert body.count(f"/ui/articles/{aid}/interested") == 1
     assert body.count(f"/ui/articles/{aid}/rejected") == 1
-    assert "興味あり" in body
-    assert "興味なし" in body
+    assert ">Interested<" in body
+    assert ">Not interested<" in body
     assert ">Read<" not in body
     assert ">Stock<" not in body
     assert f"/ui/articles/{aid}/read" not in body

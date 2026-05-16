@@ -43,6 +43,11 @@ NEEDS_JS_MESSAGE = (
     "This site requires JavaScript rendering to enumerate articles. "
     "Not supported in the current version."
 )
+NO_ARTICLE_CLUSTERS_MESSAGE = (
+    "Every qualifying link cluster on this page looks like site navigation "
+    "(top-level menu or same-level siblings of the URL you supplied), not "
+    "articles. Try pointing at the actual article-listing page."
+)
 
 
 # Domain exception → HTTP status. Order matters: each entry is checked with
@@ -141,6 +146,14 @@ async def post_discover(
                 detail={
                     "error": "needs_js_rendering",
                     "message": NEEDS_JS_MESSAGE,
+                },
+            ) from exc
+        if exc.reason == "no_article_clusters":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "no_article_clusters",
+                    "message": NO_ARTICLE_CLUSTERS_MESSAGE,
                 },
             ) from exc
         raise HTTPException(status_code=422, detail=str(exc)) from exc

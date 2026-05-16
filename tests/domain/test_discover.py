@@ -622,6 +622,335 @@ def test_cluster_regex_round_trips_samples() -> None:
         assert rx.match(path), f"regex should match {u}"
 
 
+async def test_scrape_reports_no_article_clusters_when_only_siblings_qualify(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """When the user passes `https://vast.ai/blog` and the only qualifying
+    cluster is site-wide navigation (`/developers`, `/pricing`, ...), discover
+    must NOT report `needs_js` — that would tell the operator to enable JS
+    rendering when the actual cause is "the page only has navigation links,
+    not articles". A distinct `no_article_clusters` reason carries the
+    actionable remediation (point at the real article-listing page)."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
+    nav_links = "".join(
+        f'<a href="/{slug}">{slug}</a>'
+        for slug in (
+            "developers",
+            "pricing",
+            "model-library",
+            "hosting",
+            "data-center-application",
+            "about",
+            "contact",
+        )
+    )
+    body = (
+        b"<!doctype html><html><head><title>Blog | Vast.ai</title></head><body>"
+        + nav_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://vast.ai/blog", c)
+    assert exc_info.value.reason == "no_article_clusters"
+
+
+async def test_scrape_needs_js_still_fires_when_no_cluster_qualifies(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """Sanity-check the other branch of the same dispatch: when the HTML has
+    no qualifying cluster anywhere (descendant or otherwise), the rejection
+    reason is still `needs_js`, not `no_article_clusters`. This is what
+    distinguishes "page is empty / JS-rendered" from "user pointed at the
+    wrong sub-path"."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
+    body = b"<!doctype html><html><head><title>x</title></head><body><p>hi</p></body></html>"
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://example.com/blog", c)
+    assert exc_info.value.reason == "needs_js"
+
+
+async def test_scrape_picks_under_index_path_over_larger_sibling(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """Even when nav-style sibling links (`/<slug>`) outnumber the actual
+    article links (`/blog/<slug>`), the under-index-path cluster wins because
+    sibling clusters are filtered out entirely."""
+    nav_links = "".join(f'<a href="/nav-{i}">n{i}</a>' for i in range(20))
+    blog_links = "".join(f'<a href="/blog/post-{i}">p{i}</a>' for i in range(6))
+    body = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + nav_links.encode("utf-8")
+        + blog_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/blog", c)
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.feed_type == "scrape"
+    assert cand.article_url_pattern == r"^/blog/[^/]+/?$"
+    assert cand.entry_count == 6
+
+
+def _urls_under(prefix: str, n: int = 5) -> list[str]:
+    """Build a list of `n` cluster-member URLs sharing the given path prefix.
+    Default `n` matches `_CLUSTER_MIN_SIZE`, keeping unit-test fixtures the
+    same shape `_cluster_link_patterns` produces in production."""
+    return [f"https://example.com{prefix}-{i}" for i in range(n)]
+
+
+def test_drop_navigation_clusters_drops_sibling_at_same_depth() -> None:
+    """A cluster at the same depth as the index URL with matching
+    prefix-except-last is dropped as a sibling (site nav at the same level
+    as the index page). Catches a `<` → `<=` mutation in the depth check
+    that would let the sibling check leak into descendants."""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [("/<slug>", _urls_under("/nav"))]
+    kept = _drop_navigation_clusters(clusters, "https://example.com/blog")
+    assert kept == []
+
+
+def test_drop_navigation_clusters_keeps_cross_path_at_same_depth() -> None:
+    """A cluster at the same depth but with a different prefix-except-last
+    is a "cousin", not a sibling — keep it. This is the vast.ai case:
+    user pointed at `/blog`, articles live under `/article/<slug>`."""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [("/article/<slug>", _urls_under("/article/post"))]
+    kept = _drop_navigation_clusters(clusters, "https://example.com/blog")
+    assert kept == clusters
+
+
+def test_drop_navigation_clusters_sibling_check_is_segment_level() -> None:
+    """Sibling check compares the prefix-except-last segment-by-segment, not
+    as a string. `/blog` and `/blo` differ in their last (and only) segment
+    AT THE SAME DEPTH, so a hypothetical cluster `/blog/<slug>` is at a
+    different depth and not a sibling — kept. Catches a regression to
+    `key.startswith(index_path)` or similar."""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [("/blog/<slug>", _urls_under("/blog/post"))]
+    kept = _drop_navigation_clusters(clusters, "https://example.com/blo")
+    assert kept == clusters
+
+
+def test_drop_navigation_clusters_drops_shallower_than_index() -> None:
+    """A cluster shallower than the index URL is top-level nav from the
+    layout (header/footer). For index `/news/tech` (depth 2), a `/<slug>`
+    cluster of top-level pages is dropped even though it doesn't share the
+    index's prefix — depth alone is the signal."""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [("/<slug>", _urls_under("/page"))]
+    kept = _drop_navigation_clusters(clusters, "https://example.com/news/tech")
+    assert kept == []
+
+
+def test_drop_navigation_clusters_trailing_slash_equivalent() -> None:
+    """`/blog` and `/blog/` describe the same index — both must drop the
+    same sibling cluster (catches segment-splitting bugs that count the
+    empty trailing component as an extra segment, which would make
+    `/blog/` appear to be at depth 2 and silently keep `/<slug>` siblings)."""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [("/<slug>", _urls_under("/nav"))]
+    assert _drop_navigation_clusters(clusters, "https://example.com/blog") == []
+    assert _drop_navigation_clusters(clusters, "https://example.com/blog/") == []
+
+
+def test_drop_navigation_clusters_multi_segment_index() -> None:
+    """Index `/news/tech` (depth 2):
+    - `/news/tech/<slug>` (deeper descendant) — kept
+    - `/news/<slug>` (sibling at depth 2) — dropped
+    - `/news/biz/<slug>` (deeper cousin, different second segment) — kept
+    - `/<slug>` (shallower nav) — dropped"""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [
+        ("/news/tech/<slug>", _urls_under("/news/tech/a")),
+        ("/news/<slug>", _urls_under("/news/x")),
+        ("/news/biz/<slug>", _urls_under("/news/biz/y")),
+        ("/<slug>", _urls_under("/about")),
+    ]
+    kept_keys = [k for k, _ in _drop_navigation_clusters(clusters, "https://example.com/news/tech")]
+    assert kept_keys == ["/news/tech/<slug>", "/news/biz/<slug>"]
+
+
+def test_drop_navigation_clusters_root_index_keeps_everything() -> None:
+    """When the index URL is the host root, there are no shallower clusters
+    and no siblings at depth 0 — every cluster passes through unchanged."""
+    from loose_feeds.domain.discover import _drop_navigation_clusters
+
+    clusters = [
+        ("/<slug>", _urls_under("/page")),
+        ("/blog/<slug>", _urls_under("/blog/post")),
+    ]
+    kept = _drop_navigation_clusters(clusters, "https://example.com/")
+    assert kept == clusters
+
+
+async def test_scrape_picks_cross_path_articles_at_same_depth(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """vast.ai pattern: user points at `/blog`, but actual articles live at
+    `/article/<slug>` (separated listing-path from article-path). The
+    `/article/<slug>` cluster is a same-depth cousin (different prefix) of
+    `/blog` — must be kept and chosen over site-wide `/<slug>` nav."""
+    nav_links = "".join(
+        f'<a href="/{slug}">{slug}</a>' for slug in ("developers", "pricing", "blog")
+    )
+    article_links = "".join(f'<a href="/article/post-{i}">a{i}</a>' for i in range(8))
+    body = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + nav_links.encode("utf-8")
+        + article_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/blog", c)
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.feed_type == "scrape"
+    assert cand.article_url_pattern == r"^/article/[^/]+/?$"
+    assert cand.entry_count == 8
+
+
+async def test_scrape_descendant_axis_uses_user_url_not_post_redirect(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """A `/blog` → `/blog/index.html` canonicalization must NOT cause the
+    `/blog/<slug>` cluster to be filtered out — the navigation-filter axis
+    is the user-supplied URL, not the post-redirect `final_url`."""
+    blog_links = "".join(f'<a href="/blog/post-{i}">p{i}</a>' for i in range(6))
+    body = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + blog_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/blog":
+            return httpx.Response(301, headers={"Location": "/blog/index.html"})
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/blog", c)
+    assert len(result.candidates) == 1
+    assert result.candidates[0].article_url_pattern == r"^/blog/[^/]+/?$"
+
+
+async def test_scrape_emits_all_surviving_clusters_descendant_first(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """A page with multiple article-shaped clusters (e.g. `/blog/<slug>`
+    real articles and `/tag/<slug>` tag pages — the latter typically has
+    more entries because every article carries multiple tags) must NOT
+    silently collapse to "winner by size". Both must appear as scrape
+    candidates so the operator can pick from `sample_urls`; descendants
+    of the user URL come first because they are most likely to be the
+    intended target."""
+    blog_links = "".join(f'<a href="/blog/post-{i}">b{i}</a>' for i in range(8))
+    tag_links = "".join(f'<a href="/tag/topic-{i}">t{i}</a>' for i in range(20))
+    body = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + blog_links.encode("utf-8")
+        + tag_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/blog", c)
+    patterns = [c.article_url_pattern for c in result.candidates]
+    # Descendant `/blog/<slug>` ranks before cousin `/tag/<slug>` even though
+    # tag cluster has 20 entries vs 8 — descendant precedence beats raw size.
+    assert patterns == [r"^/blog/[^/]+/?$", r"^/tag/[^/]+/?$"]
+    # Suggested IDs must be unique even when both come from the same host.
+    ids = [c.suggested_id for c in result.candidates]
+    assert len(set(ids)) == len(ids)
+
+
+async def test_scrape_rejects_shallower_only_with_no_article_clusters(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """End-to-end mirror of `test_drop_navigation_clusters_drops_shallower_than_index`:
+    a deep user URL (`/news/tech`) whose page's only qualifying cluster is
+    a shallow `/<slug>` top-menu must reject with `no_article_clusters`, not
+    `needs_js`. Catches a regression where the shallower-drop branch silently
+    falls through to "site needs JS" — the HTML clearly has clusters, they're
+    just nav."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
+    nav_links = "".join(
+        f'<a href="/{slug}">{slug}</a>'
+        for slug in ("about", "pricing", "careers", "blog", "contact", "support", "docs")
+    )
+    body = (
+        b"<!doctype html><html><head><title>Tech</title></head><body>"
+        + nav_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://example.com/news/tech", c)
+    assert exc_info.value.reason == "no_article_clusters"
+
+
+async def test_scrape_rejects_single_article_url_as_index(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """REQ-303a: passing a single-article URL by mistake (a leaf, not a
+    listing page) must NOT produce a scrape candidate. The article cluster
+    `/blog/<slug>` is a sibling of the user-supplied `/blog/awesome-post`
+    (same depth, same prefix-except-last `[blog]`) and is dropped as
+    navigation-shaped — the "related posts" widget links look exactly like
+    article-listing links structurally, but the user-supplied URL is itself
+    a leaf and the operator needs to be told so."""
+    from loose_feeds.domain.discover import DiscoveryRejection
+
+    sibling_links = "".join(f'<a href="/blog/post-{i}">p{i}</a>' for i in range(8))
+    body = (
+        b"<!doctype html><html><head><title>An Article</title></head><body>"
+        + sibling_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    with pytest.raises(DiscoveryRejection) as exc_info:
+        await discover_site("https://example.com/blog/awesome-post", c)
+    assert exc_info.value.reason == "no_article_clusters"
+
+
 def test_typical_path_candidates_dedupes_root_input() -> None:
     """When the input URL is the host root, root and directory coincide and
     the function must not emit duplicates."""

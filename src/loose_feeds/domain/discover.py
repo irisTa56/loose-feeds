@@ -353,6 +353,13 @@ def _cluster_link_patterns(html: str, base_url: str) -> list[tuple[str, list[str
     than `_CLUSTER_MIN_SIZE` are dropped. URLs within a cluster preserve DOM
     order and are deduplicated. Query strings and fragments are stripped
     before clustering so `?utm_source=...` does not split a cluster.
+
+    `base_url` is used solely for resolving relative hrefs and for the
+    same-host check — its path does not constrain which clusters qualify.
+    Navigation-shape filtering is the caller's concern (see
+    `_drop_navigation_clusters`) so the "no clusters at all" and "all
+    surviving clusters got dropped as navigation" failure modes stay
+    distinguishable upstream.
     """
     try:
         tree = HTMLParser(html)
@@ -385,6 +392,56 @@ def _cluster_link_patterns(html: str, base_url: str) -> list[tuple[str, list[str
     qualified = [(k, urls) for k, urls in clusters.items() if len(urls) >= _CLUSTER_MIN_SIZE]
     qualified.sort(key=lambda kv: (-len(kv[1]), kv[0]))
     return qualified
+
+
+def _drop_navigation_clusters(
+    clusters: list[tuple[str, list[str]]], index_url: str
+) -> list[tuple[str, list[str]]]:
+    """Drop clusters that look like site navigation relative to `index_url`.
+
+    Two structural drop rules, both keyed on the user-supplied `index_url`'s
+    path segments:
+
+    - **Shallower than the index.** A `/<slug>` cluster of top-level pages
+      when the operator pointed at `/news/tech` is by definition not
+      "articles under this index" — it's a header / footer menu pulled in
+      from layout.
+    - **Sibling at the same depth.** Same depth as the index URL AND same
+      prefix-except-last segments. The page's own nav lives at the same
+      level — `/<slug>` for index `/blog`, `/news/<slug>` for index
+      `/news/tech`. These almost always include the index page itself as
+      one of the URLs (active state, breadcrumb, logo link).
+
+    Clusters that PASS: strict descendants (`/blog/<slug>` for `/blog`),
+    cross-path at the same depth (`/article/<slug>` for `/blog` — the
+    common pattern of separating listing-path from article-path, vast.ai
+    style), and deeper cross-path clusters. The operator verifies via
+    `sample_urls` (REQ-303), so a non-article cluster that happens to
+    survive both rules is still gate-kept by human review.
+
+    A root `index_url` (no path segments) has neither shallower clusters
+    nor siblings, so every cluster passes — there is no narrower meaning
+    the operator could have intended.
+
+    The descendant axis is `index_url`, NOT a post-redirect `final_url`:
+    canonicalization redirects (`/blog` → `/blog/index.html`) would
+    otherwise push the user's declared depth deeper and spuriously reject
+    legitimate article clusters.
+    """
+    index_segments = [s for s in (urlsplit(index_url).path or "").split("/") if s]
+    if not index_segments:
+        return clusters
+    index_depth = len(index_segments)
+    index_sibling_prefix = index_segments[:-1]
+    kept: list[tuple[str, list[str]]] = []
+    for key, urls in clusters:
+        key_segments = [s for s in key.split("/") if s]
+        if len(key_segments) < index_depth:
+            continue
+        if len(key_segments) == index_depth and key_segments[:-1] == index_sibling_prefix:
+            continue
+        kept.append((key, urls))
+    return kept
 
 
 def _regex_for_cluster_key(key: str) -> str:
@@ -497,24 +554,66 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
     # is HTML — the cluster algorithm is meaningful only on HTML. A non-HTML
     # body (JSON / failed feed) returning empty here is preferable to a
     # misleading `needs_js` rejection (TASK-308).
-    scrape_candidate: DiscoveryCandidate | None = None
+    #
+    # When the navigation drop yields multiple surviving clusters, ALL of
+    # them are emitted as separate scrape candidates (REQ-307a parallel):
+    # `/blog/<slug>` for actual articles, `/tag/<slug>` for tag pages,
+    # `/article/<slug>` for cross-path articles, etc. A single "winner by
+    # size" is misleading because `entry_count` rewards tag clusters (one
+    # link per article × many tags). The operator gates which one to
+    # persist via `sample_urls`. Descendants of the user URL come first
+    # (most likely articles under the section the operator named), then
+    # non-descendants by size desc — preserving the original within-tier
+    # ordering from `_cluster_link_patterns`.
+    scrape_candidates: list[DiscoveryCandidate] = []
     is_html = "html" in content_type.lower()
     if not validated and text and is_html:
         clusters = _cluster_link_patterns(text, final_url)
-        if clusters:
-            key, cluster_urls = clusters[0]
-            pattern = _regex_for_cluster_key(key)
+        article_clusters = _drop_navigation_clusters(clusters, url)
+        if article_clusters:
             host = urlsplit(final_url).hostname or ""
-            scrape_candidate = DiscoveryCandidate(
-                feed_url="",
-                feed_type="scrape",
-                title=html_title or host,
-                entry_count=len(cluster_urls),
-                suggested_id=_slugify_host(host),
-                suggested_name=html_title or host,
-                sample_urls=tuple(cluster_urls[:5]),
-                index_url=final_url,
-                article_url_pattern=pattern,
+            user_segments = [s for s in (urlsplit(url).path or "").split("/") if s]
+            descendants: list[tuple[str, list[str]]] = []
+            others: list[tuple[str, list[str]]] = []
+            for key, cluster_urls in article_clusters:
+                key_segments = [s for s in key.split("/") if s]
+                is_descendant = (
+                    len(key_segments) > len(user_segments)
+                    and key_segments[: len(user_segments)] == user_segments
+                )
+                (descendants if is_descendant else others).append((key, cluster_urls))
+            for key, cluster_urls in descendants + others:
+                pattern = _regex_for_cluster_key(key)
+                base_id = _slugify_host(host)
+                sid = _unique_id(base_id, {c.suggested_id for c in scrape_candidates})
+                scrape_candidates.append(
+                    DiscoveryCandidate(
+                        feed_url="",
+                        feed_type="scrape",
+                        title=html_title or host,
+                        entry_count=len(cluster_urls),
+                        suggested_id=sid,
+                        suggested_name=html_title or host,
+                        sample_urls=tuple(cluster_urls[:5]),
+                        index_url=final_url,
+                        article_url_pattern=pattern,
+                    )
+                )
+        elif clusters:
+            # Qualifying clusters exist but all look like navigation relative
+            # to the user's index URL — shallower than it (top menu for a
+            # deep `/news/tech` URL) or its siblings at the same depth
+            # (`/<slug>` for `/blog`). `needs_js` would be a lie: the HTML
+            # has dense link clusters, just none that point at articles
+            # under (or alongside, at greater depth than) the index.
+            top_key, top_urls = clusters[0]
+            raise DiscoveryRejection(
+                f"no article-shaped cluster found for {url} (largest "
+                f"navigation-shaped cluster: {top_key} with {len(top_urls)} links). "
+                "Every qualifying link cluster on this page is either shallower "
+                "than the URL you supplied (top-level menu) or at the same depth "
+                "(same-level navigation). Try the actual article-listing page.",
+                reason="no_article_clusters",
             )
         else:
             raise DiscoveryRejection(
@@ -546,7 +645,9 @@ async def discover_site(url: str, components: Components) -> DiscoveryResult:
             )
         )
 
-    if scrape_candidate is not None:
-        out.append(scrape_candidate)
+    # Scrape candidates only populate when layer (d) fired, which itself
+    # gates on `not validated` — so `out` is empty here and the scrape-side
+    # `_unique_id` dedup against `scrape_candidates` is sufficient.
+    out.extend(scrape_candidates)
 
     return DiscoveryResult(source_url=final_url, candidates=tuple(out))

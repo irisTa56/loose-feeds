@@ -7,7 +7,7 @@ from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
-from loose_feeds.api.sites import NEEDS_JS_MESSAGE, map_site_error
+from loose_feeds.api.sites import NEEDS_JS_MESSAGE, NO_ARTICLE_CLUSTERS_MESSAGE, map_site_error
 from loose_feeds.api.state import AppState, get_state
 from loose_feeds.api.transitions import apply_transition
 from loose_feeds.domain.anchors import (
@@ -213,6 +213,13 @@ async def ui_sites_discover(
                 request,
                 "_discovery_error.html",
                 {"detail": NEEDS_JS_MESSAGE},
+                status_code=422,
+            )
+        if exc.reason == "no_article_clusters":
+            return templates.TemplateResponse(
+                request,
+                "_discovery_error.html",
+                {"detail": NO_ARTICLE_CLUSTERS_MESSAGE},
                 status_code=422,
             )
         return _render_error(request, exc)

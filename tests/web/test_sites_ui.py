@@ -226,6 +226,39 @@ async def test_ui_discover_needs_js_returns_422_fragment(tmp_path: Path) -> None
     assert "JavaScript rendering" in resp.text
 
 
+async def test_ui_discover_no_article_clusters_returns_422_fragment(tmp_path: Path) -> None:
+    """HTMX twin of the JSON-API `no_article_clusters` mapping. Without a
+    dedicated branch in `ui_sites_discover`, the rejection would fall through
+    to `_render_error` and surface as 502, leaving the operator with no
+    actionable signal that the URL itself is the problem."""
+    nav_links = "".join(
+        f'<a href="/{slug}">{slug}</a>'
+        for slug in ("developers", "pricing", "hosting", "about", "contact", "careers")
+    )
+    html = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + nav_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=html, headers={"Content-Type": "text/html"})
+
+    state = _build_state(tmp_path, handler=httpx.MockTransport(handler))
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/ui/sites/discover", data={"url": "https://example.com/blog"})
+    finally:
+        await state.components.http_client.aclose()
+        state.components.meta.close()
+        state.components.vector.close()
+    assert resp.status_code == 422
+    assert _error_fragment_rendered(resp.text)
+    assert "site navigation" in resp.text
+
+
 async def test_ui_discover_rejects_private_address(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

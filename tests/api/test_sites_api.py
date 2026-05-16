@@ -342,6 +342,41 @@ async def test_discover_needs_js_returns_422(tmp_path: Path) -> None:
     assert "JavaScript rendering" in detail["message"]
 
 
+async def test_discover_no_article_clusters_returns_422(tmp_path: Path) -> None:
+    """A page whose only qualifying cluster looks navigation-shaped
+    (site-wide `/<slug>` nav, sibling of the user's `/blog` URL) surfaces
+    as 422 with a distinct `no_article_clusters` body — NOT
+    `needs_js_rendering`, which would mislead the operator about the
+    cause. Pins the JSON-API contract for the new reason."""
+    nav_links = "".join(
+        f'<a href="/{slug}">{slug}</a>'
+        for slug in ("developers", "pricing", "hosting", "about", "contact", "careers")
+    )
+    html = (
+        b"<!doctype html><html><head><title>Blog</title></head><body>"
+        + nav_links.encode("utf-8")
+        + b"</body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=html, headers={"Content-Type": "text/html"})
+
+    state = _build_state(tmp_path, handler=httpx.MockTransport(handler))
+    app = create_app(state=state)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post("/api/sites/discover", json={"url": "https://example.com/blog"})
+    finally:
+        await state.components.http_client.aclose()
+        state.components.meta.close()
+        state.components.vector.close()
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "no_article_clusters"
+    assert "site navigation" in detail["message"]
+
+
 async def test_discover_rejects_private_address(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

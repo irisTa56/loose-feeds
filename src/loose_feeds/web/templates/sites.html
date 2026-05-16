@@ -57,7 +57,9 @@
   <form class="row"
         hx-post="/ui/sites/discover"
         hx-target="#discovery-result"
-        hx-swap="innerHTML">
+        hx-swap="innerHTML"
+        hx-target-error="#discovery-result"
+        hx-swap-error="innerHTML">
     <input type="url" name="url" required placeholder="https://example.com">
     <button type="submit">Discover</button>
     <span class="htmx-indicator">discovering…</span>

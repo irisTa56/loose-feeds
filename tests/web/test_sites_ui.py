@@ -98,6 +98,21 @@ async def test_get_sites_page_renders(client: httpx.AsyncClient) -> None:
     assert 'name="url"' in body
 
 
+async def test_discover_form_wires_error_target(client: httpx.AsyncClient) -> None:
+    """htmx 1.x skips swap on non-2xx by default, so the server-side error
+    fragments emitted by `ui_sites_discover` (502 / 422 / 400) would be
+    silently dropped unless the form opts into the response-targets
+    extension via `hx-target-error`. The companion candidate (add) form in
+    `_candidates.html` already does this with `find .candidate-error`;
+    without this attribute on the discover form, every discover-error test
+    asserts a server response that the operator never actually sees.
+    """
+    resp = await client.get("/sites")
+    assert resp.status_code == 200
+    body = resp.text
+    assert 'hx-target-error="#discovery-result"' in body
+
+
 async def test_ui_discover_renders_candidate_card(client: httpx.AsyncClient) -> None:
     resp = await client.post("/ui/sites/discover", data={"url": "https://example.com/"})
     assert resp.status_code == 200, resp.text

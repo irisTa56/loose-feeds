@@ -321,6 +321,92 @@ def test_delete_feed_state_is_idempotent(store: MetadataStore) -> None:
     assert store.get_feed_state("hsite") is None
 
 
+def test_consecutive_empty_passes_increments_on_empty_observation(
+    store: MetadataStore,
+) -> None:
+    """Two consecutive 200-with-no-entries observations advance the counter
+    in lockstep; the third also-empty advances it again. This is the raw
+    SQL contract the soft-error badge derives from."""
+    store.record_fetch_success("site1", now=100, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 1
+
+    store.record_fetch_success("site1", now=200, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 2
+
+    store.record_fetch_success("site1", now=300, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 3
+
+
+def test_consecutive_empty_passes_resets_on_non_empty(store: MetadataStore) -> None:
+    """A 200 with at least one entry zeros the counter — single recovery
+    pulls the feed out of `empty` immediately rather than waiting for the
+    counter to decay."""
+    store.record_fetch_success("site1", now=100, entries_observed=False)
+    store.record_fetch_success("site1", now=200, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 2
+
+    store.record_fetch_success("site1", now=300, entries_observed=True)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 0
+
+
+def test_consecutive_empty_passes_unchanged_by_304_path(store: MetadataStore) -> None:
+    """The 304 path passes `entries_observed=None` (default): a 304 means
+    "your cached body is still authoritative", which is neither an empty
+    observation nor an entry observation, so the counter must not move.
+    A stable feed served via conditional GET would otherwise trip `empty`
+    on the second tick."""
+    # Seed an empty pass so the counter is non-zero, to make "unchanged"
+    # observable in both directions.
+    store.record_fetch_success("site1", now=100, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 1
+
+    # 304 path: no `entries_observed` kwarg.
+    store.record_fetch_success("site1", now=200)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 1
+
+
+def test_consecutive_empty_passes_unchanged_by_fetch_failure(
+    store: MetadataStore,
+) -> None:
+    """A network / parse failure uses `consecutive_failures`, not the empty
+    counter. Pin so a future refactor that unified them would fail loudly."""
+    store.record_fetch_success("site1", now=100, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_empty_passes == 1
+
+    store.record_fetch_failure("site1", now=200)
+    s = store.get_feed_state("site1")
+    assert s is not None
+    assert s.consecutive_failures == 1
+    assert s.consecutive_empty_passes == 1
+
+
+def test_record_fetch_success_empty_path_also_resets_failures(
+    store: MetadataStore,
+) -> None:
+    """The empty path is still a successful fetch: it should reset the
+    failure counter just like the entries-observed path. Otherwise a feed
+    that was DEAD then recovers to "200 with no entries" would stay DEAD
+    forever instead of moving to `empty` after enough passes."""
+    store.record_fetch_failure("site1", now=100)
+    store.record_fetch_failure("site1", now=200)
+    s = store.get_feed_state("site1")
+    assert s is not None and s.consecutive_failures == 2
+
+    store.record_fetch_success("site1", now=300, entries_observed=False)
+    s = store.get_feed_state("site1")
+    assert s is not None
+    assert s.consecutive_failures == 0
+    assert s.consecutive_empty_passes == 1
+
+
 def test_record_fetch_success_304_path_preserves_etag(store: MetadataStore) -> None:
     """A 304 path passes neither etag nor last_modified; COALESCE must keep them."""
     store.upsert_feed_state(

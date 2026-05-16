@@ -149,6 +149,7 @@ def sites_health_detail(
             "site_id": site_id,
             "last_success_at": _format_ts(feed_state.last_success_at if feed_state else None),
             "consecutive_failures": (feed_state.consecutive_failures if feed_state else 0),
+            "consecutive_empty_passes": (feed_state.consecutive_empty_passes if feed_state else 0),
             "last_new_article_at": _format_ts(
                 feed_state.last_new_article_at if feed_state else None
             ),

@@ -149,7 +149,13 @@ async def fetch_feed(
         return []
 
     parsed = feedparser.parse(resp.content)
-    if getattr(parsed, "bozo", False) and not getattr(parsed, "entries", []):
+    raw_entries = getattr(parsed, "entries", []) or []
+    # `bozo=True with no entries` is treated as a parse failure (dead path),
+    # not an empty observation. The body was unparseable; we have no evidence
+    # of feed health at all. `bozo=True with entries` (feedparser recovered
+    # some items) falls through to the success path below, where the resolved
+    # entry count drives the empty counter normally.
+    if getattr(parsed, "bozo", False) and not raw_entries:
         logger.error(
             "feed parse failed for %s: %s",
             site.id,
@@ -166,11 +172,7 @@ async def fetch_feed(
     # entry is older than the window shows that age, so the operator can see
     # the feed has gone quiet rather than seeing a blank field).
     last_entry_published_at = max(
-        (
-            ts
-            for ts in (entry_published_at(e) for e in getattr(parsed, "entries", []))
-            if ts is not None
-        ),
+        (ts for ts in (entry_published_at(e) for e in raw_entries) if ts is not None),
         default=None,
     )
 
@@ -183,7 +185,7 @@ async def fetch_feed(
         # are small.
         age_dropped = sum(
             1
-            for e in getattr(parsed, "entries", [])
+            for e in raw_entries
             if (ts := entry_published_at(e)) is not None and ts < age_cutoff_ts
         )
         if age_dropped > 0:
@@ -194,11 +196,28 @@ async def fetch_feed(
                 site.id,
             )
     entries = _parsed_to_entries(parsed, site.id, str(resp.url), age_cutoff_ts=age_cutoff_ts)
+    # `entries_observed` semantics: the boundary is "did the feed deliver any
+    # entry whose URL we can actually use" — i.e., post-`resolve_link`,
+    # PRE-age-filter. Two asymmetries this draws:
+    #
+    #   - Age-filter drops are NOT counted as empty. A feed of year-0001 docs
+    #     is not in a soft-error state; `max_article_age_days` is an
+    #     operator-intended filter.
+    #   - `resolve_link` drops ARE counted as empty. A feed emitting only
+    #     fragment-only / `javascript:` / non-http hrefs is malformed at the
+    #     source, and that is exactly what this badge is for.
+    #
+    # Counted inline to avoid threading a second return value through
+    # `_parsed_to_entries`; feed sizes are small so the O(N) re-eval is free.
+    resolvable_count = sum(
+        1 for e in raw_entries if resolve_link(str(resp.url), getattr(e, "link", None)) is not None
+    )
     store.record_fetch_success(
         site.id,
         now,
         etag=resp.headers.get("ETag"),
         last_modified=resp.headers.get("Last-Modified"),
         last_entry_published_at=last_entry_published_at,
+        entries_observed=bool(resolvable_count),
     )
     return entries

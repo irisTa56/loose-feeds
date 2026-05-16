@@ -35,6 +35,14 @@ class FeedState:
     consecutive_failures: int = 0
     last_entry_published_at: int | None = None
     last_new_article_at: int | None = None
+    # Number of consecutive successful-fetch ticks where the latest 200 had
+    # zero URL-resolvable entries. Reset to 0 on a 200 with at least one
+    # resolvable entry; preserved across 304 (cached body is authoritative)
+    # AND across fetch failures (a flake that interrupts the empty streak
+    # should not erase it — `dead` takes over before `empty` is hidden, so
+    # the operator never loses signal). The `"empty"` health badge in
+    # `domain/health.py` derives from this column.
+    consecutive_empty_passes: int = 0
 
 
 @dataclass(frozen=True)
@@ -297,6 +305,7 @@ class MetadataStore:
             consecutive_failures=row["consecutive_failures"],
             last_entry_published_at=row["last_entry_published_at"],
             last_new_article_at=row["last_new_article_at"],
+            consecutive_empty_passes=row["consecutive_empty_passes"],
         )
 
     def get_failure(self, canonical_url: str) -> tuple[int, int, str] | None:
@@ -439,6 +448,7 @@ class MetadataStore:
         consecutive_failures: int | None = None,
         last_entry_published_at: int | None = None,
         last_new_article_at: int | None = None,
+        consecutive_empty_passes: int | None = None,
     ) -> None:
         """Upsert one `feeds` row using COALESCE-on-update semantics.
 
@@ -446,11 +456,13 @@ class MetadataStore:
         this column on UPDATE." Callers that want to clear a value cannot do
         so through this accessor — by design, since none of the current
         callers need to. `consecutive_failures=0` is a valid (and intended)
-        success-path payload distinct from `None`.
+        success-path payload distinct from `None`; same for
+        `consecutive_empty_passes=0`.
 
         On INSERT the columns adopt the supplied values directly; missing
         values fall through to the column DEFAULTs (`0` for
-        `consecutive_failures`, `NULL` for the rest).
+        `consecutive_failures` / `consecutive_empty_passes`, `NULL` for the
+        rest).
         """
         with self._conn:
             self._conn.execute(
@@ -458,9 +470,10 @@ class MetadataStore:
                 INSERT INTO feeds (
                     site_id, etag, last_modified, last_fetched_at,
                     last_success_at, consecutive_failures,
-                    last_entry_published_at, last_new_article_at
+                    last_entry_published_at, last_new_article_at,
+                    consecutive_empty_passes
                 )
-                VALUES (?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?)
+                VALUES (?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, COALESCE(?, 0))
                 ON CONFLICT(site_id) DO UPDATE SET
                     etag = COALESCE(excluded.etag, feeds.etag),
                     last_modified = COALESCE(excluded.last_modified, feeds.last_modified),
@@ -472,7 +485,8 @@ class MetadataStore:
                     ),
                     last_new_article_at = COALESCE(
                         excluded.last_new_article_at, feeds.last_new_article_at
-                    )
+                    ),
+                    consecutive_empty_passes = COALESCE(?, feeds.consecutive_empty_passes)
                 """,
                 (
                     site_id,
@@ -483,7 +497,9 @@ class MetadataStore:
                     consecutive_failures,
                     last_entry_published_at,
                     last_new_article_at,
+                    consecutive_empty_passes,
                     consecutive_failures,
+                    consecutive_empty_passes,
                 ),
             )
 
@@ -495,6 +511,7 @@ class MetadataStore:
         etag: str | None = None,
         last_modified: str | None = None,
         last_entry_published_at: int | None = None,
+        entries_observed: bool | None = None,
     ) -> None:
         """Record one successful fetch attempt for `site_id` in a single write.
 
@@ -504,10 +521,30 @@ class MetadataStore:
         304 path can call this with neither cache-header set and the prior
         values carry through.
 
+        `entries_observed` drives the `consecutive_empty_passes` soft-error
+        counter:
+
+        - `None` (304 path): leave the counter untouched. A 304 says "your
+          cached body is still authoritative", which is neither an empty
+          observation nor an entry observation.
+        - `True` (200 with one or more parsed entries): reset to 0.
+        - `False` (200 with zero parsed entries): increment by 1. Two
+          consecutive observations trip the `"empty"` health badge — see
+          `domain/health.py`.
+
         Collapsing all per-fetch updates into one upsert avoids leaking an
         intermediate state on the shared SQLite connection used by the
         scheduler thread and the FastAPI request thread.
         """
+        if entries_observed is False:
+            self._record_empty_fetch(
+                site_id,
+                now,
+                etag=etag,
+                last_modified=last_modified,
+                last_entry_published_at=last_entry_published_at,
+            )
+            return
         self.upsert_feed_state(
             site_id,
             etag=etag,
@@ -516,7 +553,61 @@ class MetadataStore:
             last_success_at=now,
             consecutive_failures=0,
             last_entry_published_at=last_entry_published_at,
+            consecutive_empty_passes=0 if entries_observed is True else None,
         )
+
+    def _record_empty_fetch(
+        self,
+        site_id: str,
+        now: int,
+        *,
+        etag: str | None,
+        last_modified: str | None,
+        last_entry_published_at: int | None,
+    ) -> None:
+        """Atomic 'increment consecutive_empty_passes' upsert.
+
+        Separated from `upsert_feed_state` because the COALESCE-preserve
+        pattern there cannot express `feeds.consecutive_empty_passes + 1` —
+        the SET clause needs to read the existing row value. Everything else
+        the success path does (reset failures, stamp timestamps, forward
+        cache headers and `last_entry_published_at`) happens in the same
+        statement so concurrent readers see no intermediate state.
+
+        `last_new_article_at` is deliberately not touched here, matching
+        `upsert_feed_state`'s success branch: that column is owned by
+        `record_new_article` (called when an entry actually persists as an
+        article), and an empty fetch is by definition "no new article".
+        """
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO feeds (
+                    site_id, etag, last_modified, last_fetched_at,
+                    last_success_at, consecutive_failures,
+                    last_entry_published_at, consecutive_empty_passes
+                )
+                VALUES (?, ?, ?, ?, ?, 0, ?, 1)
+                ON CONFLICT(site_id) DO UPDATE SET
+                    etag = COALESCE(excluded.etag, feeds.etag),
+                    last_modified = COALESCE(excluded.last_modified, feeds.last_modified),
+                    last_fetched_at = excluded.last_fetched_at,
+                    last_success_at = excluded.last_success_at,
+                    consecutive_failures = 0,
+                    last_entry_published_at = COALESCE(
+                        excluded.last_entry_published_at, feeds.last_entry_published_at
+                    ),
+                    consecutive_empty_passes = feeds.consecutive_empty_passes + 1
+                """,
+                (
+                    site_id,
+                    etag,
+                    last_modified,
+                    now,
+                    now,
+                    last_entry_published_at,
+                ),
+            )
 
     def record_fetch_failure(self, site_id: str, now: int) -> None:
         """Record one failed fetch attempt for `site_id`.

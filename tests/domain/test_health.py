@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from loose_feeds.domain.health import (
     DEAD_THRESHOLD_FAILURES,
+    EMPTY_THRESHOLD_PASSES,
     STALE_THRESHOLD_SECONDS,
     compute_health,
 )
@@ -69,3 +70,58 @@ def test_dead_wins_over_stale() -> None:
 def test_no_new_article_timestamp_is_healthy_not_stale() -> None:
     """A row with success but no NEW yet should not flag stale."""
     assert compute_health(_state(last_success_at=100), now=200) == "healthy"
+
+
+def test_empty_at_threshold() -> None:
+    """At `EMPTY_THRESHOLD_PASSES` consecutive 200-with-no-entries the badge
+    flips to `empty`. This is the soft-error mode (server says fine, feed
+    body says no items)."""
+    assert (
+        compute_health(_state(consecutive_empty_passes=EMPTY_THRESHOLD_PASSES), now=1000) == "empty"
+    )
+
+
+def test_not_empty_just_below_threshold() -> None:
+    """One empty pass is debounce, not alarm."""
+    assert (
+        compute_health(_state(consecutive_empty_passes=EMPTY_THRESHOLD_PASSES - 1), now=1000)
+        == "healthy"
+    )
+
+
+def test_dead_wins_over_empty() -> None:
+    """A feed in dead-fetch state cannot deliver entries regardless of the
+    previous body's shape — surfacing both badges would be noise."""
+    state = _state(
+        consecutive_failures=DEAD_THRESHOLD_FAILURES,
+        consecutive_empty_passes=EMPTY_THRESHOLD_PASSES,
+    )
+    assert compute_health(state, now=1000) == "dead"
+
+
+def test_empty_fires_for_brand_new_feed_with_no_articles_yet() -> None:
+    """A freshly-registered feed (`last_success_at` set, `last_new_article_at
+    is None`) that returns empty twice in a row should trip `empty`. Without
+    this signal a feed that has been broken from day one would sit as
+    `healthy` indefinitely — the staleness branch is guarded by
+    `last_new_article_at is not None` and never fires."""
+    now = 10_000_000
+    state = _state(
+        last_success_at=now,
+        last_new_article_at=None,
+        consecutive_empty_passes=EMPTY_THRESHOLD_PASSES,
+    )
+    assert compute_health(state, now=now) == "empty"
+
+
+def test_empty_wins_over_stale() -> None:
+    """`empty` is sharper than `stale`: it says "the source is returning zero
+    items right now", which the operator can act on faster than the 14-day
+    no-new-article signal. A feed empty for long enough also goes stale, so
+    showing the stricter category first is more actionable."""
+    now = 10_000_000
+    state = _state(
+        consecutive_empty_passes=EMPTY_THRESHOLD_PASSES,
+        last_new_article_at=now - STALE_THRESHOLD_SECONDS - 1,
+    )
+    assert compute_health(state, now=now) == "empty"

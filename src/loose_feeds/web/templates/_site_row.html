@@ -1,3 +1,15 @@
+{# Hover tooltips for the five `FeedHealth` values. The badge text is one
+   word for visual rhythm; `title` carries the operator-facing explanation
+   so "empty" reads unambiguously out of context. Keep aligned with
+   `domain/health.py::compute_health` — if a new state lands there, add a
+   matching entry here. #}
+{% set health_titles = {
+  'healthy': 'Fetches succeed and the feed delivers entries.',
+  'stale': 'No new article in over 14 days.',
+  'empty': 'The feed returned zero items in consecutive fetches even though the server responded OK. Common cause: a template/publish-pipeline error on the source side.',
+  'dead': 'Recent fetches have failed (HTTP, DNS, TLS, or parse).',
+  'unfetched': 'The feed has not been fetched yet.',
+} %}
 <div class="site-row" id="site-{{ s.id }}">
   <div>
     <strong>{{ s.name }}</strong>
@@ -6,6 +18,7 @@
             data-site-id="{{ s.id }}"
             aria-expanded="false"
             aria-controls="health-detail-{{ s.id }}"
+            title="{{ health_titles[health] }}"
             onclick="toggleHealthDetail(this)">{{ health }}</button>
     <div class="meta">
       <code>{{ s.id }}</code> ·

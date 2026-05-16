@@ -27,6 +27,56 @@ from loose_feeds.store.vector import LanceVectorStore
 DIM = 4
 
 
+def _seed_user_version(
+    sqlite_path: Path, *, version: int, build: Callable[[sqlite3.Connection], None]
+) -> None:
+    """Materialize a synthetic DB at `user_version`, invoking `build` to lay
+    down whichever tables the test cares about.
+
+    Tests that previously set `user_version=N` without creating the prior
+    tables broke the moment a later migration ALTER'd one of those tables
+    (see the v3 test repair after v4 landed). Centralizing the pattern
+    forces every test that fast-forwards to a baseline to be explicit about
+    which prior schema bits it owes; a future migration that touches
+    `articles` / `failed_entries` / etc. won't silently break this file's
+    other tests because each `_seed_user_version` call site has to either
+    declare the dependency or accept the breakage at edit time.
+    """
+    pre = sqlite3.connect(str(sqlite_path))
+    try:
+        build(pre)
+        pre.execute(f"PRAGMA user_version = {int(version)}")
+        pre.commit()
+    finally:
+        pre.close()
+
+
+def _v1_feeds_table(conn: sqlite3.Connection) -> None:
+    """The v1 baseline shape of `feeds`. Use as a building block for tests
+    fast-forwarding past v1 when a later migration ALTERs the table."""
+    conn.execute(
+        """
+        CREATE TABLE feeds (
+            site_id TEXT PRIMARY KEY,
+            etag TEXT,
+            last_modified TEXT,
+            last_fetched_at INTEGER
+        )
+        """
+    )
+
+
+def _v2_feeds_health_columns(conn: sqlite3.Connection) -> None:
+    """The v2 ALTER additions on top of `_v1_feeds_table`."""
+    for stmt in (
+        "ALTER TABLE feeds ADD COLUMN last_success_at INTEGER",
+        "ALTER TABLE feeds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE feeds ADD COLUMN last_entry_published_at INTEGER",
+        "ALTER TABLE feeds ADD COLUMN last_new_article_at INTEGER",
+    ):
+        conn.execute(stmt)
+
+
 # --- registry validator ---
 
 
@@ -234,23 +284,12 @@ def test_idempotent_retry_after_partial_failure(
 def test_v2_extends_feeds_with_health_columns(tmp_path: Path) -> None:
     """A DB at v1 picks up the four health columns via ALTER, with defaults."""
     sqlite_path = tmp_path / SQLITE_FILENAME
-    pre = sqlite3.connect(str(sqlite_path))
-    try:
-        pre.execute(
-            """
-            CREATE TABLE feeds (
-                site_id TEXT PRIMARY KEY,
-                etag TEXT,
-                last_modified TEXT,
-                last_fetched_at INTEGER
-            )
-            """
-        )
-        pre.execute("INSERT INTO feeds (site_id, last_fetched_at) VALUES (?, ?)", ("s1", 1))
-        pre.execute("PRAGMA user_version = 1")
-        pre.commit()
-    finally:
-        pre.close()
+
+    def build(conn: sqlite3.Connection) -> None:
+        _v1_feeds_table(conn)
+        conn.execute("INSERT INTO feeds (site_id, last_fetched_at) VALUES (?, ?)", ("s1", 1))
+
+    _seed_user_version(sqlite_path, version=1, build=build)
 
     applied = run_migrations(tmp_path, dim=DIM)
     assert 2 in applied
@@ -295,14 +334,21 @@ def test_v2_apply_sqlite_is_idempotent(tmp_path: Path) -> None:
 
 
 def test_v3_creates_anchors_table(tmp_path: Path) -> None:
-    """A DB at v2 picks up the `anchors` table with the expected columns and unique text."""
+    """A DB at v2 picks up the `anchors` table with the expected columns and unique text.
+
+    Materializes the v1+v2 `feeds` schema because v4 ALTERs that table; a
+    fast-forward to `user_version=2` that omits the table would break the
+    moment any chained migration touches it. Use the shared
+    `_v1_feeds_table` / `_v2_feeds_health_columns` helpers so future
+    migration tests stay consistent.
+    """
     sqlite_path = tmp_path / SQLITE_FILENAME
-    pre = sqlite3.connect(str(sqlite_path))
-    try:
-        pre.execute("PRAGMA user_version = 2")
-        pre.commit()
-    finally:
-        pre.close()
+
+    def build(conn: sqlite3.Connection) -> None:
+        _v1_feeds_table(conn)
+        _v2_feeds_health_columns(conn)
+
+    _seed_user_version(sqlite_path, version=2, build=build)
 
     applied = run_migrations(tmp_path, dim=DIM)
     assert 3 in applied

@@ -95,6 +95,12 @@ async def fetch_scrape(
         )
     # Scrape sites had no feed_state write at all before site-health landed,
     # so `last_fetched_at` was never updated for them. Recording success here
-    # fixes that as a side effect.
-    store.record_fetch_success(site.id, now)
+    # fixes that as a side effect. `entries_observed` is wired to the
+    # post-pattern-match count so the `"empty"` soft-error badge applies
+    # uniformly to scrape and feed sites: an index page that suddenly stops
+    # producing pattern-matching links is the same operational signal as a
+    # feed that returns zero `<item>`s. If a future code path makes the
+    # scrape side intentionally noisy, gate this at the call site rather
+    # than silently dropping it back to the 304-equivalent default.
+    store.record_fetch_success(site.id, now, entries_observed=bool(out))
     return out

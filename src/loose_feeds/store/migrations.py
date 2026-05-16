@@ -211,6 +211,33 @@ def _apply_v3_sqlite(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+# --- v4: per-site empty-pass counter for soft-error detection ---
+
+
+_V4_FEEDS_COLUMNS: tuple[tuple[str, str], ...] = (
+    # Number of consecutive 200-with-zero-parsed-entries observations. Reset
+    # to 0 on a 200 with one or more parsed entries. NOT touched by 304
+    # (the cached body is still authoritative) or by fetch failures (those
+    # use `consecutive_failures`). `domain/health.py` derives the `"empty"`
+    # badge from this column.
+    ("consecutive_empty_passes", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _apply_v4_sqlite(conn: sqlite3.Connection) -> None:
+    """Extend the `feeds` table with the empty-pass soft-error counter. DO NOT
+    EDIT after landing.
+
+    Idempotent per the runner contract: `PRAGMA table_info` is consulted so an
+    `ADD COLUMN` already present is skipped.
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(feeds)").fetchall()}
+    for name, decl in _V4_FEEDS_COLUMNS:
+        if name in existing:
+            continue
+        conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {decl}")
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -240,6 +267,12 @@ MIGRATIONS: list[Migration] = [
         version=3,
         description="add anchors table",
         apply_sqlite=_apply_v3_sqlite,
+        apply_lance=None,
+    ),
+    Migration(
+        version=4,
+        description="extend feeds with consecutive_empty_passes",
+        apply_sqlite=_apply_v4_sqlite,
         apply_lance=None,
     ),
 ]

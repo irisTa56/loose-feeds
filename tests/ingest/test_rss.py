@@ -257,6 +257,152 @@ async def test_fetch_feed_drops_non_http_entry_links(meta: MetadataStore) -> Non
     assert [e.url for e in entries] == ["https://example.com/a"]
 
 
+async def test_fetch_feed_records_entries_observed_advances_empty_counter(
+    meta: MetadataStore,
+) -> None:
+    """A 200 with zero parsed entries advances `consecutive_empty_passes`;
+    a 200 with one or more parsed entries resets it. Pin the end-to-end
+    wire so a future refactor of `fetch_feed`'s success branch cannot drop
+    the `entries_observed` kwarg silently."""
+    empty_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>F</title><link>https://example.com/</link>"
+        b"<description>x</description>"
+        b"</channel></rss>"
+    )
+    nonempty_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>F</title><link>https://example.com/</link>"
+        b"<description>x</description>"
+        b"<item><title>a</title><link>https://example.com/a</link>"
+        b"<description>y</description></item>"
+        b"</channel></rss>"
+    )
+
+    empty_handler = httpx.MockTransport(lambda _: httpx.Response(200, content=empty_xml))
+    nonempty_handler = httpx.MockTransport(lambda _: httpx.Response(200, content=nonempty_xml))
+
+    async with httpx.AsyncClient(transport=empty_handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+        s = meta.get_feed_state("ex")
+        assert s is not None and s.consecutive_empty_passes == 1
+        await fetch_feed(SITE, meta, client=client)
+        s = meta.get_feed_state("ex")
+        assert s is not None and s.consecutive_empty_passes == 2
+
+    async with httpx.AsyncClient(transport=nonempty_handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+        s = meta.get_feed_state("ex")
+        assert s is not None and s.consecutive_empty_passes == 0
+
+
+async def test_fetch_feed_304_does_not_advance_empty_counter(
+    meta: MetadataStore,
+) -> None:
+    """A 304 from a stable feed must NOT advance `consecutive_empty_passes`.
+    Conditional GET on an unchanged feed is the steady state for a healthy
+    site; without this carve-out every cache hit after the first would
+    trip `empty` on the next tick."""
+    # Seed an empty pass so the counter is non-zero — makes "unchanged by 304"
+    # observable in both directions.
+    empty_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>F</title><link>https://example.com/</link>"
+        b"<description>x</description>"
+        b"</channel></rss>"
+    )
+    empty_handler = httpx.MockTransport(lambda _: httpx.Response(200, content=empty_xml))
+    async with httpx.AsyncClient(transport=empty_handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+    s = meta.get_feed_state("ex")
+    assert s is not None and s.consecutive_empty_passes == 1
+
+    not_modified_handler = httpx.MockTransport(lambda _: httpx.Response(304))
+    async with httpx.AsyncClient(transport=not_modified_handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+    s = meta.get_feed_state("ex")
+    assert s is not None and s.consecutive_empty_passes == 1
+
+
+async def test_fetch_feed_age_filter_does_not_advance_empty_counter(
+    meta: MetadataStore,
+) -> None:
+    """A feed that ships 20 year-0001 entries every tick is not in a soft-error
+    state — the age filter is doing its job. The empty counter must reflect
+    what the FEED delivered, not what the filter let through. Otherwise
+    every parquet-shaped site would trip `empty` on its second tick and the
+    badge would mean "filter is on" instead of "feed broken"."""
+    year_0001_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>F</title><link>https://example.com/</link>"
+        b"<description>x</description>"
+        b"<item><title>a</title><link>https://example.com/a</link>"
+        b"<pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate>"
+        b"<description>y</description></item>"
+        b"</channel></rss>"
+    )
+    handler = httpx.MockTransport(lambda _: httpx.Response(200, content=year_0001_xml))
+    async with httpx.AsyncClient(transport=handler) as client:
+        await fetch_feed(SITE, meta, client=client, max_article_age_days=365 * 100)
+        await fetch_feed(SITE, meta, client=client, max_article_age_days=365 * 100)
+    s = meta.get_feed_state("ex")
+    assert s is not None and s.consecutive_empty_passes == 0
+
+
+async def test_fetch_feed_partial_age_filter_does_not_advance_empty_counter(
+    meta: MetadataStore,
+) -> None:
+    """The more realistic case: filter drops SOME entries, raw count stays
+    positive. Empty counter still must not advance — the partial-drop path
+    is structurally the same as the all-drop path for this signal."""
+    mixed_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>F</title><link>https://example.com/</link>"
+        b"<description>x</description>"
+        b"<item><title>old</title><link>https://example.com/a</link>"
+        b"<pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate>"
+        b"<description>y</description></item>"
+        b"<item><title>kept</title><link>https://example.com/b</link>"
+        b"<pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate>"
+        b"<description>z</description></item>"
+        b"</channel></rss>"
+    )
+    handler = httpx.MockTransport(lambda _: httpx.Response(200, content=mixed_xml))
+    async with httpx.AsyncClient(transport=handler) as client:
+        await fetch_feed(SITE, meta, client=client, max_article_age_days=365 * 100)
+        await fetch_feed(SITE, meta, client=client, max_article_age_days=365 * 100)
+    s = meta.get_feed_state("ex")
+    assert s is not None and s.consecutive_empty_passes == 0
+
+
+async def test_fetch_feed_unresolvable_links_advance_empty_counter(
+    meta: MetadataStore,
+) -> None:
+    """A feed that emits entries but every `<link>` is `javascript:` /
+    fragment-only / similar (post-`resolve_link` count is zero) IS a
+    soft-error state, distinct from the age-filter case. The feed is
+    delivering DOM nodes but no ingestable URLs — symptom of a broken
+    publish pipeline on the source side."""
+    js_only_xml = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>F</title><link>https://example.com/</link>"
+        b"<description>x</description>"
+        b"<item><title>js</title><link>javascript:void(0)</link>"
+        b"<description>y</description></item>"
+        b"<item><title>frag</title><link>#section</link>"
+        b"<description>z</description></item>"
+        b"</channel></rss>"
+    )
+    handler = httpx.MockTransport(lambda _: httpx.Response(200, content=js_only_xml))
+    async with httpx.AsyncClient(transport=handler) as client:
+        await fetch_feed(SITE, meta, client=client)
+        s = meta.get_feed_state("ex")
+        assert s is not None and s.consecutive_empty_passes == 1
+        await fetch_feed(SITE, meta, client=client)
+        s = meta.get_feed_state("ex")
+        assert s is not None and s.consecutive_empty_passes == 2
+
+
 async def test_fetch_feed_drops_dated_entries_older_than_max_age(
     meta: MetadataStore,
 ) -> None:

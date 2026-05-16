@@ -76,6 +76,51 @@ async def test_fetch_scrape_matches_pattern_in_dom_order(store: MetadataStore) -
     assert state.last_success_at is not None
 
 
+async def test_fetch_scrape_advances_empty_counter_when_pattern_matches_nothing(
+    store: MetadataStore,
+) -> None:
+    """An index page that fetches fine but produces zero pattern matches is
+    the scrape-side equivalent of a feed returning zero `<item>`s. The
+    `"empty"` soft-error badge must apply to scrape sites symmetrically with
+    feed sites — without this wire the column exists but the scrape path
+    silently inherits the 304-equivalent default (counter never moves)."""
+    html = """<html><body>
+      <a href="/about">about</a>
+      <a href="/contact">contact</a>
+    </body></html>"""
+    site = _scrape_site()
+
+    async with _make_client(html) as client:
+        entries = await fetch_scrape(site, store, client=client)
+        assert entries == []
+        s = store.get_feed_state("blog")
+        assert s is not None and s.consecutive_empty_passes == 1
+        await fetch_scrape(site, store, client=client)
+        s = store.get_feed_state("blog")
+        assert s is not None and s.consecutive_empty_passes == 2
+
+
+async def test_fetch_scrape_resets_empty_counter_on_match(
+    store: MetadataStore,
+) -> None:
+    """One successful pattern match zeros the counter — single recovery
+    pulls the site out of `empty` immediately."""
+    empty_html = "<html><body><a href='/about'>about</a></body></html>"
+    matching_html = "<html><body><a href='/blog/first'>first</a></body></html>"
+    site = _scrape_site()
+
+    async with _make_client(empty_html) as client:
+        await fetch_scrape(site, store, client=client)
+        await fetch_scrape(site, store, client=client)
+    s = store.get_feed_state("blog")
+    assert s is not None and s.consecutive_empty_passes == 2
+
+    async with _make_client(matching_html) as client:
+        await fetch_scrape(site, store, client=client)
+    s = store.get_feed_state("blog")
+    assert s is not None and s.consecutive_empty_passes == 0
+
+
 async def test_fetch_scrape_deduplicates(store: MetadataStore) -> None:
     html = """<html><body>
       <a href="/blog/x">x</a>

@@ -159,27 +159,67 @@ async def test_ingest_rerun_is_noop(
     assert len(vec) == 1
 
 
-async def test_ingest_falls_back_when_extraction_fails(
+async def test_ingest_http_error_records_extract_failure(
     stores: tuple[MetadataStore, LanceVectorStore],
 ) -> None:
+    """REQ-411 (Phase 6): a 4xx / 5xx on the article fetch is a fetch
+    failure, not a fallback opportunity. The entry must end up in
+    `failed_entries` with `last_error="extract"`, no article row, and no
+    vector. Previously the pipeline swallowed `httpx.HTTPError` and
+    embedded the feed-side `title + summary`, polluting the embedding space
+    and bypassing the failure-policy backoff entirely.
+    """
     meta, vec = stores
-    feed_xml = _build_rss([("Only Title", "https://example.com/x", "feed summary text")])
+    url = "https://example.com/x"
+    feed_xml = _build_rss([("Only Title", url, "feed summary text")])
 
     def handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if url.endswith("/feed.xml"):
+        url_str = str(request.url)
+        if url_str.endswith("/feed.xml"):
             return httpx.Response(200, content=feed_xml.encode("utf-8"), headers={"ETag": "v1"})
-        return httpx.Response(500)
+        return httpx.Response(403)
 
     site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
 
-    assert report.new_articles == 1
-    pending = meta.list_by_status("pending")
-    assert len(pending) == 1
-    assert pending[0].title == "Only Title"
-    assert pending[0].summary == "feed summary text"
+    assert report.new_articles == 0
+    assert report.failed == 1
+    assert meta.list_by_status("pending") == []
+    assert len(vec) == 0
+    failure = meta.get_failure(url)
+    assert failure is not None
+    assert failure[2] == "extract"
+
+
+async def test_ingest_connect_error_records_extract_failure(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-411 covers connect / read errors, not only status codes. A
+    transport-level `httpx.ConnectError` reaches `_safe_extract`'s broad
+    except — distinct from the `raise_for_status` path that a 4xx / 5xx
+    response takes — and must end up in `failed_entries` with the same
+    `"extract"` tag. Without this case, narrowing `_safe_extract`'s except
+    clause in a future refactor would silently regress the connect-error
+    path."""
+    meta, vec = stores
+    url = "https://example.com/unreachable"
+    feed_xml = _build_rss([("T", url, "feed summary")])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str.endswith("/feed.xml"):
+            return httpx.Response(200, content=feed_xml.encode("utf-8"), headers={"ETag": "v1"})
+        raise httpx.ConnectError("no route to host")
+
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+    assert report.failed == 1
+    failure = meta.get_failure(url)
+    assert failure is not None
+    assert failure[2] == "extract"
 
 
 async def test_ingest_skips_when_no_embeddable_text(
@@ -200,7 +240,13 @@ async def test_ingest_skips_when_no_embeddable_text(
         url = str(request.url)
         if url.endswith("/feed.xml"):
             return httpx.Response(200, content=feed_xml.encode("utf-8"), headers={"ETag": "v1"})
-        return httpx.Response(500)
+        # 200 with no extractable body so trafilatura yields empty, the feed
+        # carries no title/summary fallback, and the entry hits the
+        # `"empty"` failure branch — REQ-411 routes HTTP errors to
+        # `"extract"`, so a 500 here would no longer exercise this code path.
+        return httpx.Response(
+            200, text="<html><body></body></html>", headers={"Content-Type": "text/html"}
+        )
 
     site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -368,14 +414,14 @@ async def test_failure_records_and_subsequent_tick_skips(
     the next tick within backoff returns `_Outcome.SKIPPED` and issues zero
     article fetches.
 
-    Uses the "empty" failure mode (no feed summary + 500 article) because
-    it's the simplest reproducible trigger — the pipeline's REQ-401
-    pre-check is failure-kind-agnostic, so any FAILED-return site exercises
-    the same skip path.
+    Uses the "extract" failure mode (article fetch returns 500) — REQ-411
+    routes HTTP errors through `record_failure(canon, "extract")`, which is
+    the simplest reproducible trigger. The pipeline's REQ-401 pre-check is
+    failure-kind-agnostic, so any FAILED-return site exercises the same
+    skip path.
     """
     meta, vec = stores
     url = "https://example.com/broken"
-    # No summary in <description> so `_fallback` yields "".
     feed_xml = (
         '<?xml version="1.0"?><rss version="2.0"><channel>'
         "<title>F</title><link>https://example.com/</link><description>x</description>"
@@ -403,7 +449,7 @@ async def test_failure_records_and_subsequent_tick_skips(
     assert got is not None
     _, count, kind = got
     assert count == 1
-    assert kind == "empty"
+    assert kind == "extract"
 
     # Second tick: still within backoff, so SKIPPED and no article fetch.
     fetch_count["article"] = 0
@@ -546,18 +592,21 @@ async def test_each_failure_site_records_expected_kind(
     vector_used: Any = vector_real
     try:
         if kind == "extract":
-            # `_safe_extract` returns None only on an unexpected exception
-            # (HTTPError is swallowed and falls back to feed metadata).
-            # Monkeypatch `fetch_and_extract` to raise non-HTTP so we exercise
-            # the FAILED-return path that tags `"extract"`.
-            from loose_feeds.ingest import pipeline as pipeline_mod
+            # REQ-411: `httpx.HTTPError` propagates from `fetch_and_extract`,
+            # so a 500 on the article page now naturally drives the
+            # `"extract"` FAILED-return path. No monkeypatch needed.
+            def extract_handler(req: httpx.Request) -> httpx.Response:
+                u = str(req.url)
+                if u.endswith("/feed.xml"):
+                    return httpx.Response(200, content=feed_xml_with_summary.encode("utf-8"))
+                return httpx.Response(500)
 
-            async def boom_extract(*_a: object, **_kw: object) -> str:
-                raise RuntimeError("unexpected extract failure")
-
-            monkeypatch.setattr(pipeline_mod, "fetch_and_extract", boom_extract)
+            transport = httpx.MockTransport(extract_handler)
         elif kind == "empty":
-            # No fallback summary in feed AND extract yields nothing.
+            # Article page returns 200 with no extractable body AND the feed
+            # carries no title/summary fallback, so `_fallback` yields "" and
+            # the empty-text branch tags `"empty"`. A 500 here would now
+            # raise HTTPError (REQ-411) and tag `"extract"` instead.
             feed_xml_empty = (
                 '<?xml version="1.0"?><rss version="2.0"><channel>'
                 "<title>F</title><link>https://example.com/</link><description>x</description>"
@@ -569,7 +618,11 @@ async def test_each_failure_site_records_expected_kind(
                 u = str(req.url)
                 if u.endswith("/feed.xml"):
                     return httpx.Response(200, content=feed_xml_empty.encode("utf-8"))
-                return httpx.Response(500)
+                return httpx.Response(
+                    200,
+                    text="<html><body></body></html>",
+                    headers={"Content-Type": "text/html"},
+                )
 
             transport = httpx.MockTransport(empty_handler)
         elif kind == "embed":

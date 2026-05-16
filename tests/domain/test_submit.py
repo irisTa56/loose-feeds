@@ -88,8 +88,10 @@ async def test_submit_url_duplicate_is_noop(ok_components: Components) -> None:
 
 async def test_submit_url_raises_when_fetch_fails(tmp_path: Path) -> None:
     """Connect failure must surface as `fetch failed`, not `no extractable
-    content` — the submit flow opts into HTTPError propagation precisely so
-    users get an honest reason for a 502.
+    content`. `fetch_and_extract` propagates `httpx.HTTPError`
+    unconditionally (REQ-411), and `submit_url` wraps it into a
+    `SubmitError` with a precise reason so the 502 response names the real
+    failure rather than the misleading empty-content one.
     """
     c = _build_components(tmp_path, _fail_transport())
     try:

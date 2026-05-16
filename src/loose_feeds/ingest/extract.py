@@ -6,32 +6,27 @@ import trafilatura
 logger = logging.getLogger(__name__)
 
 
-async def fetch_and_extract(
-    url: str,
-    *,
-    client: httpx.AsyncClient,
-    fallback_title: str | None = None,
-    fallback_summary: str | None = None,
-    propagate_http_error: bool = False,
-) -> str:
+async def fetch_and_extract(url: str, *, client: httpx.AsyncClient) -> str:
     """Fetch a URL and return main-content text extracted via trafilatura.
 
-    On HTTP failure the default behavior (used by the ingest pipeline) is to
-    swallow the error and fall back to the feed `title + summary` so
-    downstream embedding still receives non-empty text. Callers without a
-    feed-side fallback (notably `submit_url`) pass `propagate_http_error=True`
-    so they can surface a precise `fetch failed` reason instead of the
-    misleading `no extractable content`.
+    Failure semantics (REQ-411 / REQ-412):
+
+    - `httpx.HTTPError` (connect / read / 4xx / 5xx via `raise_for_status`)
+      propagates to the caller. A failed fetch is a fetch failure.
+    - When trafilatura returns no body from successfully-fetched HTML, this
+      function returns `""`. The caller treats empty text as an `"empty"`
+      failure rather than substituting a feed-side `title + summary`
+      snippet — embedding a snippet that did not come from the article body
+      pollutes centroid / similarity computations and bypasses the
+      `failed_entries` backoff that would otherwise classify the URL.
+    - A `trafilatura.extract` exception (the library raises several
+      subclasses on edge-case HTML) is treated as "no body extracted" and
+      collapses into the same empty-string return — a library crash on
+      valid HTML is a library issue, not an article-content signal.
     """
-    try:
-        resp = await client.get(url, follow_redirects=True)
-        resp.raise_for_status()
-        html = resp.text
-    except httpx.HTTPError as exc:
-        if propagate_http_error:
-            raise
-        logger.warning("content fetch failed for %s: %s", url, exc)
-        return _fallback(fallback_title, fallback_summary)
+    resp = await client.get(url, follow_redirects=True)
+    resp.raise_for_status()
+    html = resp.text
 
     try:
         text = trafilatura.extract(html) or ""
@@ -40,10 +35,5 @@ async def fetch_and_extract(
         text = ""
 
     if not text.strip():
-        return _fallback(fallback_title, fallback_summary)
+        return ""
     return text
-
-
-def _fallback(title: str | None, summary: str | None) -> str:
-    parts = [p for p in (title, summary) if p]
-    return "\n\n".join(parts)

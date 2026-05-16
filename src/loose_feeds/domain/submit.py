@@ -64,9 +64,7 @@ async def submit_url(
         return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
 
     try:
-        text = await fetch_and_extract(
-            url, client=components.http_client, propagate_http_error=True
-        )
+        text = await fetch_and_extract(url, client=components.http_client)
     except httpx.HTTPError as exc:
         raise SubmitError(f"fetch failed for {url}") from exc
     if not text.strip():

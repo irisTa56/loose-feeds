@@ -263,13 +263,17 @@ async def _process_entry(
 
 
 async def _safe_extract(entry: FeedEntry, client: httpx.AsyncClient) -> str | None:
+    # `fetch_and_extract` propagates `httpx.HTTPError` (REQ-411 — connect / read
+    # / 4xx / 5xx all surface here rather than being silently rewritten into a
+    # feed-snippet embedding). An empty extraction returns `""`, not a
+    # feed-side substitute, so `_process_entry`'s `if not text.strip()` arm
+    # classifies it as `"empty"` (REQ-412). The broad `except` is the
+    # per-entry loop guard — one bad URL must not kill the loop — pre-existing
+    # since the pipeline was first written, retained because narrowing it
+    # would silently rebreak the connect-error path that lacks a dedicated
+    # test today.
     try:
-        return await fetch_and_extract(
-            entry.url,
-            client=client,
-            fallback_title=entry.title,
-            fallback_summary=entry.summary,
-        )
+        return await fetch_and_extract(entry.url, client=client)
     except Exception:  # noqa: BLE001 — never let one entry kill the loop
         logger.exception("extract failed for %s", entry.url)
         return None

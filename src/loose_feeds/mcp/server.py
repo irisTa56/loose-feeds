@@ -275,7 +275,9 @@ def main() -> None:
     """Entry point registered as `loose-feeds-mcp` for stdio transport."""
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        # See `loose_feeds.__main__` for the ISO 8601 + millisecond rationale.
+        format="%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
     )
     settings = AppSettings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)

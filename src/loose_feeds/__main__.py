@@ -18,7 +18,11 @@ from loose_feeds.config.settings import AppSettings
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        # ISO 8601 local time with millisecond precision. `datefmt` strips the
+        # default `,uuu` millisecond suffix that `%(asctime)s` adds, so the
+        # `.%(msecs)03d` in `format` puts it back with a `.` separator.
+        format="%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
     )
     settings = AppSettings()
     app = create_app(settings=settings)

@@ -14,6 +14,7 @@ from loose_feeds.mcp.server import build_mcp_server, list_pending_articles_impl
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
+from tests._vector_fixtures import aid_hex, axis_unit_vector
 from tests.conftest import FakeEmbedder
 
 HTML_BODY = (
@@ -87,7 +88,16 @@ async def test_list_pending_articles_returns_envelope(
     payload = result.structured_content
     assert payload is not None
     assert len(payload["items"]) == 1
-    assert payload["items"][0]["status"] == "pending"
+    item = payload["items"][0]
+    assert item["status"] == "pending"
+    # REQ-810 uniformity: the `none` strategy must still emit the prefilter
+    # metadata fields with default values so the response shape is uniform
+    # across strategies.
+    assert item["cluster_id"] is None
+    assert item["centroid_distance"] is None
+    assert item["nearest_interested_distance"] is None
+    assert item["matched_anchors"] == []
+    assert item["is_exploration"] is False
     assert payload["current_recommended_count"] == 1
     assert payload["strategy_applied"] == "none"
 
@@ -134,32 +144,22 @@ def test_list_pending_articles_vector_topk_centroid_path(
 
     dim = FakeEmbedder.dim
 
-    def _aid(n: int) -> str:
-        return f"{n:032x}"
-
-    def _unit(axis: int, perturb: float = 0.0) -> list[float]:
-        rng = np.random.default_rng(axis * 1000 + int(perturb * 100))
-        v = np.zeros(dim, dtype=np.float32)
-        v[axis] = 1.0
-        if perturb:
-            v = v + rng.standard_normal(dim).astype(np.float32) * perturb
-        v = v / np.linalg.norm(v)
-        return v.tolist()
-
     for i in range(HISTORY_THRESHOLD):
-        aid = _aid(i)
+        aid = aid_hex(i)
         components.meta.insert_article(
             id=aid, canonical_url=f"https://t/{aid}", status="interested"
         )
-        components.vector.upsert(aid, _unit(0, perturb=0.01 + i * 0.001), 1, content=None)
+        components.vector.upsert(
+            aid, axis_unit_vector(i, axis=0, dim=dim, perturb=0.01 + i * 0.001), 1, content=None
+        )
 
     # One pending article on axis=7, where an anchor sits. The 20 interested
     # rows on axis=0 dominate the centroid over-fetch (limit * 4 = 8), so the
     # post-filter centroid set is empty — the only way `forced` reaches the
     # result is via the anchor floor. This makes anchor-firing observable.
-    forced = _aid(201)
+    forced = aid_hex(201)
     components.meta.insert_article(id=forced, canonical_url=f"https://t/{forced}", status="pending")
-    anchor_vec = _unit(7)
+    anchor_vec = axis_unit_vector(7, axis=7, dim=dim)
     components.vector.upsert(forced, anchor_vec, 1, content=None)
 
     components.meta.add_anchor(
@@ -177,6 +177,59 @@ def test_list_pending_articles_vector_topk_centroid_path(
     # status post-filter drops. If anchor floor regressed (skipped, or used
     # the wrong threshold sign), this assertion would fail.
     assert ids == [forced]
+    # Per-item triage metadata (REQ-810): the anchor-forced item must carry
+    # its matched anchor text, and the field types must be the right shape.
+    item = result["items"][0]
+    assert item["matched_anchors"] == ["topic-7"]
+    assert item["cluster_id"] is None  # forced items have no cluster_id
+    assert item["centroid_distance"] is None
+    assert item["nearest_interested_distance"] is not None  # interested non-empty
+    assert item["is_exploration"] is False
+
+
+def test_list_pending_articles_vector_topk_clusters_strategy(
+    components: Components,
+) -> None:
+    """Above MULTIMODAL_HISTORY_THRESHOLD → strategy_applied='vector_topk_clusters'."""
+    from loose_feeds.domain.prefilter import MULTIMODAL_HISTORY_THRESHOLD
+
+    dim = FakeEmbedder.dim
+
+    # Seed MULTIMODAL_HISTORY_THRESHOLD interested rows split across two
+    # axes so the clusters path is meaningful.
+    half = MULTIMODAL_HISTORY_THRESHOLD // 2
+    for i in range(half):
+        aid = aid_hex(i)
+        components.meta.insert_article(
+            id=aid, canonical_url=f"https://t/{aid}", status="interested"
+        )
+        components.vector.upsert(
+            aid, axis_unit_vector(i, axis=0, dim=dim, perturb=0.02), 1, content=None
+        )
+    for i in range(MULTIMODAL_HISTORY_THRESHOLD - half):
+        aid = aid_hex(1000 + i)
+        components.meta.insert_article(
+            id=aid, canonical_url=f"https://t/{aid}", status="interested"
+        )
+        components.vector.upsert(
+            aid, axis_unit_vector(1000 + i, axis=7, dim=dim, perturb=0.02), 1, content=None
+        )
+    # One pending so the result has something to dispatch on.
+    pending_id = aid_hex(9000)
+    components.meta.insert_article(
+        id=pending_id, canonical_url=f"https://t/{pending_id}", status="pending"
+    )
+    components.vector.upsert(pending_id, axis_unit_vector(9000, axis=0, dim=dim), 1, content=None)
+
+    result = list_pending_articles_impl(components, limit=5, prefilter_strategy="vector_topk")
+    assert result["strategy_applied"] == "vector_topk_clusters"
+    # Every returned item carries the five metadata fields.
+    for it in result["items"]:
+        assert "cluster_id" in it
+        assert "centroid_distance" in it
+        assert "nearest_interested_distance" in it
+        assert "matched_anchors" in it
+        assert "is_exploration" in it
 
 
 async def test_mark_recommended_transitions_state(

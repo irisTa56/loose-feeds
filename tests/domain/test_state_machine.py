@@ -156,6 +156,42 @@ def test_recommended_to_interested_invalidates_centroid(components: Components) 
         pre_mod._compute_centroid_payload = real  # type: ignore[attr-defined]
 
 
+def test_centroid_payload_reflects_post_invalidation_interested(
+    components: Components,
+) -> None:
+    """TASK-824: the post-invalidation payload reflects the newly-added
+    interested vector.
+
+    Companion to `test_recommended_to_interested_invalidates_centroid`. That
+    test proves the cache miss happens; this one proves the cache miss
+    re-reads the underlying interested set rather than e.g. memoizing on
+    `interested` row count alone. A regression that recomputed an
+    `interested_vectors` field from a stale source (cache slot, snapshot)
+    would pass the call-count check but fail this structural assertion.
+    """
+    import numpy as np
+
+    aid = "f" * 32
+    components.meta.insert_article(id=aid, canonical_url="https://t/f", status="recommended")
+    # Upsert a vector for the article so post-invalidation recompute can see it.
+    vec = np.zeros(FakeEmbedder.dim, dtype=np.float32)
+    vec[0] = 1.0
+    components.vector.upsert(aid, vec.tolist(), fetched_at=1, content=None)
+
+    before = components.get_centroid()
+    assert before.mode == "fallback_history"
+    assert before.interested_vectors == []
+
+    transition(components, aid, "interested", "user")
+
+    after = components.get_centroid()
+    # Still fallback (only 1 interested row, well below HISTORY_THRESHOLD)
+    # but `interested_vectors` is now populated — that's the REQ-808
+    # cold-start data path.
+    assert after.mode == "fallback_history"
+    assert len(after.interested_vectors) == 1
+
+
 def test_non_interested_transitions_do_not_invalidate_centroid(
     components: Components,
 ) -> None:

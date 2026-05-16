@@ -144,7 +144,7 @@ class LanceVectorStore:
         # means absent from LanceDB. A NULL vector would surface as a
         # TypeError on the list comprehension, which is the right failure
         # mode: silent drop would hide cross-store drift from callers
-        # (`_compute_centroid`'s `HISTORY_THRESHOLD` check, the orphan scan).
+        # (`_compute_centroid_payload`'s `HISTORY_THRESHOLD` check, the orphan scan).
         return {r["id"]: [float(x) for x in r["vector"]] for r in rows}
 
     def list_ids_with_content(self, ids: Iterable[str]) -> set[str]:

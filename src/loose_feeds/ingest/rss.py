@@ -1,4 +1,3 @@
-import calendar
 import logging
 import time
 from dataclasses import dataclass
@@ -7,7 +6,11 @@ import feedparser
 import httpx
 
 from loose_feeds.config.sites import SiteConfig
-from loose_feeds.domain.url import resolve_link
+from loose_feeds.domain.feed_entries import (
+    entry_published_at,
+    filter_by_age,
+    prepare_feed_entries,
+)
 from loose_feeds.store.sqlite import FeedState, MetadataStore
 
 logger = logging.getLogger(__name__)
@@ -15,34 +18,18 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class FeedEntry:
+    """Ingest-side shape: a `PreparedEntry` plus the owning `site_id`.
+
+    Stays in `ingest/` because only ingest knows about `SiteConfig.id`;
+    the discover preview operates on `PreparedEntry` (in
+    `domain/feed_entries`) directly and never materializes a `FeedEntry`.
+    """
+
     site_id: str
     url: str
     title: str | None
     summary: str | None
     published_at: int | None
-
-
-def entry_published_at(entry: object) -> int | None:
-    """Extract a UTC unix timestamp from a feedparser entry, or None.
-
-    Shared with `domain/discover.py` so the registration preview and the
-    ingest pipeline agree on what counts as "dated" and on the resulting
-    chronological order. If you teach this to recognize a new date field,
-    both the dated-count surfaced at registration and the per-pass order
-    update together — the whole point of having a single helper.
-
-    feedparser returns `*_parsed` as UTC `time.struct_time`. `time.mktime()`
-    would interpret them as local time and shift by the host TZ offset, so
-    use `calendar.timegm` to keep the UTC contract.
-    """
-    for key in ("published_parsed", "updated_parsed"):
-        v = getattr(entry, key, None)
-        if v:
-            try:
-                return int(calendar.timegm(v))
-            except (TypeError, ValueError, OverflowError):
-                continue
-    return None
 
 
 def _conditional_headers(state: FeedState | None) -> dict[str, str]:
@@ -52,61 +39,6 @@ def _conditional_headers(state: FeedState | None) -> dict[str, str]:
     if state and state.last_modified:
         headers["If-Modified-Since"] = state.last_modified
     return headers
-
-
-def _parsed_to_entries(
-    parsed: object,
-    site_id: str,
-    base_url: str,
-    *,
-    age_cutoff_ts: int | None = None,
-) -> list[FeedEntry]:
-    out: list[FeedEntry] = []
-    for entry in getattr(parsed, "entries", []):
-        # Feeds occasionally emit relative `<link>` values (no `xml:base`,
-        # no `<link rel="self">`). feedparser returns those as-is, which
-        # then explodes downstream in `httpx.get` with `ValueError: unknown
-        # url type`. `resolve_link` normalizes against the feed's final URL
-        # (post-redirect — `str(resp.url)`) so the entry always carries an
-        # absolute URL keyed off the actually-serving host.
-        # No same-host guard: cross-host links are legitimate for syndication
-        # aggregators; downstream dedupe via `canonicalize` (REQ-002) handles
-        # the resulting duplication across sites.
-        absolute = resolve_link(base_url, getattr(entry, "link", None))
-        if absolute is None:
-            continue
-        published_at = entry_published_at(entry)
-        # `age_cutoff_ts` filters only entries that carry a parseable date;
-        # undated entries pass through so feeds that legitimately omit dates
-        # are not silently filtered (settings docstring in `config/settings.py`
-        # spells out the rationale). The motivating case is Hugo-generated
-        # docs feeds emitting `pubDate: Mon, 01 Jan 0001 ...` for every page;
-        # the timestamp parses far below any reasonable cutoff and is dropped
-        # by the generic `published_at < age_cutoff_ts` check below — nothing
-        # in this branch depends on the value being negative.
-        if age_cutoff_ts is not None and published_at is not None and published_at < age_cutoff_ts:
-            continue
-        out.append(
-            FeedEntry(
-                site_id=site_id,
-                url=absolute,
-                title=getattr(entry, "title", None) or None,
-                summary=getattr(entry, "summary", None) or None,
-                published_at=published_at,
-            )
-        )
-    # Stable sort by published_at DESC so `per_pass_limit` consumes newest
-    # entries first when the source order is something other than reverse
-    # chronological (e.g. akash.network/blog.xml is sorted by title). Entries
-    # without a parseable date keep their source order at the tail — the
-    # discover-side `dated_entry_count` surfaces this to the operator at
-    # registration time so the fallback is visible. Two passes (rather than
-    # one tuple key with an `or 0` fallback) so an entry with `published_at
-    # == 0` (epoch) is not silently sort-keyed alongside undated entries.
-    dated = [e for e in out if e.published_at is not None]
-    undated = [e for e in out if e.published_at is None]
-    dated.sort(key=lambda e: e.published_at if e.published_at is not None else 0, reverse=True)
-    return dated + undated
 
 
 async def fetch_feed(
@@ -164,30 +96,28 @@ async def fetch_feed(
         store.record_fetch_failure(site.id, now)
         return []
 
-    # `last_entry_published_at` records what the feed *declared* — used by the
-    # site-health detail page as informational metadata. Compute it from the
-    # unfiltered parse so the filter does not erase the diagnostic signal
-    # (a Hugo year-0001 feed shows year-0001 here, which tells the operator
-    # exactly why `max_article_age_days` is doing work; a feed whose newest
-    # entry is older than the window shows that age, so the operator can see
-    # the feed has gone quiet rather than seeing a blank field).
+    # Resolve URLs + order once. The age-filter, ingest output, and the
+    # `entries_observed` empty-pass signal all consume slices of this one
+    # list, and the discover preview goes through the same pipeline (see
+    # `prepare_feed_entries`).
+    prepared_all = prepare_feed_entries(parsed, str(resp.url))
+
+    # `last_entry_published_at` deliberately re-scans `raw_entries` rather
+    # than reusing `prepared_all`: the field's contract is "newest pubDate
+    # the feed declared", which must include entries whose URLs are
+    # unresolvable (e.g. fragment-only links) — those still legitimately
+    # carry a declared date, and the site-health detail page surfaces this
+    # as informational metadata independent of whether ingest could
+    # consume the entry.
     last_entry_published_at = max(
         (ts for ts in (entry_published_at(e) for e in raw_entries) if ts is not None),
         default=None,
     )
 
     age_cutoff_ts = now - max_article_age_days * 86400 if max_article_age_days is not None else None
+    prepared = filter_by_age(prepared_all, age_cutoff_ts)
     if age_cutoff_ts is not None:
-        # Count exact age-filter drops separately from `_parsed_to_entries`'s
-        # other rejections (relative-link / non-http schemes via `resolve_link`)
-        # so the log line reflects only what `max_article_age_days` did. The
-        # per-entry re-eval is O(entries) and not load-bearing — feed sizes
-        # are small.
-        age_dropped = sum(
-            1
-            for e in raw_entries
-            if (ts := entry_published_at(e)) is not None and ts < age_cutoff_ts
-        )
+        age_dropped = len(prepared_all) - len(prepared)
         if age_dropped > 0:
             logger.info(
                 "max_article_age_days=%d dropped %d entries from feed %s",
@@ -195,29 +125,32 @@ async def fetch_feed(
                 age_dropped,
                 site.id,
             )
-    entries = _parsed_to_entries(parsed, site.id, str(resp.url), age_cutoff_ts=age_cutoff_ts)
-    # `entries_observed` semantics: the boundary is "did the feed deliver any
-    # entry whose URL we can actually use" — i.e., post-`resolve_link`,
+
+    # `entries_observed` semantics: the boundary is "did the feed deliver
+    # any entry whose URL we can actually use" — i.e., post-`resolve_link`,
     # PRE-age-filter. Two asymmetries this draws:
     #
-    #   - Age-filter drops are NOT counted as empty. A feed of year-0001 docs
-    #     is not in a soft-error state; `max_article_age_days` is an
+    #   - Age-filter drops are NOT counted as empty. A feed of year-0001
+    #     docs is not in a soft-error state; `max_article_age_days` is an
     #     operator-intended filter.
     #   - `resolve_link` drops ARE counted as empty. A feed emitting only
-    #     fragment-only / `javascript:` / non-http hrefs is malformed at the
-    #     source, and that is exactly what this badge is for.
-    #
-    # Counted inline to avoid threading a second return value through
-    # `_parsed_to_entries`; feed sizes are small so the O(N) re-eval is free.
-    resolvable_count = sum(
-        1 for e in raw_entries if resolve_link(str(resp.url), getattr(e, "link", None)) is not None
-    )
+    #     fragment-only / `javascript:` / non-http hrefs is malformed at
+    #     the source, and that is exactly what this badge is for.
     store.record_fetch_success(
         site.id,
         now,
         etag=resp.headers.get("ETag"),
         last_modified=resp.headers.get("Last-Modified"),
         last_entry_published_at=last_entry_published_at,
-        entries_observed=bool(resolvable_count),
+        entries_observed=bool(prepared_all),
     )
-    return entries
+    return [
+        FeedEntry(
+            site_id=site.id,
+            url=p.url,
+            title=p.title,
+            summary=p.summary,
+            published_at=p.published_at,
+        )
+        for p in prepared
+    ]

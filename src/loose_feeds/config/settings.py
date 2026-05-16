@@ -11,7 +11,23 @@ def _default_data_dir() -> Path:
 class AppSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="LOOSE_FEEDS_",
-        env_file=None,
+        # `.env` is read RELATIVE TO THE PROCESS CWD at startup, not relative
+        # to this file or the package. Implications:
+        #   - `uv run loose-feeds` (or any invocation from the repo root):
+        #     CWD == repo → `.env` is read.
+        #   - `loose-feeds-mcp` launched by an MCP client (Claude Desktop,
+        #     etc.) without an explicit `cwd` setting: CWD is wherever the
+        #     client put it (often `/` or `$HOME`) → `.env` is silently
+        #     ignored. Either configure the MCP client to chdir into the
+        #     repo, or set the necessary `LOOSE_FEEDS_*` env vars in the
+        #     client's process environment.
+        #   - systemd / launchd units: CWD defaults to `/`. Set env vars in
+        #     the unit definition rather than relying on `.env`.
+        # The file is gitignored; `.env.example` at the repo root documents
+        # the available keys. Process-environment values take precedence
+        # over `.env` (pydantic-settings default), so a single knob can be
+        # overridden via shell without rewriting the file.
+        env_file=".env",
         extra="ignore",
     )
 

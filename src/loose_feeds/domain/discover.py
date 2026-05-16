@@ -24,8 +24,8 @@ import httpx
 from selectolax.parser import HTMLParser
 
 from loose_feeds.domain.components import Components
+from loose_feeds.domain.feed_entries import filter_by_age, prepare_feed_entries
 from loose_feeds.domain.url import resolve_link
-from loose_feeds.ingest.rss import entry_published_at
 
 logger = logging.getLogger(__name__)
 
@@ -112,8 +112,9 @@ class DiscoveryCandidate:
     article_url_pattern: str = ""
     # How many of `entry_count` entries carried a parseable publication
     # date. The ingest pipeline sorts dated entries first (see
-    # `ingest/rss.py::_parsed_to_entries`), so a value < `entry_count` means
-    # `per_pass_limit` will degrade to source order for the undated tail.
+    # `domain/feed_entries.py::prepare_feed_entries`), so a value <
+    # `entry_count` means `per_pass_limit` will degrade to source order
+    # for the undated tail.
     # Always 0 for scrape candidates (URL-pattern enumeration cannot derive
     # a publication date).
     dated_entry_count: int = 0
@@ -341,19 +342,20 @@ async def _validate_candidate(
 
     `feed_url` is the response's final URL after redirects. `sample_urls`
     is up to 5 representative entry URLs in the order the ingest pipeline
-    will process them — i.e. `published_at` DESC with undated entries kept
-    in source order at the tail, matching `ingest/rss.py::_parsed_to_entries`.
-    This keeps "what the operator previews at registration" aligned with
-    "what `per_pass_limit` will actually consume first" (REQ-303).
-    `dated_entry_count` is how many of the parsed entries had a parseable
-    `published_parsed` / `updated_parsed`; surfaced at registration time so
-    the operator sees whether ingest can sort by date or will fall back to
-    source order.
+    will process them — `published_at` DESC with undated entries kept in
+    source order at the tail. That order, the URL resolution rules, and
+    the age filter all come from `ingest/rss.py::prepare_feed_entries` +
+    `filter_by_age`, the same functions `fetch_feed` uses, so the preview
+    cannot drift from what ingest will actually consume (REQ-303).
+    `dated_entry_count` is how many of the (post-filter) entries had a
+    parseable `published_parsed` / `updated_parsed`; surfaced at
+    registration time so the operator sees whether ingest can sort by
+    date or will fall back to source order.
 
-    `age_cutoff_ts` mirrors `ingest/rss.py::_parsed_to_entries`: dated entries
-    older than the cutoff are excluded from `sample_urls`, `entry_count`, and
-    `dated_entry_count` so the preview reflects what ingest will actually
-    consume. Undated entries pass through. `None` disables the filter.
+    `age_cutoff_ts`: dated entries older than the cutoff are excluded from
+    `sample_urls`, `entry_count`, and `dated_entry_count` so the preview
+    reflects what ingest will actually consume. Undated entries pass
+    through. `None` disables the filter.
     """
     try:
         resp = await _safe_fetch(url, http_client)
@@ -371,48 +373,21 @@ async def _validate_candidate(
     if feed_obj is not None:
         title = (getattr(feed_obj, "title", None) or "").strip()
 
-    # Apply the same age filter the ingest pipeline applies (see
-    # `ingest/rss.py::_parsed_to_entries`) so the preview reflects what
-    # `run_ingest` will actually consume. Filter before ordering so the
-    # counts and the sample list agree.
-    timestamps = [entry_published_at(e) for e in raw_entries]
-    if age_cutoff_ts is not None:
-        entries = [
-            e
-            for e, ts in zip(raw_entries, timestamps, strict=True)
-            if ts is None or ts >= age_cutoff_ts
-        ]
-        timestamps = [ts for ts in timestamps if ts is None or ts >= age_cutoff_ts]
-    else:
-        entries = raw_entries
-    if len(entries) < 1:
+    # Same pipeline as `fetch_feed`: resolve URLs + order, then apply the
+    # age filter. `prepared` is post-filter; the discover-preview counts
+    # below all derive from it so they match exactly what ingest will
+    # produce.
+    prepared = filter_by_age(prepare_feed_entries(parsed, str(resp.url)), age_cutoff_ts)
+    if not prepared:
         return None
-
-    # Mirror the ingest pipeline's order so the preview matches what
-    # `per_pass_limit` will consume first: dated entries DESC, undated tail
-    # in source order. The shared `entry_published_at` keeps the two sides
-    # from drifting on what counts as "dated".
-    dated_pairs = [(ts, e) for ts, e in zip(timestamps, entries, strict=True) if ts is not None]
-    undated = [e for ts, e in zip(timestamps, entries, strict=True) if ts is None]
-    dated_pairs.sort(key=lambda pair: pair[0], reverse=True)
-    ordered = [e for _, e in dated_pairs] + undated
-    samples: list[str] = []
-    base = str(resp.url)
-    for entry in ordered[:5]:
-        # Mirror `ingest/rss.py::_parsed_to_entries`: resolve relative entry
-        # links against the feed URL (post-redirect) so previews are clickable
-        # and so the preview matches exactly what ingest would record. Same
-        # cross-host policy: no host guard.
-        absolute = resolve_link(base, getattr(entry, "link", None))
-        if absolute is not None:
-            samples.append(absolute)
+    dated_entry_count = sum(1 for p in prepared if p.published_at is not None)
     return _ValidatedFeed(
         feed_url=resp.url,
         feed_type=feed_type,
         title=title,
-        entry_count=len(entries),
-        sample_urls=tuple(samples),
-        dated_entry_count=len(dated_pairs),
+        entry_count=len(prepared),
+        sample_urls=tuple(p.url for p in prepared[:5]),
+        dated_entry_count=dated_entry_count,
     )
 
 

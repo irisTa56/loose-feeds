@@ -250,6 +250,97 @@ per_pass_limit = 1
     assert sum("per_pass_limit must be >= 1" in r.message for r in caplog.records) == 2
 
 
+def test_load_sites_max_index_entries_round_trips(tmp_path: Path) -> None:
+    """REQ-310: scrape rows can declare `max_index_entries`. Default (missing
+    key) is 20 — mirrors `per_pass_limit` so a fresh scrape site is bounded
+    out of the box. Feed rows always load as `None` regardless of what the
+    TOML says (`fetch_scrape` is the sole reader; persisting an inert value
+    would be a stored UI lie)."""
+    p = tmp_path / "cap.toml"
+    p.write_text(
+        """
+[[site]]
+id = "scrapey"
+name = "Scrapey"
+index_url = "https://s.test/blog"
+article_url_pattern = "^/blog/[^/]+$"
+max_index_entries = 25
+
+[[site]]
+id = "uncapped"
+name = "Uncapped"
+index_url = "https://u.test/blog"
+article_url_pattern = "^/blog/[^/]+$"
+
+[[site]]
+id = "feedy"
+name = "Feedy"
+feed_url = "https://f.test/feed"
+""",
+        encoding="utf-8",
+    )
+    by_id = {s.id: s for s in load_sites(p)}
+    assert by_id["scrapey"].max_index_entries == 25
+    assert by_id["uncapped"].max_index_entries == 20
+    assert by_id["feedy"].max_index_entries is None
+
+
+def test_load_sites_drops_max_index_entries_on_feed_row(tmp_path: Path) -> None:
+    """REQ-310: an operator hand-editing `sites.toml` to add
+    `max_index_entries` on a feed row would otherwise see the value
+    persist visibly while doing nothing (`fetch_scrape` is the sole
+    reader). The loader silently drops it on feed shape, matching the
+    treatment of any other key the field-set ignores. Pins the loader-
+    side half of the scrape-only boundary so a refactor of `load_sites`
+    cannot regress to surfacing the value on feed rows."""
+    p = tmp_path / "stray_cap.toml"
+    p.write_text(
+        """
+[[site]]
+id = "feedy"
+name = "Feedy"
+feed_url = "https://f.test/feed"
+max_index_entries = 7
+""",
+        encoding="utf-8",
+    )
+    sites = load_sites(p)
+    assert sites[0].max_index_entries is None
+
+
+def test_load_sites_rejects_non_positive_max_index_entries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Mirrors the per_pass_limit guard: hand-edited `0` / negative values
+    are rejected at the loader boundary so the cap cannot silently mean
+    'one entry per pass'."""
+    import logging
+
+    p = tmp_path / "bad_cap.toml"
+    p.write_text(
+        """
+[[site]]
+id = "zero"
+name = "Zero"
+index_url = "https://z.test/blog"
+article_url_pattern = "^/blog/[^/]+$"
+max_index_entries = 0
+
+[[site]]
+id = "ok"
+name = "OK"
+index_url = "https://o.test/blog"
+article_url_pattern = "^/blog/[^/]+$"
+max_index_entries = 10
+""",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="loose_feeds.config.sites"):
+        sites = load_sites(p)
+    assert [s.id for s in sites] == ["ok"]
+    assert any("max_index_entries must be >= 1" in r.message for r in caplog.records)
+
+
 def test_load_sites_extra_fields_ignored(tmp_path: Path) -> None:
     p = tmp_path / "extra.toml"
     p.write_text(

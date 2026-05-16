@@ -32,6 +32,7 @@ from loose_feeds.domain.sites import (
     SiteEntryInput,
     SiteNotFoundError,
     SitePatchInput,
+    SitePatchShapeError,
     add_site,
     delete_site,
     list_sites,
@@ -451,19 +452,25 @@ def ui_sites_edit_submit(
     name: Annotated[str, Form()],
     half_life_days: Annotated[str, Form()],
     per_pass_limit: Annotated[str, Form()] = "",
+    max_index_entries: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
     # Build the patch from only the fields the operator actually filled in.
     # Empty `per_pass_limit` (rendered when the on-disk value is `None`)
     # round-trips as "no change" rather than silently rewriting to an int.
     # `SitePatchInput`'s `update_site` loop drops `None` values, so passing
     # `None` for an unedited field is the supported "skip" signal.
+    # `max_index_entries` follows the same omit-on-blank convention; feed
+    # sites don't render the input at all (REQ-310), so the form simply
+    # omits the field and the default "" → None → skip applies.
     half_life = _coerce_optional_int(half_life_days, "half_life_days")
     per_pass = _coerce_optional_int(per_pass_limit, "per_pass_limit")
+    max_index = _coerce_optional_int(max_index_entries, "max_index_entries")
     try:
         patch = SitePatchInput(
             name=name,
             half_life_days=half_life,
             per_pass_limit=per_pass,
+            max_index_entries=max_index,
         )
     except ValidationError as exc:
         # Re-render the edit form itself with an inline error so the
@@ -489,13 +496,18 @@ def ui_sites_edit_submit(
                     "name": name,
                     "half_life_days": half_life_days,
                     "per_pass_limit": per_pass_limit,
+                    "max_index_entries": max_index_entries,
                 },
             },
             status_code=422,
         )
     try:
         site = update_site(site_id, patch, state.components)
-    except SiteNotFoundError as exc:
+    except (SiteNotFoundError, SitePatchShapeError) as exc:
+        # REQ-310: HTMX gates the `max_index_entries` input to scrape rows
+        # via `_site_edit_row.html`, so this only fires for crafted
+        # requests. Routed through `map_site_error` (PAT-002) to keep the
+        # HTTP-status mapping single-sourced with the JSON API.
         raise map_site_error(exc) from exc
     health = compute_health(state.components.meta.get_feed_state(site.id), int(time.time()))
     return templates.TemplateResponse(

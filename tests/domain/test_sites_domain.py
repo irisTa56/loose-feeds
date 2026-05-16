@@ -19,6 +19,7 @@ from loose_feeds.domain.sites import (
     SiteEntryInput,
     SiteNotFoundError,
     SitePatchInput,
+    SitePatchShapeError,
     SitesConfigError,
     add_site,
     delete_site,
@@ -280,6 +281,142 @@ async def test_update_site_treats_explicit_none_as_skip(components: Components) 
 async def test_update_site_rejects_invalid_per_pass_limit() -> None:
     with pytest.raises(ValueError):
         SitePatchInput(per_pass_limit=0)
+
+
+async def test_add_scrape_site_persists_max_index_entries(
+    components: Components, tmp_path: Path
+) -> None:
+    """REQ-310: scrape rows persist `max_index_entries`; the default 20 is
+    materialized by `_validate_shape` so a no-arg scrape add is also
+    bounded on disk."""
+    add_site(
+        SiteEntryInput(
+            id="scrapey",
+            name="Scrapey",
+            index_url="https://s.example.com/blog",
+            article_url_pattern="^/blog/[^/]+/?$",
+            max_index_entries=30,
+        ),
+        components,
+    )
+    add_site(
+        SiteEntryInput(
+            id="defaulted",
+            name="Defaulted",
+            index_url="https://d.example.com/blog",
+            article_url_pattern="^/blog/[^/]+/?$",
+        ),
+        components,
+    )
+    text = (tmp_path / "sites.toml").read_text(encoding="utf-8")
+    assert "max_index_entries = 30" in text
+    assert "max_index_entries = 20" in text
+
+    by_id = {s.id: s for s in list_sites(components)}
+    assert by_id["scrapey"].max_index_entries == 30
+    assert by_id["defaulted"].max_index_entries == 20
+
+
+async def test_add_feed_site_does_not_persist_max_index_entries(
+    components: Components, tmp_path: Path
+) -> None:
+    """REQ-310: `_render_block` must NOT emit `max_index_entries` on a feed
+    row — the field is inert on the RSS path and persisting it would be a
+    stored UI lie (operator inspecting `sites.toml` or `GET /api/sites`
+    would reasonably assume it does something)."""
+    add_site(_entry(), components)
+    text = (tmp_path / "sites.toml").read_text(encoding="utf-8")
+    assert "max_index_entries" not in text
+    saved = list_sites(components)[0]
+    assert saved.max_index_entries is None
+
+
+async def test_site_entry_input_rejects_max_index_entries_on_feed_shape() -> None:
+    """REQ-310 boundary: `_validate_shape` rejects `max_index_entries` on a
+    feed row, mirroring the existing `index_url` rejection. Without this,
+    `POST /api/sites` would silently accept and round-trip an inert value."""
+    with pytest.raises(ValueError, match="max_index_entries"):
+        SiteEntryInput(
+            id="ex",
+            name="Ex",
+            feed_url="https://example.com/feed",
+            max_index_entries=10,
+        )
+
+
+async def test_update_site_rejects_max_index_entries_on_feed_target(
+    components: Components,
+) -> None:
+    """REQ-310 PATCH boundary: setting `max_index_entries` on a feed-backed
+    site must raise `SitePatchShapeError` so the JSON API returns 422
+    (`map_site_error` mapping) rather than silently persisting an inert
+    value. Pairs with the `SiteEntryInput._validate_shape` rejection on
+    the POST boundary — both are needed because PATCH cannot run the
+    shape check at model-validation time (no access to target row)."""
+    add_site(_entry(), components)
+    with pytest.raises(SitePatchShapeError, match="feed-backed"):
+        update_site("example", SitePatchInput(max_index_entries=5), components)
+
+
+async def test_update_site_max_index_entries_on_scrape_target_works(
+    components: Components,
+) -> None:
+    """Sanity: the same patch on a scrape site applies normally. Pinning
+    this protects against an over-broad shape check that would also break
+    the supported case."""
+    add_site(
+        SiteEntryInput(
+            id="scrapey",
+            name="Scrapey",
+            index_url="https://s.example.com/blog",
+            article_url_pattern="^/blog/[^/]+/?$",
+        ),
+        components,
+    )
+    updated = update_site("scrapey", SitePatchInput(max_index_entries=7), components)
+    assert updated.max_index_entries == 7
+
+
+async def test_update_site_preserves_legacy_row_without_max_index_entries(
+    components: Components, tmp_path: Path
+) -> None:
+    """Pre-existing scrape rows that predate REQ-310 lack the key. The
+    `_render_entry_from_dict` rewrite path preserves only keys present in
+    the parsed dict, so an unrelated `update_site` must NOT inject the
+    key. On the next `load_sites` the loader supplies the scrape default
+    (20). Without this test, a refactor could quietly start force-writing
+    a default into legacy rows on every PATCH."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '\n[[site]]\nid = "legacy"\nname = "Legacy"\n'
+        'index_url = "https://l.example.com/blog"\n'
+        'article_url_pattern = "^/blog/[^/]+/?$"\n'
+        "half_life_days = 14\nper_pass_limit = 20\n",
+        encoding="utf-8",
+    )
+    updated = update_site("legacy", SitePatchInput(name="Renamed"), components)
+    assert updated.name == "Renamed"
+    after = path.read_text(encoding="utf-8")
+    # The rewrite kept the legacy key set verbatim — no `max_index_entries`
+    # injection from the default.
+    assert "max_index_entries" not in after
+    # And the loader still surfaces the scrape default on next read.
+    assert updated.max_index_entries == 20
+
+
+async def test_site_entry_input_coerces_none_to_default_on_scrape_shape() -> None:
+    """REQ-310: on a scrape row, omitting `max_index_entries` coerces to 20
+    via `_validate_shape`. Sites built through the registration path
+    therefore always carry an `int` — the `None` unlimited sentinel is
+    reachable only by direct `SiteConfig` construction (tests / hand-built
+    configs)."""
+    entry = SiteEntryInput(
+        id="scrapey",
+        name="Scrapey",
+        index_url="https://s.example.com/blog",
+        article_url_pattern="^/blog/[^/]+$",
+    )
+    assert entry.max_index_entries == 20
 
 
 async def test_update_site_rejects_extra_field() -> None:

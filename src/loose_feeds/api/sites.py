@@ -27,6 +27,7 @@ from loose_feeds.domain.sites import (
     SiteEntryInput,
     SiteNotFoundError,
     SitePatchInput,
+    SitePatchShapeError,
     add_site,
     delete_site,
     list_sites,
@@ -62,6 +63,9 @@ _SITE_ERROR_STATUS: tuple[tuple[type[Exception], int], ...] = (
     (DiscoveryError, 502),
     (SiteAlreadyExistsError, 409),
     (SiteNotFoundError, 404),
+    # REQ-310: feed-target PATCH with `max_index_entries` set is a shape
+    # mismatch the model validator cannot catch (no access to target row).
+    (SitePatchShapeError, 422),
 )
 
 
@@ -114,6 +118,12 @@ class SiteOut(BaseModel):
     # disables the cap). The API write path forbids `None` via
     # `SiteEntryInput`, so HTTP-registered sites always carry an int.
     per_pass_limit: int | None = None
+    # REQ-310: scrape-side index-page cap. `int` on scrape-backed sites
+    # (defaulted to 20 by `SiteEntryInput._validate_shape` on registration);
+    # `None` on feed-backed sites, where the field is inert and rejected
+    # at the write boundaries (`SiteEntryInput._validate_shape` on POST,
+    # `update_site` on PATCH).
+    max_index_entries: int | None = None
 
 
 class SiteListOut(BaseModel):
@@ -129,6 +139,7 @@ def _site_to_out(s: SiteConfig) -> SiteOut:
         article_url_pattern=s.article_url_pattern,
         half_life_days=s.half_life_days,
         per_pass_limit=s.per_pass_limit,
+        max_index_entries=s.max_index_entries,
     )
 
 
@@ -218,7 +229,7 @@ def patch_site(
 ) -> SiteOut:
     try:
         site = update_site(site_id, body, state.components)
-    except SiteNotFoundError as exc:
+    except (SiteNotFoundError, SitePatchShapeError) as exc:
         raise map_site_error(exc) from exc
     return _site_to_out(site)
 

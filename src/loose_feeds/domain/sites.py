@@ -37,6 +37,17 @@ class SitesConfigError(Exception):
     """Raised when `sites.toml` path is not configured on the components bundle."""
 
 
+class SitePatchShapeError(Exception):
+    """Raised when a `SitePatchInput` field is incompatible with the target site's shape.
+
+    REQ-310: `max_index_entries` is scrape-only — applying it to a feed-
+    backed site would silently persist an inert value. `SitePatchInput`
+    cannot validate this at construction time (it doesn't see the target
+    row), so `update_site` enforces it after the target lookup. Maps to
+    HTTP 422 via `map_site_error` (PAT-002).
+    """
+
+
 def _validate_http_url(v: str, label: str) -> str:
     try:
         parsed = Url(v)
@@ -72,6 +83,14 @@ class SiteEntryInput(BaseModel):
     article_url_pattern: str = ""
     half_life_days: int = 14
     per_pass_limit: int = Field(default=20, ge=1)
+    # REQ-310: scrape-side bound on index-page entries per pass. Only
+    # `fetch_scrape` reads it, so this is rejected on the feed shape by
+    # `_validate_shape` (same rationale as `index_url` on the feed shape —
+    # silently round-tripping an inert value would mislead operators
+    # inspecting `sites.toml` or `GET /api/sites`). The default `None` is
+    # interpreted by `_validate_shape` as "use the scrape default of 20"
+    # for scrape shape, and "must remain None" for feed shape.
+    max_index_entries: int | None = Field(default=None, ge=1)
 
     @field_validator("id")
     @classmethod
@@ -119,6 +138,20 @@ class SiteEntryInput(BaseModel):
         # vanish without any error. Better to reject up front.
         if has_feed and self.index_url:
             raise ValueError("index_url must be empty when feed_url is set")
+        # REQ-310: `max_index_entries` is scrape-only. Mirror the
+        # `index_url` rejection above — silently round-tripping the value
+        # on a feed row would let the operator see `max_index_entries=20`
+        # in `GET /api/sites` or `sites.toml` and reasonably assume it
+        # does something on the RSS path, when in fact only
+        # `fetch_scrape` reads it.
+        if has_feed and self.max_index_entries is not None:
+            raise ValueError("max_index_entries must be empty when feed_url is set")
+        # On the scrape shape, `None` is the "use the default" sentinel
+        # from the operator's perspective — coerce it to 20 here so the
+        # field is always populated on a registered scrape site and the
+        # render path doesn't need to know about the default.
+        if has_scrape and self.max_index_entries is None:
+            self.max_index_entries = 20
         return self
 
 
@@ -133,10 +166,15 @@ class SitePatchInput(BaseModel):
     and the operator's path for that is delete + re-add.
 
     `model_config = {"extra": "forbid"}` so a typo in the JSON body becomes
-    a 422 instead of a silently-ignored field. All three fields are
-    `Optional` to make PATCH semantics explicit: only fields present on the
-    request are applied. The HTMX form always sends all three, so this
-    matters mainly for the JSON API.
+    a 422 instead of a silently-ignored field. All fields are `Optional`
+    to make PATCH semantics explicit: only fields present on the request
+    are applied. The HTMX form sends every field its template renders.
+
+    `max_index_entries` is scrape-only at the persistence layer — a feed-
+    target PATCH that sets it will be rejected by `update_site` with
+    `SitePatchShapeError` (HTTP 422). The field cannot be rejected at
+    model-validation time because `SitePatchInput` has no access to the
+    target row.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -144,6 +182,7 @@ class SitePatchInput(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     half_life_days: int | None = Field(default=None, ge=1)
     per_pass_limit: int | None = Field(default=None, ge=1)
+    max_index_entries: int | None = Field(default=None, ge=1)
 
 
 def _require_path(components: Components) -> Path:
@@ -188,6 +227,13 @@ def _render_block(entry: SiteEntryInput) -> str:
         lines.append(f'article_url_pattern = "{_escape_toml_string(entry.article_url_pattern)}"\n')
     lines.append(f"half_life_days = {int(entry.half_life_days)}\n")
     lines.append(f"per_pass_limit = {int(entry.per_pass_limit)}\n")
+    # REQ-310: `max_index_entries` is scrape-only. `_validate_shape`
+    # guarantees the value is `None` on the feed shape and `int` on the
+    # scrape shape, so this gate also doubles as the "feed rows must not
+    # carry an inert key" invariant on disk.
+    if entry.article_url_pattern:
+        assert entry.max_index_entries is not None  # `_validate_shape` post-condition
+        lines.append(f"max_index_entries = {int(entry.max_index_entries)}\n")
     return "".join(lines)
 
 
@@ -202,6 +248,7 @@ _PREFERRED_KEYS = (
     "article_url_pattern",
     "half_life_days",
     "per_pass_limit",
+    "max_index_entries",
     "css_selectors",
 )
 
@@ -274,6 +321,7 @@ def add_site(entry: SiteEntryInput, components: Components) -> SiteConfig:
         css_selectors=[],
         half_life_days=entry.half_life_days,
         per_pass_limit=entry.per_pass_limit,
+        max_index_entries=entry.max_index_entries,
     )
 
 
@@ -313,6 +361,23 @@ def update_site(site_id: str, patch: SitePatchInput, components: Components) -> 
         raise SiteNotFoundError(f"site {site_id!r} not found")
 
     target = dict(entries[target_index])
+    # REQ-310: `max_index_entries` is scrape-only. `SitePatchInput` cannot
+    # check this at construction (no access to the target row), so the
+    # cross-field-shape invariant is enforced here. Compare to
+    # `SiteEntryInput._validate_shape`'s symmetric rejection on the add
+    # path. `model_fields_set` distinguishes "operator omitted the field"
+    # from "operator sent null", and `None` is treated as "no change" by
+    # the loop below — so the only case we must reject is an explicit
+    # non-null `max_index_entries` on a feed-backed target.
+    if (
+        "max_index_entries" in patch.model_fields_set
+        and patch.max_index_entries is not None
+        and bool(target.get("feed_url"))
+        and not target.get("article_url_pattern")
+    ):
+        raise SitePatchShapeError(
+            f"max_index_entries cannot be set on feed-backed site {site_id!r}"
+        )
     # Two layers: `exclude_unset` drops fields the caller did not specify,
     # and the explicit `is not None` guard turns an explicit `null` into a
     # no-op rather than a `_render_toml_value(None)` failure. The patch

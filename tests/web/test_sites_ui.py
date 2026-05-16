@@ -467,6 +467,66 @@ async def test_ui_sites_edit_submit_missing_returns_404(
     assert resp.status_code == 404
 
 
+async def test_ui_sites_edit_form_shows_max_index_only_for_scrape(
+    client: httpx.AsyncClient,
+) -> None:
+    """REQ-310: the `max_index_entries` cap is meaningful only for scrape
+    sites (`fetch_scrape` reads it; the RSS path doesn't). Surfacing it on a
+    feed-site edit form would be a UI lie — pin the gating so a refactor of
+    `_site_edit_row.html` cannot silently leak the field onto feed rows."""
+    await client.post(
+        "/ui/sites",
+        data={"id": "feed1", "name": "Feed", "feed_url": "https://example.com/feed.xml"},
+    )
+    await client.post(
+        "/ui/sites",
+        data={
+            "id": "scrape1",
+            "name": "Scrape",
+            "index_url": "https://example.com/blog",
+            "article_url_pattern": "^/blog/[^/]+/?$",
+        },
+    )
+
+    feed_form = (await client.get("/sites/feed1/edit")).text
+    assert 'name="max_index_entries"' not in feed_form
+
+    scrape_form = (await client.get("/sites/scrape1/edit")).text
+    assert 'name="max_index_entries"' in scrape_form
+
+
+async def test_ui_sites_edit_submit_applies_max_index_entries(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """End-to-end: the form value flows through `SitePatchInput` →
+    `update_site` → `sites.toml`. Symmetric with the `per_pass_limit`
+    submit test so future re-routing of the form fields can't silently
+    drop the scrape-side cap."""
+    await client.post(
+        "/ui/sites",
+        data={
+            "id": "s1",
+            "name": "S1",
+            "index_url": "https://example.com/blog",
+            "article_url_pattern": "^/blog/[^/]+/?$",
+        },
+    )
+    resp = await client.post(
+        "/ui/sites/s1/edit",
+        data={
+            "name": "S1",
+            "half_life_days": "14",
+            "per_pass_limit": "",
+            "max_index_entries": "7",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    sites_toml = app_state.settings.sites_toml_path
+    assert sites_toml is not None
+    after = sites_toml.read_text(encoding="utf-8")
+    assert "max_index_entries = 7" in after
+
+
 # --- site-health badges (REQ-605, TASK-620 / TASK-621) ---
 
 

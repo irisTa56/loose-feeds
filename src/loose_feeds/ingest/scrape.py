@@ -71,6 +71,15 @@ async def fetch_scrape(
     base_url = str(resp.url)
     seen: set[str] = set()
     out: list[FeedEntry] = []
+    # REQ-310: cap on entries surfaced per pass. RSS sites get implicit
+    # backfill bounding from the `published_at` age filter; scrape entries
+    # have no `published_at` (URL-pattern enumeration cannot derive one), so
+    # a paginated archive would otherwise let `per_pass_limit` consume
+    # entries tick-by-tick indefinitely. The cap is applied here — in DOM
+    # order — so an index page that puts newest entries first naturally
+    # surfaces the most recent N. `None` means no cap (preserves prior
+    # behavior for sites whose index is naturally small).
+    cap = site.max_index_entries
     for link in tree.css("a"):
         absolute = resolve_link(base_url, link.attributes.get("href"), require_same_host=True)
         if absolute is None:
@@ -93,6 +102,8 @@ async def fetch_scrape(
                 published_at=None,
             )
         )
+        if cap is not None and len(out) >= cap:
+            break
     # Scrape sites had no feed_state write at all before site-health landed,
     # so `last_fetched_at` was never updated for them. Recording success here
     # fixes that as a side effect. `entries_observed` is wired to the

@@ -34,12 +34,19 @@ def _make_client(html: str, *, url: str = "https://blog.test/index") -> httpx.As
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def _scrape_site() -> SiteConfig:
+def _scrape_site(max_index_entries: int | None = 20) -> SiteConfig:
+    """Match what `load_sites` produces for a scrape row: REQ-310's
+    20-default is materialized at the registration / loader boundary, so
+    tests that pass through neither and construct a `SiteConfig` directly
+    should pin the cap explicitly. The kwarg lets a test opt out (e.g.,
+    `None` for the unlimited semantic) without going through the full
+    constructor."""
     return SiteConfig(
         id="blog",
         name="Blog",
         index_url="https://blog.test/index",
         article_url_pattern="^/blog/[^/]+/?$",
+        max_index_entries=max_index_entries,
     )
 
 
@@ -119,6 +126,74 @@ async def test_fetch_scrape_resets_empty_counter_on_match(
         await fetch_scrape(site, store, client=client)
     s = store.get_feed_state("blog")
     assert s is not None and s.consecutive_empty_passes == 0
+
+
+async def test_fetch_scrape_respects_max_index_entries(store: MetadataStore) -> None:
+    """REQ-310: when `max_index_entries` is set, only the first N pattern-
+    matching links are emitted. The cap is applied in DOM order so an
+    index that puts newest entries first naturally surfaces the most
+    recent N — closing the unbounded-backfill window that scrape sites
+    otherwise have (no `published_at` → no age filter)."""
+    html = """<html><body>
+      <a href="/blog/a">a</a>
+      <a href="/blog/b">b</a>
+      <a href="/blog/c">c</a>
+      <a href="/blog/d">d</a>
+      <a href="/blog/e">e</a>
+    </body></html>"""
+    site = SiteConfig(
+        id="blog",
+        name="Blog",
+        index_url="https://blog.test/index",
+        article_url_pattern="^/blog/[^/]+/?$",
+        max_index_entries=2,
+    )
+
+    async with _make_client(html) as client:
+        entries = await fetch_scrape(site, store, client=client)
+
+    assert [e.url for e in entries] == [
+        "https://blog.test/blog/a",
+        "https://blog.test/blog/b",
+    ]
+
+
+async def test_fetch_scrape_default_cap_mirrors_per_pass_limit(
+    store: MetadataStore,
+) -> None:
+    """REQ-310: default cap is 20, matching `per_pass_limit`. The two caps
+    work as a pair so a freshly-registered scrape site is bounded out of
+    the box rather than waiting for an operator to remember the cap."""
+    site = _scrape_site()
+    assert site.max_index_entries == 20
+
+    links = "\n".join(f'<a href="/blog/p{i}">{i}</a>' for i in range(25))
+    html = f"<html><body>{links}</body></html>"
+
+    async with _make_client(html) as client:
+        entries = await fetch_scrape(site, store, client=client)
+
+    assert len(entries) == 20
+    assert entries[0].url == "https://blog.test/blog/p0"
+    assert entries[-1].url == "https://blog.test/blog/p19"
+
+
+async def test_fetch_scrape_explicit_none_disables_cap(store: MetadataStore) -> None:
+    """`None` is the in-memory unlimited sentinel — reachable only by
+    direct `SiteConfig` construction. `SiteEntryInput._validate_shape`
+    coerces operator-supplied `None` to 20 on registration, and the JSON
+    PATCH path treats `None` as 'skip' rather than 'set to None', so no
+    persistence-facing surface can reach this state on a stored row.
+    The test confirms the runtime path still honors `None` for hand-
+    built configs."""
+    links = "\n".join(f'<a href="/blog/p{i}">{i}</a>' for i in range(30))
+    html = f"<html><body>{links}</body></html>"
+    site = _scrape_site(max_index_entries=None)
+
+    async with _make_client(html) as client:
+        entries = await fetch_scrape(site, store, client=client)
+
+    assert len(entries) == 30
 
 
 async def test_fetch_scrape_deduplicates(store: MetadataStore) -> None:

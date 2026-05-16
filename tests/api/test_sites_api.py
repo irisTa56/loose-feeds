@@ -210,6 +210,48 @@ async def test_patch_site_rejects_invalid_value(client: httpx.AsyncClient) -> No
     assert resp.status_code == 422
 
 
+async def test_patch_site_rejects_max_index_entries_on_feed_target(
+    client: httpx.AsyncClient,
+) -> None:
+    """REQ-310 PATCH boundary + PAT-002 mapping: `SitePatchShapeError` from
+    `update_site` flows through `map_site_error` to HTTP 422. Without the
+    mapping entry the exception would land as 500 — pin the wire so a
+    refactor of `_SITE_ERROR_STATUS` cannot drop the row silently."""
+    await client.post(
+        "/api/sites",
+        json={"id": "ed", "name": "Ed", "feed_url": "https://example.com/feed.xml"},
+    )
+    resp = await client.patch("/api/sites/ed", json={"max_index_entries": 10})
+    assert resp.status_code == 422, resp.text
+    assert "max_index_entries" in resp.json()["detail"]
+
+
+async def test_get_site_exposes_max_index_entries_per_shape(
+    client: httpx.AsyncClient,
+) -> None:
+    """REQ-310: `SiteOut.max_index_entries` is `int` on scrape sites
+    (defaulted by `_validate_shape`) and `None` on feed sites. This is
+    the documented contract; pin it so a future change to the boundary
+    cannot silently shift either column."""
+    await client.post(
+        "/api/sites",
+        json={"id": "feedy", "name": "Feedy", "feed_url": "https://example.com/feed.xml"},
+    )
+    await client.post(
+        "/api/sites",
+        json={
+            "id": "scrapey",
+            "name": "Scrapey",
+            "index_url": "https://example.com/blog",
+            "article_url_pattern": "^/blog/[^/]+/?$",
+        },
+    )
+    sites = (await client.get("/api/sites")).json()["sites"]
+    by_id = {s["id"]: s for s in sites}
+    assert by_id["feedy"]["max_index_entries"] is None
+    assert by_id["scrapey"]["max_index_entries"] == 20
+
+
 async def test_post_site_scrape_shape_round_trips(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:

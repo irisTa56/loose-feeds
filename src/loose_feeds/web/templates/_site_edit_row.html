@@ -28,6 +28,17 @@
              value="{{ form_values.per_pass_limit if form_values else (s.per_pass_limit if s.per_pass_limit is not none else '') }}"
              min="1" placeholder="(unchanged)">
     </label>
+    {# REQ-310: scrape sites have no `published_at` age filter (URL-pattern
+       enumeration can't derive a date), so this cap is the scrape-side
+       counterpart to RSS's `max_article_age_days` brake. Feed sites would
+       silently ignore it, so we only surface the input for scrape rows. #}
+    {% if s.article_url_pattern %}
+    <label>Max index entries
+      <input type="number" name="max_index_entries"
+             value="{{ form_values.max_index_entries if form_values else (s.max_index_entries if s.max_index_entries is not none else '') }}"
+             min="1" placeholder="(unchanged)">
+    </label>
+    {% endif %}
   </div>
   <div class="site-edit-actions">
     <button type="submit">Save</button>

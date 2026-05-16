@@ -25,29 +25,41 @@ class SiteConfig:
     css_selectors: list[str] = field(default_factory=list)
     half_life_days: int = 14
     per_pass_limit: int | None = 20
+    # REQ-310: cap on entries returned per pass from a scrape index page.
+    # REQ-310: scrape-side bound on index-page entries per pass. The
+    # dataclass default is `None` (the "field is irrelevant" state used on
+    # feed-backed sites where `fetch_scrape` is never called). The loader
+    # and `SiteEntryInput` populate `20` for scrape-backed sites — direct
+    # construction of a `SiteConfig(feed_url=...)` from tests therefore
+    # leaves the field at `None`, matching what `load_sites` would produce
+    # for a feed row. `None` on a scrape site is the explicit unlimited
+    # sentinel (reachable only via direct construction).
+    max_index_entries: int | None = None
 
     @property
     def kind(self) -> Literal["feed", "scrape"]:
         return "scrape" if self.article_url_pattern else "feed"
 
 
-def _per_pass_limit_from(raw: object) -> int | None:
-    """Parse `per_pass_limit` from a TOML scalar.
+def _positive_int_from(raw: object, *, field_name: str) -> int | None:
+    """Parse an optional positive integer from a TOML scalar.
 
-    Mirrors `SiteEntryInput.per_pass_limit`'s `ge=1` constraint at the
-    loader boundary so a hand-edited `sites.toml` cannot bypass the
-    API-level guard. Values < 1 are degenerate (per_pass_limit=0 / -1
-    persist 1 NEW per pass, which is not what the operator meant if they
-    typed a non-positive number); fail fast rather than silently produce
+    Shared by `per_pass_limit` and `max_index_entries`: both reject
+    non-positive values at the loader boundary so a hand-edited
+    `sites.toml` cannot bypass the API-level `ge=1` constraint. Values
+    < 1 are degenerate (`per_pass_limit=0` would persist 1 NEW per pass
+    via the loop's `>= cap` arithmetic; `max_index_entries=0` would
+    bypass the `if cap is not None` arm and read as "no cap" — both
+    surprising). Fail fast at the loader rather than silently materialize
     a misleading cap.
     """
     if raw is None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int | str):
-        raise ValueError(f"per_pass_limit must be an int or null, got {raw!r}")
+        raise ValueError(f"{field_name} must be an int or null, got {raw!r}")
     value = int(raw)
     if value < 1:
-        raise ValueError(f"per_pass_limit must be >= 1, got {value}")
+        raise ValueError(f"{field_name} must be >= 1, got {value}")
     return value
 
 
@@ -111,7 +123,24 @@ def load_sites(path: str | Path) -> list[SiteConfig]:
                     article_url_pattern=pattern,
                     css_selectors=list(entry.get("css_selectors", []) or []),
                     half_life_days=int(entry.get("half_life_days", 14)),
-                    per_pass_limit=_per_pass_limit_from(entry.get("per_pass_limit", 20)),
+                    per_pass_limit=_positive_int_from(
+                        entry.get("per_pass_limit", 20), field_name="per_pass_limit"
+                    ),
+                    # REQ-310: scrape-only field. Feed rows ignore any
+                    # `max_index_entries` value in TOML (silently dropped,
+                    # matching the loader's treatment of other unknown
+                    # keys) — the field has no effect on the RSS path, so
+                    # persisting it on a feed row would be a stored UI
+                    # lie. Scrape rows default to 20 when absent so a
+                    # freshly-registered site is bounded out of the box.
+                    max_index_entries=(
+                        _positive_int_from(
+                            entry.get("max_index_entries", 20),
+                            field_name="max_index_entries",
+                        )
+                        if pattern
+                        else None
+                    ),
                 )
             )
         except (KeyError, TypeError, ValueError) as exc:

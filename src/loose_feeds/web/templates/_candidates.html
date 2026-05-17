@@ -17,8 +17,17 @@
           <dt>feed_url</dt><dd><code>{{ c.feed_url }}</code></dd>
         {% endif %}
         <dt>title</dt><dd>{{ c.title }}</dd>
-        <dt>entries</dt><dd>{{ c.entry_count }}</dd>
-        {% if c.feed_type in ("rss", "atom") %}
+        <dt>entries</dt>
+        <dd>
+          {{ c.entry_count }}
+          {% if c.out_of_window %}
+            <strong>(feed detected, but every entry is older than your
+            max_article_age_days window &mdash; future posts will be
+            ingested; the sample URLs below are out-of-window previews
+            for verification)</strong>
+          {% endif %}
+        </dd>
+        {% if c.feed_type in ("rss", "atom") and c.entry_count > 0 %}
           <dt>dates</dt>
           <dd>
             {{ c.dated_entry_count }}/{{ c.entry_count }}
@@ -34,7 +43,9 @@
       </dl>
       {% if c.sample_urls %}
         <details class="samples">
-          <summary>{{ c.sample_urls | length }} sample URL(s)</summary>
+          <summary>
+            {{ c.sample_urls | length }} sample URL(s){% if c.out_of_window %} (out of window){% endif %}
+          </summary>
           <ul>
             {% for u in c.sample_urls %}
               <li><a href="{{ u }}" target="_blank" rel="noopener">{{ u }}</a></li>

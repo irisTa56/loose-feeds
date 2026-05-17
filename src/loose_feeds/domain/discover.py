@@ -118,6 +118,14 @@ class DiscoveryCandidate:
     # Always 0 for scrape candidates (URL-pattern enumeration cannot derive
     # a publication date).
     dated_entry_count: int = 0
+    # True when the feed parsed with raw entries but ALL of them fell
+    # outside the operator's `max_article_age_days` window. `entry_count`
+    # is 0 in this case; `sample_urls` is populated from the pre-filter
+    # entry list so the operator can still click through and verify the
+    # feed matches the section they pointed at (REQ-303 verifiability).
+    # The UI surfaces a clear "out-of-window preview" label so these are
+    # not mistaken for entries ingest will consume on the next pass.
+    out_of_window: bool = False
 
 
 class _ValidatedFeed(NamedTuple):
@@ -130,6 +138,7 @@ class _ValidatedFeed(NamedTuple):
     entry_count: int
     sample_urls: tuple[str, ...]
     dated_entry_count: int
+    out_of_window: bool
 
 
 @dataclass(frozen=True)
@@ -356,6 +365,17 @@ async def _validate_candidate(
     `sample_urls`, `entry_count`, and `dated_entry_count` so the preview
     reflects what ingest will actually consume. Undated entries pass
     through. `None` disables the filter.
+
+    Feed detection (is this URL a feed?) is decided up-front by whether
+    `feedparser` returned any entries at all; the age filter only shapes
+    the preview. A feed whose entries are all outside the operator's
+    window still surfaces as a candidate with `entry_count=0` and
+    `out_of_window=True` — an infrequently-updated feed (e.g., a personal
+    blog that posts every few months) is a real feed, not a non-feed,
+    and hiding it would push the operator into the scrape fallback
+    instead. In that case `sample_urls` falls back to the pre-filter top
+    so the operator still has URLs to click through and verify the feed
+    matches the section they pointed at (REQ-303 verifiability).
     """
     try:
         resp = await _safe_fetch(url, http_client)
@@ -376,18 +396,22 @@ async def _validate_candidate(
     # Same pipeline as `fetch_feed`: resolve URLs + order, then apply the
     # age filter. `prepared` is post-filter; the discover-preview counts
     # below all derive from it so they match exactly what ingest will
-    # produce.
-    prepared = filter_by_age(prepare_feed_entries(parsed, str(resp.url)), age_cutoff_ts)
-    if not prepared:
-        return None
+    # produce. When the filter empties the list, fall back to pre-filter
+    # samples (`unfiltered`) flagged via `out_of_window` so the operator
+    # still has URLs to verify against — see REQ-303.
+    unfiltered = prepare_feed_entries(parsed, str(resp.url))
+    prepared = filter_by_age(unfiltered, age_cutoff_ts)
+    out_of_window = not prepared and bool(unfiltered)
+    sample_source = unfiltered if out_of_window else prepared
     dated_entry_count = sum(1 for p in prepared if p.published_at is not None)
     return _ValidatedFeed(
         feed_url=resp.url,
         feed_type=feed_type,
         title=title,
         entry_count=len(prepared),
-        sample_urls=tuple(p.url for p in prepared[:5]),
+        sample_urls=tuple(p.url for p in sample_source[:5]),
         dated_entry_count=dated_entry_count,
+        out_of_window=out_of_window,
     )
 
 
@@ -702,6 +726,7 @@ async def discover_site(
                 suggested_name=name,
                 sample_urls=result.sample_urls,
                 dated_entry_count=result.dated_entry_count,
+                out_of_window=result.out_of_window,
             )
         )
 

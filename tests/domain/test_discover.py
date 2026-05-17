@@ -490,13 +490,15 @@ async def test_discover_applies_max_article_age_filter_to_preview(
     )
 
 
-async def test_discover_max_age_dropping_all_entries_excludes_candidate(
+async def test_discover_max_age_dropping_all_entries_still_emits_candidate(
     components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
 ) -> None:
-    """If the age filter empties the entry list, the candidate is dropped — same
-    contract as a feed that parsed with zero entries. The preview must NOT
-    surface a candidate whose actual ingest would yield nothing, otherwise the
-    operator registers a site that produces no articles."""
+    """A feed whose entries are all outside the age window is still surfaced
+    as a candidate, with `entry_count=0` and empty `sample_urls`. Feed
+    detection (is this URL a feed?) is decided by raw entries returned from
+    feedparser; the age filter only shapes the preview. Hiding the candidate
+    would push the operator into the scrape fallback for any infrequently-
+    updated feed (Wolfram-style monthly blogs)."""
     all_old = (
         b'<?xml version="1.0"?><rss version="2.0"><channel>'
         b"<title>T</title>"
@@ -513,7 +515,69 @@ async def test_discover_max_age_dropping_all_entries_excludes_candidate(
     c = components_factory(handler)
     # 100-year window drops the year-0001 entry deterministically.
     result = await discover_site("https://example.com/feed.xml", c, max_article_age_days=365 * 100)
-    assert result.candidates == ()
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.feed_type == "rss"
+    assert cand.feed_url == "https://example.com/feed.xml"
+    assert cand.entry_count == 0
+    assert cand.dated_entry_count == 0
+    assert cand.out_of_window is True
+    # Pre-filter sample so the operator can still click through and
+    # verify (REQ-303). The post-filter `entry_count` is 0; the sample
+    # URLs are flagged out-of-window in the UI.
+    assert cand.sample_urls == ("https://example.com/a",)
+
+
+async def test_discover_alt_link_out_of_window_feed_surfaces_with_pre_filter_samples(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+) -> None:
+    """The Wolfram-style failure mode: the user URL is an HTML page that
+    declares an alternate RSS link to a feed whose entries are all outside
+    the age window. Layer (b) must surface the feed (not fall through to
+    the scrape fallback in layer (d)), and the candidate's `sample_urls`
+    must come from the pre-filter top so the operator can verify the feed
+    matches the section they pointed at — REQ-303 verifiability."""
+    html_with_alt = (
+        b"<html><head>"
+        b'<link rel="alternate" type="application/rss+xml" '
+        b'href="https://example.com/feed.xml">'
+        b"<title>Wolfram-style Blog</title>"
+        b"</head><body></body></html>"
+    )
+    all_old = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>WS</title>"
+        b"<item><title>old-a</title><link>https://example.com/post/a</link>"
+        b"<pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>"
+        b"<item><title>old-b</title><link>https://example.com/post/b</link>"
+        b"<pubDate>Tue, 02 Jan 0001 00:00:00 +0000</pubDate></item>"
+        b"</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/feed.xml":
+            return httpx.Response(
+                200, content=all_old, headers={"Content-Type": "application/rss+xml"}
+            )
+        return httpx.Response(200, content=html_with_alt, headers={"Content-Type": "text/html"})
+
+    c = components_factory(handler)
+    result = await discover_site("https://example.com/", c, max_article_age_days=365 * 100)
+    # Exactly one RSS candidate (the alt-link feed) — no scrape fallback,
+    # no typical-path duplicate, because the alt-link validated and that
+    # short-circuits layers (c) and (d).
+    assert len(result.candidates) == 1
+    cand = result.candidates[0]
+    assert cand.feed_type == "rss"
+    assert cand.feed_url == "https://example.com/feed.xml"
+    assert cand.entry_count == 0
+    assert cand.out_of_window is True
+    # Pre-filter top in pipeline order (`prepare_feed_entries` puts dated
+    # entries newest-first), so `old-b` (Jan 2) precedes `old-a` (Jan 1).
+    assert cand.sample_urls == (
+        "https://example.com/post/b",
+        "https://example.com/post/a",
+    )
 
 
 async def test_dated_entry_count_zero_for_feed_without_dates(

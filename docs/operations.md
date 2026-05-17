@@ -206,6 +206,7 @@ On startup, if `sites.toml` lists any `requires_browser = true` row but `playwri
 
 - Playwright **does not start at process boot**. The first time a flagged site is hit (ingest tick, manual submit of a matching URL, or `POST /api/sites` with `requires_browser=true`), `Components.ensure_browser` launches Chromium and opens a persistent context.
 - The persistent context's cookies — including `cf_clearance` — are saved to `data_dir/browser_state.json` on graceful shutdown and loaded back on the next start, so the challenge is not re-solved every tick.
+- The browser context is started with a User-Agent override that strips the `Headless` marker from Playwright's default UA (`Mozilla/5.0 (...) Chrome/<bundled-version> Safari/537.36` instead of the default `... HeadlessChrome/<bundled-version> ...`). This is load-bearing for Cloudflare-protected sites: Cloudflare's first-line bot check pattern-matches on the `HeadlessChrome` substring and serves a challenge headless Chromium cannot solve (the challenge JS deliberately stalls, `cf_clearance` is never issued, and ingest deadlocks at the `networkidle` timeout). The version interpolated into the override comes from `browser.version` so it stays in sync with whatever Chromium Playwright bundles — re-running `uv run playwright install chromium` after a `playwright` package upgrade picks up the new version automatically. Verified live against `lab-brains.as-1.co.jp`, the canonical case driving REQ-901.
 - Concurrent browser fetches are capped at 2 (`BROWSER_CONCURRENCY` in [`ingest/browser.py`](../src/loose_feeds/ingest/browser.py)). Raising the cap inflates peak memory without a workload that benefits at this app's scale.
 - SSRF is enforced in two layers (REQ-913): an entry-point host check before `page.goto`, and a `context.route("**/*", handler)` interceptor that aborts any in-page subresource / redirect to a host not in the allowlist. The allowlist is the union of `sites.toml`-registered hosts, the Cloudflare challenge subresource hosts (`BROWSER_INFRA_HOSTS`), and the request-time `add_site` candidate host (transient, override-only).
 
@@ -221,6 +222,17 @@ $ jq '.cookies | map(select(.name == "cf_clearance")) | length' "$LOOSE_FEEDS_DA
 ```
 
 If the file is missing or has zero cookies after a successful navigation, the storage path is not being persisted — check stderr for the `failed to persist browser storage_state to ...` warning. The most common cause is the file's directory not being writable.
+
+### After upgrading Chromium
+
+`uv run playwright install chromium` after a `playwright` package bump replaces the bundled Chromium with a new version, and `ensure_browser` picks up the new version automatically through `browser.version` in the User-Agent override. The persisted `cf_clearance` cookies in `browser_state.json`, however, were issued by Cloudflare bound to the **previous** UA. The next browser-routed fetch will:
+
+1. Send the stale `cf_clearance` with the new UA.
+2. Get rejected by Cloudflare → 403 challenge.
+3. Solve the challenge using the new UA (still without `HeadlessChrome`, so it passes the first-line check).
+4. Receive a fresh `cf_clearance` bound to the new UA, overwrite `browser_state.json` on shutdown.
+
+So the system **self-heals** on the first ingest tick after the upgrade — the only user-visible cost is one extra round-trip per flagged site. If you observe persistent 403s after a Chromium upgrade (the self-heal failed for some reason), delete `browser_state.json` to force a fully cold re-solve.
 
 ### Re-extracting an article
 

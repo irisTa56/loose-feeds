@@ -33,6 +33,15 @@ import pytest
 class _FakeBrowser:
     """Fake Playwright `Browser` that hands out the test-supplied context."""
 
+    # Mirrors `playwright.async_api.Browser.version`. `ensure_browser`
+    # interpolates this into the User-Agent override at `new_context`
+    # time so the UA's Chrome version stays in sync with the bundled
+    # Chromium — see `domain/components.py::ensure_browser`. The
+    # specific value here is irrelevant; what matters is that the
+    # attribute exists at all so `ensure_browser` does not AttributeError
+    # in tests that run against the fake.
+    version = "147.0.7727.15"
+
     def __init__(self, context: Any) -> None:
         self._context = context
         self.closed = False

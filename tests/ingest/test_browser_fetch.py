@@ -132,9 +132,9 @@ class _FakePage:
 
     async def goto(self, url: str, **kwargs: Any) -> _FakeResponse | None:
         # Record kwargs so a regression that changes `wait_until` away
-        # from "networkidle" (load-bearing for cf_clearance per the
-        # module docstring) gets caught by
-        # `test_fetch_via_browser_uses_networkidle_wait`.
+        # from "load" — load-bearing because the route guard aborts
+        # external subresources and `networkidle` would never settle —
+        # gets caught by `test_fetch_via_browser_uses_load_wait`.
         self.goto_calls.append((url, kwargs))
         return self._response
 
@@ -386,15 +386,23 @@ async def test_allowlist_override_widens_and_restores() -> None:
 # --- Dispatch siblings ----------------------------------------------------
 
 
-async def test_fetch_via_browser_uses_networkidle_wait(
+async def test_fetch_via_browser_uses_load_wait(
     components: Components, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`wait_until="networkidle"` is load-bearing for the Cloudflare
-    Turnstile case: the cf_clearance cookie only lands after the
-    challenge JS finishes its subresource chatter. A refactor that
-    relaxes this to `"domcontentloaded"` would let goto return too
-    early and produce a still-challenge page. Pin the kwarg via the
-    fake so the regression fails here."""
+    """`wait_until="load"` is load-bearing because the route guard
+    installed in `_install_route_guard` aborts every cross-host
+    subresource (image CDNs, fonts, analytics) on a typical page.
+    Each abort registers as network activity, so `wait_until="networkidle"`
+    would never settle within the timeout — verified live against
+    `lab-brains.as-1.co.jp`, which hit a 30 s timeout on networkidle
+    despite the page itself loading in under a second. `load` fires
+    after main resources have loaded or errored (aborts count as
+    errored), which is fast and correct for our extract / parse
+    consumers.
+
+    Pin the kwarg via the fake so a refactor that swaps `load` back to
+    `networkidle` (or to `domcontentloaded`, which would miss
+    SPA-hydrated bodies) fails here."""
     ctx = _FakeContext()
     _install_fake_playwright(monkeypatch, context=ctx)
     bundle = await components.ensure_browser()
@@ -403,7 +411,7 @@ async def test_fetch_via_browser_uses_networkidle_wait(
     await fetch_via_browser("https://example.test/x", bundle=bundle, http_timeout_sec=5.0)
     assert ctx.opened_pages, "expected one page opened"
     _, goto_kwargs = ctx.opened_pages[0].goto_calls[0]
-    assert goto_kwargs.get("wait_until") == "networkidle"
+    assert goto_kwargs.get("wait_until") == "load"
 
 
 async def test_fetch_and_extract_via_browser_returns_extracted_body(

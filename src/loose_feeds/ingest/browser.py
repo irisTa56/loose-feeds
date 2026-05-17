@@ -324,10 +324,37 @@ async def _open_page(
     primitive (`page.content()` for rendered HTML, `response.body()` for
     raw bytes) without re-doing the navigation.
 
-    `wait_until="networkidle"` is required for the Cloudflare Turnstile
-    case: the cf_clearance cookie only lands after the challenge JS has
-    finished its subresource chatter. `domcontentloaded` would return
-    too early and the caller would see a still-challenge page.
+    `wait_until="load"` is the right wait condition for our use case.
+    Live-probed alternatives:
+
+      - `networkidle` (500 ms of zero network activity): deadlocks
+        because the route guard installed in `_install_route_guard`
+        aborts every cross-host subresource (image CDNs, Google Fonts,
+        analytics beacons — typical pages have dozens). Each abort
+        registers as network activity, so the 500 ms idle window
+        never opens within the 30 s timeout. This was the prior
+        choice; replaced after observing 30 s timeouts on
+        `lab-brains.as-1.co.jp` even though the page itself loads in
+        under a second.
+      - `domcontentloaded`: fires before SPA-hydrated content has
+        rendered. Works for plain HTML pages and feed XML, but would
+        miss the body on JS-rendered article pages — exactly the
+        case `requires_browser=true` exists for.
+      - `load`: fires after main resources have loaded or errored
+        (aborted resources count as errored). Slow only when many
+        legitimate subresources actually load; for our route-guard-
+        heavy case it's fast because aborts resolve immediately.
+
+    Cloudflare challenge note: the previous comment claimed
+    `networkidle` was required for Turnstile. Live probes against
+    `lab-brains.as-1.co.jp` showed that headless Chromium with
+    Playwright's default `HeadlessChrome` UA cannot solve the
+    challenge regardless of wait condition (no `cf_clearance` is ever
+    issued). With the UA strip in `Components.ensure_browser`,
+    Cloudflare no longer serves a challenge on this class of site, so
+    waiting for the post-challenge reload is moot. Sites that DO
+    serve a challenge despite the UA strip fall under RISK-904 and
+    are operator-unflagged.
     """
     host = _hostname(url)
     if not host:
@@ -339,7 +366,7 @@ async def _open_page(
     try:
         response = await page.goto(
             url,
-            wait_until="networkidle",
+            wait_until="load",
             timeout=http_timeout_sec * 1000.0,
         )
         return page, response

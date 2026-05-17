@@ -27,6 +27,52 @@ logger = logging.getLogger(__name__)
 _BROWSER_STATE_FILENAME = "browser_state.json"
 
 
+def _is_driver_already_closed(exc: BaseException) -> bool:
+    """True iff *exc* indicates the Playwright driver / browser is already gone.
+
+    Two shapes seen in practice during signal-triggered shutdown:
+
+    - `Exception("Connection closed while reading from the driver")`
+      raised by `playwright._impl._transport` when the driver
+      subprocess died before our cleanup ran.
+    - `TargetClosedError("Target page, context or browser has been
+      closed")` when the resource we are addressing is already torn
+      down.
+
+    Matched by message substring rather than `isinstance` against
+    `TargetClosedError` because the transport-layer case is a bare
+    `Exception`, and importing `TargetClosedError` here would defeat
+    the lazy-Playwright-import contract maintained by `ensure_browser`.
+    """
+    msg = str(exc)
+    return "Connection closed" in msg or "Target page, context or browser has been closed" in msg
+
+
+async def _safe_browser_cleanup(coro, *, action: str) -> None:  # noqa: ANN001
+    """Await *coro* swallowing exceptions; log driver-closed at DEBUG, other failures at WARNING.
+
+    Each cleanup step in `Components.close` runs through this helper so
+    one failure never skips the others, and so signal-shutdown noise
+    (the driver receiving the same SIGTERM we did via the process
+    group and dying before us) doesn't masquerade as an actionable
+    error in stderr. Genuine cleanup failures (disk full, permission
+    denied) still surface at WARNING — never ERROR, because there is
+    no caller-side action that could recover.
+    """
+    try:
+        await coro
+    except Exception as exc:  # noqa: BLE001
+        if _is_driver_already_closed(exc):
+            logger.debug("browser cleanup: skipped %s (driver already closed)", action)
+        else:
+            logger.warning(
+                "browser cleanup: failed to %s: %s: %s",
+                action,
+                type(exc).__name__,
+                exc,
+            )
+
+
 @dataclass
 class Components:
     """Runtime components shared across HTTP, MCP, and scheduled jobs.
@@ -183,8 +229,28 @@ class Components:
             # which is exactly the cold-boot semantics we want. On
             # subsequent boots the persisted cf_clearance cookies are
             # loaded automatically (NFR-903).
+            #
+            # `user_agent=` is load-bearing for the Cloudflare-challenged
+            # case. Playwright's default UA contains `HeadlessChrome/<ver>`
+            # which Cloudflare's first-line bot check pattern-matches on
+            # to serve a challenge that headless Chromium cannot solve
+            # (no `cf_clearance` cookie is ever set, ingest deadlocks at
+            # 30 s `networkidle` timeout). Stripping the `Headless` marker
+            # makes Cloudflare skip the challenge entirely — observed in
+            # live probes against `lab-brains.as-1.co.jp` (the canonical
+            # site driving REQ-901). We construct the UA from
+            # `browser.version` so the version stays in sync with whatever
+            # Chromium Playwright bundles; hard-coding would silently
+            # drift toward re-detection as the version ages. macOS
+            # platform string is fixed per CON-902 (Linux deployment is
+            # out of scope).
             context = await browser.new_context(
-                storage_state=str(state_path) if state_path.exists() else None
+                storage_state=str(state_path) if state_path.exists() else None,
+                user_agent=(
+                    f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    f"AppleWebKit/537.36 (KHTML, like Gecko) "
+                    f"Chrome/{browser.version} Safari/537.36"
+                ),
             )
             bundle = BrowserBundle(
                 playwright=playwright,
@@ -229,6 +295,19 @@ class Components:
         `vector` directly, because those have always been closed there
         and the failure modes differ (a Playwright tear-down hang must
         not stall a sqlite close).
+
+        Cleanup is best-effort: each step (persist state, close
+        browser, stop playwright) is independently guarded. A common
+        failure shape is "Connection closed while reading from the
+        driver" — the Playwright driver subprocess receives the same
+        SIGTERM / SIGINT we did via process-group propagation and
+        terminates before our cleanup runs, so every subsequent
+        method call on the bundle fails. That's benign (the resources
+        we wanted to release are gone anyway) and logs at DEBUG.
+        Other failures (disk full on `storage_state`, etc.) are
+        actionable and log at WARNING — never let cleanup errors
+        propagate, because the lifespan caller has nothing to do with
+        them.
         """
         if self._browser is None:
             return
@@ -237,18 +316,16 @@ class Components:
         # shutdown hook firing twice) cannot try to close the same
         # context twice. Pairs with the `is None` short-circuit above.
         self._browser = None
-        try:
-            await bundle.context.storage_state(path=str(bundle.storage_state_path))
-        except Exception:
-            # Persisting state is best-effort: a write error here must
-            # not prevent the browser from being torn down (which would
-            # leak the Chromium process). Log and continue to the
-            # browser close.
-            logger.exception(
-                "failed to persist browser storage_state to %s",
-                bundle.storage_state_path,
-            )
-        try:
-            await bundle.browser.close()
-        finally:
-            await bundle.playwright.stop()
+
+        await _safe_browser_cleanup(
+            bundle.context.storage_state(path=str(bundle.storage_state_path)),
+            action=f"persist browser storage_state to {bundle.storage_state_path}",
+        )
+        await _safe_browser_cleanup(
+            bundle.browser.close(),
+            action="close browser",
+        )
+        await _safe_browser_cleanup(
+            bundle.playwright.stop(),
+            action="stop playwright driver",
+        )

@@ -145,14 +145,21 @@ class _FakeContext:
 
 
 class _FakeBrowser:
+    # Mirrors `playwright.async_api.Browser.version` — a property real
+    # Playwright exposes as `<chromium-version>` (e.g. "147.0.7727.15").
+    # `ensure_browser` interpolates this into the User-Agent override so
+    # the UA's Chrome version stays in sync with the bundled Chromium.
+    version = "147.0.7727.15"
+
     def __init__(self, context: _FakeContext) -> None:
         self._context = context
         self.closed = False
 
     async def new_context(self, **kwargs: Any) -> _FakeContext:
-        # The kwargs are inspected by ensure_browser's storage_state arg —
-        # surfacing them lets one test assert "no path passed on cold
-        # boot" vs "path passed on warm boot".
+        # The kwargs are inspected by ensure_browser's storage_state /
+        # user_agent args — surfacing them lets one test assert "no
+        # path passed on cold boot" vs "path passed on warm boot", and
+        # the UA-strip test asserts `Headless` is absent.
         self.last_new_context_kwargs = kwargs
         return self._context
 
@@ -303,6 +310,122 @@ async def test_ensure_browser_cold_boot_passes_no_storage_state(
     await components.ensure_browser()
 
     assert browser.last_new_context_kwargs["storage_state"] is None
+
+
+async def test_ensure_browser_strips_headless_marker_from_ua(
+    components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-901-investigation: Playwright's default UA contains
+    `HeadlessChrome/<version>`, which Cloudflare's first-line bot check
+    pattern-matches on to serve an unsolvable challenge. The fix is to
+    override the UA at `new_context` time so the `Headless` marker is
+    gone. Verified live against `lab-brains.as-1.co.jp` — without this
+    override, headless Playwright deadlocks at the 30 s `networkidle`
+    timeout because `cf_clearance` is never issued.
+
+    Pin two properties:
+
+    1. `Headless` is NOT in the UA string (the load-bearing detail).
+    2. The Chromium version from `browser.version` IS in the UA
+       string. Hard-coding a version would silently drift toward
+       re-detection as the bundled Chromium ages; this assertion
+       catches a regression that replaces the dynamic version with a
+       string literal."""
+    _, _, browser, _, _ = _install_fake_playwright(monkeypatch)
+
+    await components.ensure_browser()
+
+    ua = browser.last_new_context_kwargs["user_agent"]
+    assert "Headless" not in ua, f"UA must not contain 'Headless', got {ua!r}"
+    assert browser.version in ua, (
+        f"UA must include the live Chromium version {browser.version!r}, got {ua!r}"
+    )
+
+
+async def test_close_swallows_driver_closed_errors(
+    components: Components, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Signal-triggered shutdown often kills the Playwright driver
+    subprocess before our cleanup runs (uvicorn / launchd propagate
+    SIGTERM through the process group). Every subsequent method call
+    on the bundle then fails with `Connection closed while reading
+    from the driver`. `close` must:
+
+      1. Run all three steps (`storage_state` / `browser.close` /
+         `playwright.stop`) independently — one failure cannot skip
+         the others.
+      2. NOT propagate the exception, since the lifespan caller has
+         no recovery action.
+      3. Log at DEBUG (not ERROR), so a normal shutdown does not
+         leave a scary traceback in stderr.
+
+    Reproduce by making each fake API call raise the exact transport
+    exception Playwright raises in this scenario, then assert close
+    returns cleanly and no WARNING/ERROR log was emitted."""
+    import logging
+
+    _, _, browser, context, _ = _install_fake_playwright(monkeypatch)
+    await components.ensure_browser()
+
+    closed_msg = "Connection closed while reading from the driver"
+
+    async def raise_closed(*_: Any, **__: Any) -> None:
+        raise Exception(f"BrowserContext.storage_state: {closed_msg}")
+
+    async def raise_closed_browser() -> None:
+        raise Exception(f"Browser.close: {closed_msg}")
+
+    async def raise_closed_pw() -> None:
+        raise Exception(f"Playwright.stop: {closed_msg}")
+
+    context.storage_state = raise_closed  # type: ignore[method-assign]
+    browser.close = raise_closed_browser  # type: ignore[method-assign]
+    # `_FakePlaywright` is what ensure_browser stores as bundle.playwright.
+    bundle = components._browser
+    assert bundle is not None
+    bundle.playwright.stop = raise_closed_pw  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.DEBUG, logger="loose_feeds.domain.components"):
+        await components.close()
+
+    # No WARNING or ERROR records — the driver-closed shape is
+    # demoted to DEBUG and shutdown completes silently.
+    elevated = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not elevated, f"expected no WARNING/ERROR; got {[r.message for r in elevated]}"
+    # All three steps ran (each one's DEBUG message appeared).
+    debug_msgs = [r.message for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any("persist browser storage_state" in m for m in debug_msgs)
+    assert any("close browser" in m for m in debug_msgs)
+    assert any("stop playwright" in m for m in debug_msgs)
+
+
+async def test_close_logs_non_driver_failures_at_warning(
+    components: Components, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cleanup failures that are NOT the driver-already-closed shape
+    (e.g., disk full while persisting storage_state) are actionable —
+    log at WARNING so the operator notices, but still do not propagate
+    so the rest of cleanup runs and the lifespan returns cleanly."""
+    import logging
+
+    _, _, browser, context, _ = _install_fake_playwright(monkeypatch)
+    await components.ensure_browser()
+
+    async def raise_disk_full(*_: Any, **__: Any) -> None:
+        raise OSError("No space left on device")
+
+    context.storage_state = raise_disk_full  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.DEBUG, logger="loose_feeds.domain.components"):
+        await components.close()  # must NOT raise
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("persist browser storage_state" in r.message for r in warnings), (
+        f"expected a WARNING about storage_state persistence, got {[r.message for r in caplog.records]}"
+    )
+    # `browser.close` and `playwright.stop` still ran successfully
+    # because each step is independently guarded.
+    assert browser.closed is True
 
 
 async def test_close_clears_browser_slot_before_awaiting(

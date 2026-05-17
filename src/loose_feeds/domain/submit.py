@@ -2,11 +2,17 @@ import logging
 import sqlite3
 import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
+from loose_feeds.config.sites import load_sites
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.url import canonicalize
+from loose_feeds.ingest.browser import (
+    BrowserFetchError,
+    fetch_and_extract_via_browser,
+)
 from loose_feeds.ingest.extract import fetch_and_extract
 from loose_feeds.ingest.pipeline import article_id_for
 
@@ -33,21 +39,60 @@ class SubmitExcludedError(SubmitError):
     """
 
 
-# TODO(RISK-005): SSRF surface. `url` reaches httpx with no allow/deny list,
-# so a caller on the loopback bind can still reach other localhost services
-# (Redis, internal admin UIs, cloud metadata at 169.254.169.254). A future
-# hardening pass should add `_is_safe_url` here so HTTP and MCP both inherit
-# the check.
+def _matched_site_requires_browser(url: str, components: Components) -> bool:
+    """Look up the registered site (if any) for *url* and report its flag.
+
+    REQ-910 / TASK-917: submit accepts arbitrary URLs (PAT-002), so a
+    paste with no matching `sites.toml` row continues through the httpx
+    path. Spinning up Playwright for every untrusted paste would defeat
+    NFR-901 — only URLs whose host matches a flagged registered site go
+    through the browser. Host match is exact + case-insensitive: a
+    submit for `https://EXAMPLE.com/a` against a registered `example.com`
+    site uses the browser path.
+
+    `sites.toml` is re-read on every submit call by design — the file
+    is rewritten by `add_site` / `delete_site`, and the submit path must
+    pick up changes within the same process lifetime without a restart.
+    Cost is one small TOML parse; submit is not on a hot path.
+    """
+    if components.sites_toml_path is None:
+        return False
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return False
+    for site in load_sites(components.sites_toml_path):
+        for site_url in (site.feed_url, site.index_url):
+            if not site_url:
+                continue
+            if (urlsplit(site_url).hostname or "").lower() == host:
+                return site.requires_browser
+    return False
+
+
+# TODO(RISK-005): SSRF surface (httpx path only). `url` reaches httpx with
+# no allow/deny list, so a caller on the loopback bind can still reach
+# other localhost services (Redis, internal admin UIs, cloud metadata at
+# 169.254.169.254). The browser dispatch path picked up via
+# `_matched_site_requires_browser` is already protected by the
+# `ingest/browser.py` allowlist (REQ-913); only the httpx fallback below
+# is unguarded.
 async def submit_url(
     url: str,
     components: Components,
     *,
     source_hint: str | None = None,
+    http_timeout_sec: float = 30.0,
 ) -> SubmitResult:
     """Synchronously fetch, embed, and persist a URL with status="pending"
     so user-submitted URLs flow through the same recommender pass as
     RSS-ingested ones (PAT-002). Re-submitting a known URL is a no-op that
     returns the existing article id.
+
+    `http_timeout_sec` is only consulted on the browser-dispatch branch
+    (TASK-917). The httpx branch reads the timeout from `components.http_client`
+    which is configured by the caller; defaulting to 30.0 matches the
+    `AppSettings.http_timeout_sec` default so a caller that forgets to
+    thread it does not silently shorten the browser-side budget.
     """
     canon = canonicalize(url)
     if components.meta.is_excluded(canon):
@@ -63,10 +108,26 @@ async def submit_url(
         components.meta.clear_failure(canon)
         return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
 
-    try:
-        text = await fetch_and_extract(url, client=components.http_client)
-    except httpx.HTTPError as exc:
-        raise SubmitError(f"fetch failed for {url}") from exc
+    # REQ-910: dispatch on the matched site's `requires_browser` flag.
+    # Unmatched URLs continue through httpx (PAT-002 untrusted-paste
+    # case). The two transports map their failure shape to `SubmitError`
+    # identically — `BrowserFetchError` is the browser-side analog of
+    # `httpx.HTTPError` and is wrapped the same way.
+    use_browser = _matched_site_requires_browser(url, components)
+    if use_browser:
+        try:
+            text = await fetch_and_extract_via_browser(
+                url,
+                components=components,
+                http_timeout_sec=http_timeout_sec,
+            )
+        except BrowserFetchError as exc:
+            raise SubmitError(f"browser fetch failed for {url}") from exc
+    else:
+        try:
+            text = await fetch_and_extract(url, client=components.http_client)
+        except httpx.HTTPError as exc:
+            raise SubmitError(f"fetch failed for {url}") from exc
     if not text.strip():
         raise SubmitError(f"no extractable content at {url}")
 

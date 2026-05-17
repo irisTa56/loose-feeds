@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +16,15 @@ from loose_feeds.store.vector import VectorStore
 
 if TYPE_CHECKING:
     from loose_feeds.domain.prefilter import CentroidPayload
+    from loose_feeds.ingest.browser import BrowserBundle
     from loose_feeds.store.sqlite import Anchor
+
+logger = logging.getLogger(__name__)
+
+# Filename for the persisted Playwright `storage_state` blob inside
+# `data_dir`. Centralized here so `ensure_browser` and `close` cannot drift
+# from each other or from the ops-doc reference (NFR-903 / TASK-926).
+_BROWSER_STATE_FILENAME = "browser_state.json"
 
 
 @dataclass
@@ -39,12 +49,31 @@ class Components:
     embedder: Embedder
     http_client: httpx.AsyncClient
     sites_toml_path: Path | None = None
+    # `data_dir` is the same Path the surrounding stores were built against
+    # (`meta` lives at `data_dir / loose-feeds.db`, etc.). Captured here so
+    # `ensure_browser` can locate `browser_state.json` without needing the
+    # full `AppSettings`. Optional because tests routinely build a
+    # `Components` from fakes that have no on-disk home — `ensure_browser`
+    # raises if it is unset, so the only path that needs it is the live
+    # browser launch.
+    data_dir: Path | None = None
 
     _centroid_payload: CentroidPayload | None = field(default=None, init=False, repr=False)
     _centroid_loaded: bool = field(default=False, init=False, repr=False)
     _anchors: list[tuple[Anchor, list[float]]] | None = field(default=None, init=False, repr=False)
     _centroid_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _anchors_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # REQ-905: lazy Playwright bundle. `None` until `ensure_browser` is
+    # called the first time. Stays `None` for the lifetime of the process
+    # if no `requires_browser=True` site ever fires (NFR-901).
+    _browser: BrowserBundle | None = field(default=None, init=False, repr=False)
+    # `asyncio.Lock` rather than `threading.Lock` because every caller of
+    # `ensure_browser` is on the FastAPI / scheduler event loop — the
+    # ingest pipeline is fully async and the dispatch points all `await`.
+    # The centroid / anchors locks above are `threading.Lock` only because
+    # the prefilter is called synchronously from MCP tools that run on a
+    # different thread; the browser path has no such caller.
+    _browser_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def get_centroid(self) -> CentroidPayload:
         """Return the cached centroid payload, computing on first call.
@@ -100,3 +129,126 @@ class Components:
     def invalidate_anchor_cache(self) -> None:
         with self._anchors_lock:
             self._anchors = None
+
+    async def ensure_browser(self) -> BrowserBundle:
+        """Return the live `BrowserBundle`, launching Playwright on first call.
+
+        Implements REQ-905. The double-checked pattern (no-lock fast path,
+        then lock + re-check) avoids the cost of acquiring the lock on
+        every dispatch while still preventing two concurrent first-calls
+        from launching two Chromium processes. The second check inside
+        the lock is load-bearing — without it the second waiter would
+        overwrite the bundle the first waiter just built.
+
+        Layering note: this method is the one place where `domain/`
+        imports from `ingest/` at runtime (the lazy import below). The
+        usual rule is the reverse (ingest depends on domain primitives).
+        The exception is acceptable here because (a) the import is
+        lazy, so the module-level dependency graph stays domain →
+        nothing; (b) `BrowserBundle` is a passive data container with
+        no framework coupling — the kind of object that could live in
+        either layer; (c) REQ-905 explicitly puts the lifecycle hook
+        on `Components` so a future refactor that moves `BrowserBundle`
+        into `domain/` is fine but not required to satisfy the
+        architectural rule today.
+        """
+        if self._browser is not None:
+            return self._browser
+        async with self._browser_lock:
+            if self._browser is not None:
+                return self._browser
+            if self.data_dir is None:
+                raise RuntimeError(
+                    "Components.ensure_browser requires data_dir to be set "
+                    "(needed for browser_state.json persistence per NFR-903)"
+                )
+            # Local import: keeps the Playwright dependency strictly
+            # opt-in. A `Components` instance whose `requires_browser`
+            # sites all stay unflagged never executes this import, so
+            # `mise run pre-commit` on a machine without the `browser`
+            # extra installed still passes (CON-903 / NFR-901).
+            from playwright.async_api import async_playwright
+
+            from loose_feeds.ingest.browser import (
+                BrowserBundle,
+                _install_route_guard,
+                compute_allowed_hosts,
+            )
+
+            state_path = self.data_dir / _BROWSER_STATE_FILENAME
+            playwright = await async_playwright().start()
+            browser = await playwright.chromium.launch()
+            # `storage_state=` accepts a path that may not exist on first
+            # run — Playwright treats absence as "start with empty state",
+            # which is exactly the cold-boot semantics we want. On
+            # subsequent boots the persisted cf_clearance cookies are
+            # loaded automatically (NFR-903).
+            context = await browser.new_context(
+                storage_state=str(state_path) if state_path.exists() else None
+            )
+            bundle = BrowserBundle(
+                playwright=playwright,
+                browser=browser,
+                context=context,
+                storage_state_path=state_path,
+                allowed_hosts=compute_allowed_hosts(self.sites_toml_path),
+            )
+            # REQ-913 layer 2: install the per-request route guard before
+            # the bundle is published, so the first `fetch_via_browser`
+            # call cannot race ahead of the SSRF wiring.
+            await _install_route_guard(bundle)
+            self._browser = bundle
+            return self._browser
+
+    def refresh_browser_allowlist(self) -> None:
+        """Re-derive `bundle.allowed_hosts` from the current `sites.toml`.
+
+        Called after `add_site` / `delete_site` so a freshly registered
+        `requires_browser=True` site is allowed by the route guard on the
+        next ingest tick without a process restart. A no-op when no
+        browser has been launched.
+        """
+        if self._browser is None:
+            return
+        from loose_feeds.ingest.browser import compute_allowed_hosts
+
+        self._browser.allowed_hosts = compute_allowed_hosts(self.sites_toml_path)
+
+    async def close(self) -> None:
+        """Tear down the Playwright bundle if one was started.
+
+        REQ-906: persists `storage_state` back to disk via
+        `context.storage_state(path=...)` so anti-bot cookies survive
+        across process restarts. Idempotent — calling `close` when no
+        bundle was ever built (the common case for an `httpx`-only
+        deployment) is a no-op.
+
+        Only owns the browser bundle, not the other resources. The
+        lifespan handler in `api/app.py` and the `main` block in
+        `mcp/server.py` continue to close `http_client` / `meta` /
+        `vector` directly, because those have always been closed there
+        and the failure modes differ (a Playwright tear-down hang must
+        not stall a sqlite close).
+        """
+        if self._browser is None:
+            return
+        bundle = self._browser
+        # Clear the slot before awaiting so a re-entrant call (e.g. a
+        # shutdown hook firing twice) cannot try to close the same
+        # context twice. Pairs with the `is None` short-circuit above.
+        self._browser = None
+        try:
+            await bundle.context.storage_state(path=str(bundle.storage_state_path))
+        except Exception:
+            # Persisting state is best-effort: a write error here must
+            # not prevent the browser from being torn down (which would
+            # leak the Chromium process). Log and continue to the
+            # browser close.
+            logger.exception(
+                "failed to persist browser storage_state to %s",
+                bundle.storage_state_path,
+            )
+        try:
+            await bundle.browser.close()
+        finally:
+            await bundle.playwright.stop()

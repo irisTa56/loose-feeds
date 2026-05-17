@@ -372,16 +372,15 @@ async def test_ingest_routes_scrape_site(
         assert before <= (a.fetched_at or -1) <= after
 
 
-async def test_ingest_browser_dispatch_stub_raises(
+async def test_ingest_browser_dispatch_raises_without_components(
     stores: tuple[MetadataStore, LanceVectorStore],
 ) -> None:
-    """REQ-908 / TASK-903 (Phase 1 scaffolding): a `requires_browser=True`
-    site short-circuits before the httpx fetch path and raises
-    `NotImplementedError`, confirming the dispatch wiring is in place. Phase
-    3 (TASK-916) replaces the stub with the real browser fetcher and this
-    test is updated to assert the success path instead. Pinning the stub
-    now ensures Phase 3 cannot accidentally land without flipping the
-    dispatch (we'd see this test stop raising)."""
+    """REQ-908: `requires_browser=True` cannot fall back to httpx — that
+    would silently defeat the operator's opt-in. When `run_ingest` is
+    called without `components=`, a flagged site raises a clear error
+    instead. Production callers (scheduler, manual-ingest route) always
+    pass `components`; this test pins the failure shape for the
+    misuse-by-omission case."""
     meta, vec = stores
     site = SiteConfig(
         id="ex",
@@ -389,9 +388,8 @@ async def test_ingest_browser_dispatch_stub_raises(
         feed_url="https://example.com/feed.xml",
         requires_browser=True,
     )
-    # No transport needed — dispatch refuses before any HTTP call.
     async with httpx.AsyncClient() as client:
-        with pytest.raises(NotImplementedError, match="REQ-908"):
+        with pytest.raises(RuntimeError, match="requires_browser=true"):
             await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
 
 

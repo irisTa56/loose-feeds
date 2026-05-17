@@ -33,6 +33,7 @@ from loose_feeds.domain.sites import (
     list_sites,
     update_site,
 )
+from loose_feeds.ingest.browser import BrowserFetchError, probe_via_browser
 
 router = APIRouter(prefix="/api/sites")
 
@@ -211,7 +212,7 @@ def get_sites(
 
 
 @router.post("", response_model=SiteOut, status_code=201)
-def post_site(
+async def post_site(
     body: SiteEntryInput,
     state: Annotated[AppState, Depends(get_state)],
 ) -> SiteOut:
@@ -220,10 +221,32 @@ def post_site(
     # second validation pass here. The model's `feed_url` validator also
     # canonicalizes the URL (PAT-004) so the value reaches `add_site` already
     # normalized.
+    if body.requires_browser:
+        # REQ-912 / TASK-918: verify the URL is fetchable via the browser
+        # path BEFORE persisting. The discover-side SSRF guard
+        # (`_safe_fetch` / `_check_safe_host`) does NOT cover Playwright —
+        # the route-handler allowlist in `ingest/browser.py` does, and
+        # `probe_via_browser` exercises it. A probe failure surfaces as
+        # 502 via `BrowserFetchError`-as-mapped-by-domain-discover
+        # parallel; persisting a row whose URL the browser cannot reach
+        # would leave ingest immediately failing on the next tick.
+        probe_url = body.feed_url or body.index_url
+        try:
+            await probe_via_browser(
+                probe_url,
+                components=state.components,
+                http_timeout_sec=state.settings.http_timeout_sec,
+            )
+        except BrowserFetchError as exc:
+            raise HTTPException(status_code=502, detail=f"browser probe failed: {exc}") from exc
     try:
         site = add_site(body, state.components)
     except SiteAlreadyExistsError as exc:
         raise map_site_error(exc) from exc
+    # REQ-913: refresh the browser allowlist so the just-registered host
+    # is permitted on the next ingest tick without a process restart.
+    # No-op when no browser was ever launched.
+    state.components.refresh_browser_allowlist()
     return _site_to_out(site)
 
 
@@ -249,3 +272,8 @@ def delete_site_route(
         delete_site(site_id, state.components)
     except SiteNotFoundError as exc:
         raise map_site_error(exc) from exc
+    # REQ-913: shrink the browser allowlist so a deleted site's host no
+    # longer slips through the route guard. Paired with the add-side
+    # refresh in `post_site`. Safe to call unconditionally — no-op when
+    # no browser was ever launched.
+    state.components.refresh_browser_allowlist()

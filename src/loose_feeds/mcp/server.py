@@ -19,6 +19,7 @@ from loose_feeds.domain.state_machine import (
 from loose_feeds.domain.submit import SubmitError
 from loose_feeds.domain.submit import submit_url as submit_url_domain
 from loose_feeds.embed.base import build_embedder
+from loose_feeds.ingest.browser import require_playwright_if_needed
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import Article, MetadataStore, StaleStateError
 from loose_feeds.store.vector import LanceVectorStore
@@ -281,6 +282,11 @@ def main() -> None:
     )
     settings = AppSettings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+    # TASK-910 / CON-903: same `requires_browser` startup gate as
+    # `api/app.py::_build_default_components`. Both entry points must
+    # share the check because either can hit `requires_browser=True` on
+    # `sites.toml` without the optional extra installed.
+    require_playwright_if_needed(settings.resolved_sites_toml_path)
     embedder = build_embedder(settings)
     # Stores assume migrations have already run against `data_dir`.
     run_migrations(settings.data_dir, dim=embedder.dim)
@@ -296,6 +302,7 @@ def main() -> None:
         embedder=embedder,
         http_client=http_client,
         sites_toml_path=settings.resolved_sites_toml_path,
+        data_dir=settings.data_dir,
     )
     # RISK-702: validate persisted anchors against the live embedder dim at
     # startup so a mismatch aborts the process here, not on the first
@@ -306,13 +313,20 @@ def main() -> None:
         server.run(transport="stdio")
     finally:
         # `server.run` blocks on its own event loop and tears it down before
-        # returning, so we are back in sync context. Spin up a fresh loop just
-        # to drive `AsyncClient.aclose()` — leaking the client otherwise emits
-        # a ResourceWarning on every shutdown.
+        # returning, so we are back in sync context. Spin up a fresh loop to
+        # drive the async closers — both the http client and the Playwright
+        # bundle need it — so we coalesce them into one `asyncio.run` rather
+        # than booting the loop twice.
+        async def _aclose() -> None:
+            # REQ-906: persist browser storage_state and tear down the
+            # Chromium process. No-op when no browser was ever launched.
+            await components.close()
+            await http_client.aclose()
+
         try:
-            asyncio.run(http_client.aclose())
+            asyncio.run(_aclose())
         except Exception:  # noqa: BLE001
-            logger.exception("failed to close http client during shutdown")
+            logger.exception("failed to close async resources during shutdown")
         meta.close()
         vector.close()
 

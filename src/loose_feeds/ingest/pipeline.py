@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import enum
 import hashlib
 import logging
 import sqlite3
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -11,11 +14,19 @@ from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.embed.base import Embedder
+from loose_feeds.ingest.browser import (
+    fetch_and_extract_via_browser,
+    fetch_feed_via_browser,
+    fetch_scrape_via_browser,
+)
 from loose_feeds.ingest.extract import fetch_and_extract
 from loose_feeds.ingest.rss import FeedEntry, fetch_feed
 from loose_feeds.ingest.scrape import fetch_scrape
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import VectorStore
+
+if TYPE_CHECKING:
+    from loose_feeds.domain.components import Components
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +120,14 @@ class _Context:
     # Backoff base derived from the caller's scheduler interval — see the
     # `_FAILURE_BACKOFF_MAX_SECONDS` block comment for the coupling.
     backoff_base_seconds: int
+    # `components` is required only on the browser-dispatch path
+    # (REQ-908): the per-article `_safe_extract` and `fetch_feed_via_browser`
+    # / `fetch_scrape_via_browser` all reach Playwright through
+    # `components.ensure_browser()`. The httpx path never touches it. Tests
+    # that exercise only the httpx path can omit `components` and the
+    # site-level dispatch will short-circuit before any browser call.
+    components: Components | None = None
+    http_timeout_sec: float = DEFAULT_HTTP_TIMEOUT_SEC
 
 
 async def run_ingest(
@@ -119,7 +138,9 @@ async def run_ingest(
     *,
     ingest_interval_sec: int = DEFAULT_INGEST_INTERVAL_SEC,
     max_article_age_days: int | None = DEFAULT_MAX_ARTICLE_AGE_DAYS,
+    http_timeout_sec: float = DEFAULT_HTTP_TIMEOUT_SEC,
     http_client: httpx.AsyncClient | None = None,
+    components: Components | None = None,
 ) -> IngestReport:
     """Run one ingest pass: feed fetch -> entry enumeration -> dedupe ->
     extract -> embed -> persist (status="pending"). Re-ingest of the same
@@ -142,6 +163,8 @@ async def run_ingest(
         embedder=embedder,
         http_client=http_client,
         backoff_base_seconds=ingest_interval_sec,
+        components=components,
+        http_timeout_sec=http_timeout_sec,
     )
 
     fetched = 0
@@ -150,22 +173,40 @@ async def run_ingest(
         for site in sites:
             # REQ-908: dispatch fans out across the cross-product of
             # backing-shape (REQ-304) and transport (REQ-901). The browser
-            # branch is intentionally `NotImplementedError` in this phase —
-            # Phase 1 (GOAL-901) ships the contract surface; Phase 3
-            # (GOAL-903 / TASK-916) replaces the stubs with calls into
-            # `ingest/browser.py`. Failure mapping (REQ-909) is wired at
-            # `_safe_fetch` / `_safe_extract` once those exist.
-            if site.kind == "scrape":
-                if site.requires_browser:
-                    raise NotImplementedError("browser path not yet wired (REQ-908)")
+            # path needs `components` so it can reach Playwright via
+            # `ensure_browser`; a flagged site with `components=None`
+            # cannot run and raises explicitly (better than silently
+            # falling back to httpx, which would defeat the point of the
+            # flag).
+            if site.requires_browser:
+                if components is None:
+                    raise RuntimeError(
+                        f"site {site.id!r} has requires_browser=true but run_ingest "
+                        "was called without `components=`; the browser path needs "
+                        "Components.ensure_browser to reach Playwright"
+                    )
+                if site.kind == "scrape":
+                    entries = await fetch_scrape_via_browser(
+                        site,
+                        meta,
+                        components=components,
+                        http_timeout_sec=http_timeout_sec,
+                    )
+                else:
+                    entries = await fetch_feed_via_browser(
+                        site,
+                        meta,
+                        components=components,
+                        http_timeout_sec=http_timeout_sec,
+                        max_article_age_days=max_article_age_days,
+                    )
+            elif site.kind == "scrape":
                 # Scrape entries have no `published_at` (URL-pattern enumeration
                 # cannot derive one), so `max_article_age_days` is a no-op here
                 # by construction — the filter only drops entries with a
                 # parseable date.
                 entries = await fetch_scrape(site, meta, client=http_client)
             else:
-                if site.requires_browser:
-                    raise NotImplementedError("browser path not yet wired (REQ-908)")
                 entries = await fetch_feed(
                     site,
                     meta,
@@ -243,7 +284,7 @@ async def _process_entry(
         ):
             return _Outcome.SKIPPED
 
-    text = await _safe_extract(entry, ctx.http_client, site=site)
+    text = await _safe_extract(entry, ctx, site=site)
     if text is None:
         ctx.meta.record_failure(canon, "extract")
         return _Outcome.FAILED
@@ -296,28 +337,40 @@ async def _process_entry(
 
 async def _safe_extract(
     entry: FeedEntry,
-    client: httpx.AsyncClient,
+    ctx: _Context,
     *,
     site: SiteConfig,
 ) -> str | None:
-    # `fetch_and_extract` propagates `httpx.HTTPError` (REQ-411 — connect / read
-    # / 4xx / 5xx all surface here rather than being silently rewritten into a
-    # feed-snippet embedding). An empty extraction returns `""`, not a
-    # feed-side substitute, so `_process_entry`'s `if not text.strip()` arm
-    # classifies it as `"empty"` (REQ-412). The broad `except` is the
-    # per-entry loop guard — one bad URL must not kill the loop — pre-existing
-    # since the pipeline was first written, retained because narrowing it
-    # would silently rebreak the connect-error path that lacks a dedicated
-    # test today.
+    """Per-article body extraction with site-level transport dispatch.
+
+    Both branches share the failure shape (REQ-909): an exception
+    returns `None` → caller records `_Outcome.FAILED` with
+    `last_error="extract"`; an empty string propagates unchanged so the
+    caller's `if not text.strip()` arm classifies it as `"empty"`
+    (REQ-412). The broad `except` is the per-entry loop guard — one bad
+    URL must not kill the loop — retained for both transports so the
+    failure boundary is uniform.
+    """
     if site.requires_browser:
-        # REQ-908 / REQ-909: dispatch surface for the Playwright path.
-        # Phase 3 (TASK-912 / TASK-916) replaces this stub with
-        # `fetch_and_extract_via_browser`; failure mapping then routes
-        # `BrowserFetchError` to `record_failure(canon, "extract")` and an
-        # empty rendered body to `record_failure(canon, "empty")`.
-        raise NotImplementedError("browser path not yet wired (REQ-908)")
+        if ctx.components is None:
+            logger.error(
+                "extract for %s: site %s flagged requires_browser but "
+                "ctx.components is unset; failing the entry",
+                entry.url,
+                site.id,
+            )
+            return None
+        try:
+            return await fetch_and_extract_via_browser(
+                entry.url,
+                components=ctx.components,
+                http_timeout_sec=ctx.http_timeout_sec,
+            )
+        except Exception:  # noqa: BLE001 — same loop-guard rationale as httpx path
+            logger.exception("browser extract failed for %s", entry.url)
+            return None
     try:
-        return await fetch_and_extract(entry.url, client=client)
+        return await fetch_and_extract(entry.url, client=ctx.http_client)
     except Exception:  # noqa: BLE001 — never let one entry kill the loop
         logger.exception("extract failed for %s", entry.url)
         return None

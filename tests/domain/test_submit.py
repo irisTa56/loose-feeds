@@ -70,6 +70,76 @@ async def ok_components(tmp_path: Path) -> AsyncIterator[Components]:
         c.vector.close()
 
 
+async def test_submit_url_dispatches_to_browser_for_matched_flagged_site(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-910 / TASK-917: when a submitted URL matches a registered
+    `requires_browser=true` site by host, the browser fetcher is called
+    and the httpx fallback is NOT. Pins the dispatch — without this, a
+    Cloudflare-challenged site whose article URL gets pasted into the
+    submit form would silently fall through to httpx and 403."""
+    sites_toml = tmp_path / "sites.toml"
+    sites_toml.write_text(
+        '[[site]]\nid = "ex"\nname = "Ex"\n'
+        'feed_url = "https://example.test/feed.xml"\n'
+        "requires_browser = true\n",
+        encoding="utf-8",
+    )
+    c = _build_components(tmp_path, _fail_transport())
+    c.sites_toml_path = sites_toml
+    seen: dict[str, object] = {}
+
+    async def fake_browser_fetch(url: str, **kwargs: object) -> str:
+        seen["url"] = url
+        seen.update(kwargs)
+        return "rendered body text long enough for trafilatura passthrough"
+
+    monkeypatch.setattr(
+        "loose_feeds.domain.submit.fetch_and_extract_via_browser",
+        fake_browser_fetch,
+    )
+    try:
+        result = await submit_url(
+            "https://example.test/some-article",
+            c,
+            http_timeout_sec=12.5,
+        )
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
+    assert result.created is True
+    assert seen["url"] == "https://example.test/some-article"
+    assert seen["http_timeout_sec"] == 12.5
+
+
+async def test_submit_url_unmatched_url_uses_httpx_even_with_flagged_sites(
+    tmp_path: Path,
+) -> None:
+    """PAT-002 untrusted-paste: submit accepts arbitrary URLs. A paste
+    for an unregistered host must continue through httpx, not spin up
+    Playwright (NFR-901). Without this guarantee the submit endpoint
+    becomes a free-Chromium service for arbitrary URLs."""
+    sites_toml = tmp_path / "sites.toml"
+    sites_toml.write_text(
+        '[[site]]\nid = "ex"\nname = "Ex"\n'
+        'feed_url = "https://flagged.test/feed.xml"\n'
+        "requires_browser = true\n",
+        encoding="utf-8",
+    )
+    c = _build_components(tmp_path, _ok_transport())
+    c.sites_toml_path = sites_toml
+    try:
+        # Submitted host is `other.example` — not in sites.toml — so the
+        # httpx mock handler fires and produces PAGE_HTML.
+        result = await submit_url("https://other.example/some-article", c)
+        assert result.created is True
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
+
+
 async def test_submit_url_inserts_as_pending(ok_components: Components) -> None:
     result = await submit_url("https://example.com/x", ok_components)
     assert result.created is True

@@ -5,10 +5,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.config.sites import load_sites
-from loose_feeds.embed.base import Embedder
+from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import run_ingest
-from loose_feeds.store.sqlite import MetadataStore
-from loose_feeds.store.vector import VectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -17,10 +15,15 @@ JOB_ID = "ingest"
 
 def make_ingest_job(
     settings: AppSettings,
-    meta: MetadataStore,
-    vector: VectorStore,
-    embedder: Embedder,
+    components: Components,
 ) -> Callable[[], Awaitable[None]]:
+    """Build the per-tick scheduler callable.
+
+    Takes `Components` rather than `(meta, vector, embedder)` so the
+    browser-dispatch path (REQ-908) can reach `Components.ensure_browser`
+    without threading a separate kwarg through the pipeline. The httpx
+    path uses only `components.meta` / `.vector` / `.embedder`, so this
+    is a strict superset of the old signature."""
     # Closure-local memo of the previous tick's site id set so the runner can
     # log when operators add/remove entries between ticks (REQ-008). No
     # caching of the parsed `sites.toml` itself — `load_sites` re-reads on
@@ -38,12 +41,15 @@ def make_ingest_job(
             logger.warning("ingest skipped: no sites configured")
             return
         report = await run_ingest(
-            meta,
-            vector,
-            embedder,
+            components.meta,
+            components.vector,
+            components.embedder,
             sites,
             ingest_interval_sec=settings.ingest_interval_sec,
             max_article_age_days=settings.max_article_age_days,
+            http_timeout_sec=settings.http_timeout_sec,
+            http_client=components.http_client,
+            components=components,
         )
         logger.info("ingest complete: %s", report.format_summary())
 
@@ -53,16 +59,10 @@ def make_ingest_job(
 class IngestScheduler:
     """APScheduler wrapper started/stopped within the FastAPI lifespan."""
 
-    def __init__(
-        self,
-        settings: AppSettings,
-        meta: MetadataStore,
-        vector: VectorStore,
-        embedder: Embedder,
-    ) -> None:
+    def __init__(self, settings: AppSettings, components: Components) -> None:
         self._settings = settings
         self._scheduler = AsyncIOScheduler()
-        self._job = make_ingest_job(settings, meta, vector, embedder)
+        self._job = make_ingest_job(settings, components)
 
     def start(self) -> None:
         if not self._settings.scheduler_enabled:

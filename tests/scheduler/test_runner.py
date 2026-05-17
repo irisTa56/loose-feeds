@@ -10,12 +10,14 @@ loop matches the production calling pattern and avoids the ResourceWarning
 chain (socketpair + unclosed event loop).
 """
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
+import httpx
 import pytest
 
-from loose_feeds.config.settings import AppSettings
+from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
+from loose_feeds.domain.components import Components
 from loose_feeds.scheduler.runner import IngestScheduler, make_ingest_job
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
@@ -24,41 +26,51 @@ from tests.conftest import FakeEmbedder
 
 
 @pytest.fixture
-def stores(tmp_path: Path) -> Iterator[tuple[MetadataStore, LanceVectorStore]]:
+async def components(tmp_path: Path) -> AsyncIterator[Components]:
+    """`Components` bundle wired to tmp-path-backed stores.
+
+    The scheduler's new contract (Phase 3 / TASK-916) takes `Components`
+    directly so the browser-dispatch path can reach `ensure_browser`.
+    Building one here also covers the httpx-path tests because every
+    field the old fixture exposed is reachable via the bundle."""
     run_migrations(tmp_path, dim=FakeEmbedder.dim)
     meta = MetadataStore(tmp_path / "loose-feeds.db")
     vec = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
+    client = httpx.AsyncClient(headers=DEFAULT_HTTP_HEADERS)
+    c = Components(
+        meta=meta,
+        vector=vec,
+        embedder=FakeEmbedder(),
+        http_client=client,
+        sites_toml_path=tmp_path / "sites.toml",
+        data_dir=tmp_path,
+    )
     try:
-        yield meta, vec
+        yield c
     finally:
+        await client.aclose()
         meta.close()
         vec.close()
 
 
-async def test_make_ingest_job_skips_when_no_sites(
-    stores: tuple[MetadataStore, LanceVectorStore], tmp_path: Path
-) -> None:
-    meta, vec = stores
+async def test_make_ingest_job_skips_when_no_sites(components: Components, tmp_path: Path) -> None:
     settings = AppSettings(
         data_dir=tmp_path,
         sites_toml_path=tmp_path / "missing.toml",
     )
-    job = make_ingest_job(settings, meta, vec, FakeEmbedder())
+    job = make_ingest_job(settings, components)
     # No sites file -> load_sites returns [] -> job logs and returns without raising
     await job()
-    assert meta.list_by_status("pending") == []
+    assert components.meta.list_by_status("pending") == []
 
 
-async def test_scheduler_start_and_shutdown(
-    stores: tuple[MetadataStore, LanceVectorStore], tmp_path: Path
-) -> None:
-    meta, vec = stores
+async def test_scheduler_start_and_shutdown(components: Components, tmp_path: Path) -> None:
     settings = AppSettings(
         data_dir=tmp_path,
         ingest_interval_sec=3600,
         sites_toml_path=tmp_path / "missing.toml",
     )
-    sched = IngestScheduler(settings, meta, vec, FakeEmbedder())
+    sched = IngestScheduler(settings, components)
     sched.start()
     try:
         assert sched._scheduler.get_job("ingest") is not None
@@ -68,23 +80,20 @@ async def test_scheduler_start_and_shutdown(
         sched.shutdown()
 
 
-async def test_scheduler_disabled_does_not_start(
-    stores: tuple[MetadataStore, LanceVectorStore], tmp_path: Path
-) -> None:
-    meta, vec = stores
+async def test_scheduler_disabled_does_not_start(components: Components, tmp_path: Path) -> None:
     settings = AppSettings(
         data_dir=tmp_path,
         scheduler_enabled=False,
         sites_toml_path=tmp_path / "missing.toml",
     )
-    sched = IngestScheduler(settings, meta, vec, FakeEmbedder())
+    sched = IngestScheduler(settings, components)
     sched.start()
     assert not sched._scheduler.running
     sched.shutdown()
 
 
 async def test_make_ingest_job_propagates_ingest_interval_sec(
-    stores: tuple[MetadataStore, LanceVectorStore],
+    components: Components,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -97,7 +106,6 @@ async def test_make_ingest_job_propagates_ingest_interval_sec(
     from a non-default scheduler interval. Captures the kwargs at the
     `run_ingest` boundary so the propagation is observable.
     """
-    meta, vec = stores
     sites_toml = tmp_path / "sites.toml"
     sites_toml.write_text(
         '[[site]]\nid = "ex"\nname = "Example"\nfeed_url = "https://example.com/feed.xml"\n'
@@ -128,7 +136,7 @@ async def test_make_ingest_job_propagates_ingest_interval_sec(
 
     monkeypatch.setattr("loose_feeds.scheduler.runner.run_ingest", fake_run_ingest)
 
-    job = make_ingest_job(settings, meta, vec, FakeEmbedder())
+    job = make_ingest_job(settings, components)
     await job()
 
     assert captured.get("ingest_interval_sec") == custom_interval

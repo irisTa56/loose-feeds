@@ -30,6 +30,7 @@ async def post_article(
             str(body.url),
             state.components,
             source_hint=body.source_hint,
+            http_timeout_sec=state.settings.http_timeout_sec,
         )
     except SubmitExcludedError as exc:
         # REQ-410: excluded URLs return 409, distinct from a 502

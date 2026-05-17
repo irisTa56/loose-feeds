@@ -20,6 +20,16 @@ dependencies = [
     "jinja2",
 ]
 
+[project.optional-dependencies]
+# CON-903: Playwright is opt-in. Installing it pulls a ~200 MB Chromium
+# binary (DEP-902), so users who never flag a site with `requires_browser`
+# should not pay that cost. Install with
+#   uv sync --extra browser && uv run playwright install chromium
+# The startup check in `loose_feeds.ingest.browser.require_playwright_if_needed`
+# raises a clear error if a `sites.toml` row sets `requires_browser = true`
+# but this extra is not installed (TASK-910).
+browser = ["playwright"]
+
 [project.scripts]
 loose-feeds = "loose_feeds.__main__:main"
 loose-feeds-mcp = "loose_feeds.mcp.server:main"
@@ -38,6 +48,13 @@ dev = [
     "pytest-cov",
     "ruff",
     "ty>=0.0.34",
+    # `playwright` is pulled into dev so `ty` can resolve types in
+    # `loose_feeds.ingest.browser` and `Components.ensure_browser` (REQ-905
+    # imports `playwright.async_api`). The optional `browser` extra is what
+    # *users* install to actually run the browser path; the dev dep is
+    # type-only — the Chromium binary itself is downloaded by
+    # `uv run playwright install chromium`, which is *not* part of `uv sync`.
+    "playwright",
 ]
 
 [tool.ruff]

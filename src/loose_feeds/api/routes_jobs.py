@@ -28,7 +28,9 @@ async def trigger_ingest(
             sites,
             ingest_interval_sec=state.settings.ingest_interval_sec,
             max_article_age_days=state.settings.max_article_age_days,
+            http_timeout_sec=state.settings.http_timeout_sec,
             http_client=state.components.http_client,
+            components=state.components,
         )
         logger.info("manual ingest complete: %s", report.format_summary())
 

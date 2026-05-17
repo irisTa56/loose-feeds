@@ -19,6 +19,7 @@ from loose_feeds.api.state import AppState
 from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.embed.base import build_embedder
+from loose_feeds.ingest.browser import require_playwright_if_needed
 from loose_feeds.scheduler.runner import IngestScheduler
 from loose_feeds.startup import run_startup_checks
 from loose_feeds.store.migrations import run_migrations
@@ -35,6 +36,11 @@ _STATIC_DIR = Path(__file__).resolve().parent.parent / "web" / "static"
 
 def _build_default_components(settings: AppSettings) -> Components:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+    # TASK-910 / CON-903: fail fast if any sites.toml row sets
+    # `requires_browser=true` but the optional `browser` extra is missing.
+    # Runs before any resource is opened so a clear startup error reaches
+    # the operator with no half-built stores to clean up.
+    require_playwright_if_needed(settings.resolved_sites_toml_path)
     embedder = build_embedder(settings)
     # Stores assume migrations have already run against `data_dir`.
     run_migrations(settings.data_dir, dim=embedder.dim)
@@ -50,6 +56,7 @@ def _build_default_components(settings: AppSettings) -> Components:
         embedder=embedder,
         http_client=http_client,
         sites_toml_path=settings.resolved_sites_toml_path,
+        data_dir=settings.data_dir,
     )
 
 
@@ -92,12 +99,7 @@ def create_app(
         state.components.get_anchors()
         scheduler: IngestScheduler | None = None
         if state.settings.scheduler_enabled:
-            scheduler = IngestScheduler(
-                state.settings,
-                state.components.meta,
-                state.components.vector,
-                state.components.embedder,
-            )
+            scheduler = IngestScheduler(state.settings, state.components)
             scheduler.start()
         try:
             yield
@@ -105,6 +107,11 @@ def create_app(
             if scheduler is not None:
                 scheduler.shutdown()
             if owns_components:
+                # REQ-906: persist Playwright storage_state before the
+                # other resources go away. `close` is a no-op when no
+                # browser was ever launched, so the httpx-only deployment
+                # pays nothing here.
+                await state.components.close()
                 await state.components.http_client.aclose()
                 state.components.meta.close()
                 state.components.vector.close()

@@ -2,10 +2,11 @@ import html
 import time
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
@@ -60,6 +61,12 @@ from loose_feeds.domain.sites import (
     update_site,
 )
 from loose_feeds.domain.state_machine import Status
+from loose_feeds.domain.submit import (
+    SubmitError,
+    SubmitExcludedError,
+    SubmitInvalidURLError,
+    submit_url,
+)
 from loose_feeds.store.sqlite import Anchor, Article
 
 # Resolved relative to this module so the path stays correct under both
@@ -126,6 +133,8 @@ def pending_page(
     state: Annotated[AppState, Depends(get_state)],
     order: PendingOrder = "desc",
     group_sort: PendingGroupSort = "registered_asc",
+    submit_ok: str | None = None,
+    submit_error: str | None = None,
 ) -> HTMLResponse:
     """Operator-facing list of pending articles, grouped by source site (REQ-001/002/003).
 
@@ -185,8 +194,54 @@ def pending_page(
             "order": order,
             "group_sort": group_sort,
             "total_count": len(rows),
+            "submit_ok": submit_ok,
+            "submit_error": submit_error,
         },
     )
+
+
+@router.post("/ui/pending/submit")
+async def ui_pending_submit(
+    state: Annotated[AppState, Depends(get_state)],
+    url: Annotated[str, Form()],
+) -> RedirectResponse:
+    """UI surface for `submit_url` (PAT-002). Mirrors `POST /api/articles`
+    for operators working from /pending without a JSON client. Errors
+    flow back as query-string flash messages on the redirect target
+    (303 to convert POST -> GET) so a refresh after the redirect does
+    not re-submit.
+
+    The three `SubmitError` subclasses are mapped to distinct flash
+    prefixes that line up with the JSON route's status-code split (422 /
+    409 / 502) so an operator reading the message knows whether the
+    fix is on their side (invalid input, excluded URL) or on the
+    network / target site (fetch / embed failure)."""
+    try:
+        result = await submit_url(
+            url,
+            state.components,
+            source_hint="ui",
+            http_timeout_sec=state.settings.http_timeout_sec,
+        )
+    except SubmitInvalidURLError as exc:
+        return _submit_redirect(error=f"Invalid URL: {exc}")
+    except SubmitExcludedError as exc:
+        return _submit_redirect(error=f"URL is excluded: {exc}")
+    except SubmitError as exc:
+        return _submit_redirect(error=f"Submit failed: {exc}")
+    msg = "Submitted." if result.created else "Already in library."
+    return _submit_redirect(ok=msg)
+
+
+def _submit_redirect(*, ok: str | None = None, error: str | None = None) -> RedirectResponse:
+    key, value = ("submit_ok", ok) if ok is not None else ("submit_error", error or "")
+    return RedirectResponse(url=f"/pending?{key}={_quote_flash(value)}", status_code=303)
+
+
+def _quote_flash(message: str) -> str:
+    # `quote` with no safe chars so `&`/`=`/`?` in error text can't smuggle
+    # extra query params. The template re-escapes for HTML on render.
+    return quote(message, safe="")
 
 
 def _pending_entry(

@@ -39,6 +39,32 @@ class SubmitExcludedError(SubmitError):
     """
 
 
+class SubmitInvalidURLError(SubmitError):
+    """Raised when the input URL is not a usable http(s) URL.
+
+    Only the FastAPI JSON route pre-validates via pydantic `HttpUrl`; the
+    HTMX form route and the MCP `submit_url` tool both accept a bare
+    `str`. Routing the shape check through `submit_url` itself keeps the
+    contract honored regardless of the caller (PAT-002 — submit semantics
+    belong in the domain function, not at each boundary). Distinct
+    `SubmitError` subclass so boundaries can map shape errors to a
+    different code / message than transient fetch failures.
+    """
+
+
+def _validate_url_shape(url: str) -> None:
+    """Reject inputs that are not http(s) URLs with a hostname.
+
+    Mirrors the constraints pydantic's `HttpUrl` enforces at the API
+    boundary, so the MCP and HTMX entry points get the same guarantee.
+    """
+    parts = urlsplit(url.strip())
+    if parts.scheme not in ("http", "https"):
+        raise SubmitInvalidURLError(f"invalid URL (scheme must be http or https): {url}")
+    if not parts.hostname:
+        raise SubmitInvalidURLError(f"invalid URL (missing host): {url}")
+
+
 def _matched_site_requires_browser(url: str, components: Components) -> bool:
     """Look up the registered site (if any) for *url* and report its flag.
 
@@ -94,6 +120,7 @@ async def submit_url(
     `AppSettings.http_timeout_sec` default so a caller that forgets to
     thread it does not silently shorten the browser-side budget.
     """
+    _validate_url_shape(url)
     canon = canonicalize(url)
     if components.meta.is_excluded(canon):
         # REQ-410: refuse before any HTTP / embed work so an excluded URL

@@ -1,6 +1,6 @@
 """Routes for the /pending operator UI (TASK-011, TASK-012)."""
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -11,14 +11,42 @@ from loose_feeds.api.state import AppState
 from loose_feeds.config.settings import AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.delete import DELETED_FROM_PENDING_REASON
+from loose_feeds.domain.failures import exclude_url as _exclude
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
 from tests.conftest import FakeEmbedder
 
 
+def _refuse_outbound(req: httpx.Request) -> httpx.Response:
+    # Default transport for the suite: any test that triggers an outbound
+    # HTTP call without explicitly opting into a handler is almost
+    # certainly a bug. Surfacing it loudly beats silent network attempts
+    # against test URLs.
+    raise AssertionError(f"unexpected outbound request: {req.method} {req.url}")
+
+
 @pytest.fixture
-def app_state(tmp_path: Path) -> Iterator[AppState]:
+def transport_handler(
+    request: pytest.FixtureRequest,
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Override per-test via `@pytest.mark.parametrize("transport_handler",
+    [handler], indirect=True)` to inject a `MockTransport` handler.
+
+    Default refuses any outbound request — CLAUDE.md testing-policy:
+    "Do not mutate `app_state.components.http_client` mid-test. Build a
+    fresh `AppState` / `Components` for failing-transport scenarios."
+    Threading the handler through this fixture rebuilds the underlying
+    `Components.http_client` cleanly per test instead.
+    """
+    return getattr(request, "param", _refuse_outbound)
+
+
+@pytest.fixture
+def app_state(
+    tmp_path: Path,
+    transport_handler: Callable[[httpx.Request], httpx.Response],
+) -> Iterator[AppState]:
     sites_toml = tmp_path / "sites.toml"
     settings = AppSettings(
         data_dir=tmp_path,
@@ -28,7 +56,7 @@ def app_state(tmp_path: Path) -> Iterator[AppState]:
     run_migrations(tmp_path, dim=FakeEmbedder.dim)
     meta = MetadataStore(tmp_path / "loose-feeds.db")
     vector = LanceVectorStore(tmp_path / "vectors.lance", dim=FakeEmbedder.dim)
-    http_client = httpx.AsyncClient()
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(transport_handler))
     components = Components(
         meta=meta,
         vector=vector,
@@ -388,3 +416,125 @@ async def test_ui_pending_delete_orphan_vector_surfaces_degraded_fragment(
     assert app_state.components.meta.is_excluded(url) is True
     # And the log is also written, for the post-hoc reconcile workflow.
     assert any(aid in r.message for r in caplog.records)
+
+
+# --- /ui/pending/submit ---
+
+
+async def test_pending_submit_form_renders(client: httpx.AsyncClient) -> None:
+    """The form must be visible on /pending so operators have a UI path
+    for `submit_url` (PAT-002) without a JSON client."""
+    resp = await client.get("/pending")
+    assert resp.status_code == 200
+    assert 'action="/ui/pending/submit"' in resp.text
+    assert 'name="url"' in resp.text
+
+
+_SUBMIT_HAPPY_BODY = (
+    b"<html><body><article>hello body content goes here for extraction "
+    b"so trafilatura has something meaty to return.</article></body></html>"
+)
+
+
+def _ok_handler(req: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, content=_SUBMIT_HAPPY_BODY)
+
+
+def _connect_error_handler(req: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("simulated connection failure", request=req)
+
+
+@pytest.mark.parametrize("transport_handler", [_ok_handler], indirect=True)
+async def test_pending_submit_success_redirects_and_inserts(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """A valid submit creates a pending article via the same `submit_url`
+    domain primitive as `POST /api/articles`, and 303-redirects back to
+    /pending so a browser refresh doesn't re-POST."""
+    url = "https://example.test/post-1"
+    resp = await client.post("/ui/pending/submit", data={"url": url}, follow_redirects=False)
+
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/pending?submit_ok=Submitted.")
+    rows = app_state.components.meta.list_by_status("pending")
+    assert any(r.canonical_url == url for r in rows)
+
+
+async def test_pending_submit_invalid_url_returns_flash_error(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """Server-side `HttpUrl`-equivalent check lives in `submit_url`
+    (PAT-002: input-shape contract belongs in the domain function so
+    every entry point — JSON, MCP, HTMX — inherits it). A garbage
+    string flashes "Invalid URL", not "Submit failed" — the operator
+    can tell input-shape from network-failure at a glance."""
+    resp = await client.post(
+        "/ui/pending/submit", data={"url": "not-a-url"}, follow_redirects=False
+    )
+    assert resp.status_code == 303
+    assert "submit_error=" in resp.headers["location"]
+    assert "Invalid%20URL" in resp.headers["location"]
+    # And no outbound fetch happened — the default transport would have
+    # raised an AssertionError if anything tried.
+    assert app_state.components.meta.list_by_status("pending") == []
+
+
+async def test_pending_submit_empty_url_returns_flash_error(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """An empty / whitespace-only POST body is the same shape failure as
+    a malformed URL (no scheme, no host) — both flow through
+    `SubmitInvalidURLError`. Required-attribute on the input is a
+    client-side hint; the server still rejects."""
+    resp = await client.post("/ui/pending/submit", data={"url": "   "}, follow_redirects=False)
+    assert resp.status_code == 303
+    assert "Invalid%20URL" in resp.headers["location"]
+    assert app_state.components.meta.list_by_status("pending") == []
+
+
+async def test_pending_submit_excluded_url_returns_flash_error(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """REQ-410: excluded URLs are refused before any HTTP work. The UI
+    surface must report this distinctly from a network failure so the
+    operator does not retry an exclusion."""
+    url = "https://blocked.test/x"
+    _exclude(url, "manual", app_state.components)
+
+    resp = await client.post("/ui/pending/submit", data={"url": url}, follow_redirects=False)
+
+    assert resp.status_code == 303
+    assert "submit_error=URL%20is%20excluded" in resp.headers["location"]
+    assert app_state.components.meta.list_by_status("pending") == []
+
+
+@pytest.mark.parametrize("transport_handler", [_connect_error_handler], indirect=True)
+async def test_pending_submit_fetch_failure_returns_flash_error(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """Generic `SubmitError` (httpx transport failure) maps to a
+    "Submit failed" flash — the prefix distinguishes it from invalid /
+    excluded so an operator reading the message knows whether the issue
+    is on their side (input, exclusion) or on the network / target site
+    (this case)."""
+    resp = await client.post(
+        "/ui/pending/submit",
+        data={"url": "https://example.test/post-2"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert "submit_error=Submit%20failed" in resp.headers["location"]
+    assert app_state.components.meta.list_by_status("pending") == []
+
+
+async def test_pending_page_renders_flash_messages(
+    client: httpx.AsyncClient,
+) -> None:
+    """Query-string flash params surface as banners on /pending."""
+    resp_ok = await client.get("/pending?submit_ok=Submitted.")
+    assert "flash-ok" in resp_ok.text
+    assert "Submitted." in resp_ok.text
+
+    resp_err = await client.get("/pending?submit_error=fetch+failed")
+    assert "flash-error" in resp_err.text
+    assert "fetch failed" in resp_err.text

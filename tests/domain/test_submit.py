@@ -13,7 +13,12 @@ import httpx
 import pytest
 
 from loose_feeds.domain.components import Components
-from loose_feeds.domain.submit import SubmitError, SubmitExcludedError, submit_url
+from loose_feeds.domain.submit import (
+    SubmitError,
+    SubmitExcludedError,
+    SubmitInvalidURLError,
+    submit_url,
+)
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
@@ -208,6 +213,37 @@ async def test_submit_url_raises_when_embedder_fails(tmp_path: Path) -> None:
         await http_client.aclose()
         meta.close()
         vector.close()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        "not-a-url",
+        "ftp://example.com/x",
+        "javascript:alert(1)",
+        "https:///nohost",
+        "//example.com/scheme-relative",
+    ],
+)
+async def test_submit_url_rejects_invalid_url_shape(
+    ok_components: Components, bad_url: str
+) -> None:
+    """Input-shape validation lives in `submit_url` itself so every
+    boundary (FastAPI JSON, FastMCP tool, HTMX form) inherits it —
+    PAT-002: submit semantics belong in the domain function. Before
+    this, only the JSON route's pydantic `HttpUrl` rejected garbage; an
+    operator pasting `not-a-url` into the UI form (or an LLM calling
+    the MCP tool with the same) would have made a real outbound HTTP
+    attempt and surfaced an opaque `fetch failed` instead.
+
+    The `ok_components` transport raises on any outbound call, so a
+    regression that lets a bad URL slip past validation would not just
+    return the wrong error class — it would `AssertionError` on the
+    transport, making the failure mode unmistakable."""
+    with pytest.raises(SubmitInvalidURLError):
+        await submit_url(bad_url, ok_components)
 
 
 async def test_submit_url_rejects_excluded_url(ok_components: Components) -> None:

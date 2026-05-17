@@ -20,6 +20,14 @@
     form.sort-row { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin-bottom: .8rem; font-size: .9rem; }
     form.sort-row label { color: #555; }
     form.sort-row select { padding: .2rem .4rem; font-size: .9rem; }
+    form.submit-row { display: flex; gap: .5rem; align-items: center; margin-bottom: .4rem; }
+    form.submit-row input[type="url"] { flex: 1; padding: .35rem .5rem; font-size: .95rem; }
+    section.pending-section { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #eee; }
+    section.pending-section > h2:first-child { margin-top: 0; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+    .flash { padding: .5rem .8rem; border-radius: 6px; margin-bottom: .8rem; font-size: .9rem; }
+    .flash-ok { background: #e6f4ea; border: 1px solid #1e7e34; color: #1e7e34; }
+    .flash-error { background: #fdecea; border: 1px solid #b00020; color: #b00020; }
     .pending-row { border: 1px solid #ddd; border-radius: 8px; padding: .8rem; margin-bottom: .6rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
     /* Orange = real partial failure. Reserved so the color keeps signaling. */
     .pending-row-degraded { border-color: #b25500; background: #feefe3; color: #8a3a00; }
@@ -48,10 +56,40 @@
     <a href="/failures">Failures</a>
   </nav>
   <h1>Pending ({{ total_count }})</h1>
-  <p class="hint">
-    Deleted URLs are added to the exclusion list and skipped on future ingest.
-    To restore one, unexclude it from the <a href="/failures">/failures</a> exclusion list.
-  </p>
+
+  <section class="pending-section" aria-labelledby="submit-heading">
+    <h2 id="submit-heading">Submit a URL</h2>
+    <p class="hint">
+      Fetched, embedded, and enqueued as <code>pending</code> — the same pipeline as RSS ingest.
+      Re-submitting a known URL is a no-op.
+    </p>
+    {% if submit_ok %}
+      <div class="flash flash-ok" role="status">{{ submit_ok }}</div>
+    {% endif %}
+    {% if submit_error %}
+      <div class="flash flash-error" role="alert">{{ submit_error }}</div>
+    {% endif %}
+    <form class="submit-row" method="post" action="/ui/pending/submit">
+      <label for="submit-url" class="sr-only">URL to submit</label>
+      <input
+        id="submit-url"
+        type="url"
+        name="url"
+        inputmode="url"
+        autocomplete="url"
+        placeholder="https://example.com/article"
+        required
+      >
+      <button type="submit">Submit URL</button>
+    </form>
+  </section>
+
+  <section class="pending-section" aria-labelledby="list-heading">
+    <h2 id="list-heading">Queued articles</h2>
+    <p class="hint">
+      Deleting a row adds its URL to the exclusion list and skips it on future ingest.
+      To restore one, unexclude it from the <a href="/failures">/failures</a> exclusion list.
+    </p>
 
   <form class="sort-row" method="get" action="/pending">
     <label for="group_sort">Group order:</label>
@@ -78,5 +116,6 @@
   {% else %}
     <div class="empty">No pending articles.</div>
   {% endfor %}
+  </section>
 </body>
 </html>

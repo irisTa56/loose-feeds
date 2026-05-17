@@ -37,12 +37,6 @@ class AppSettings(BaseSettings):
         # to this file or the package. Implications:
         #   - `uv run loose-feeds` (or any invocation from the repo root):
         #     CWD == repo → `.env` is read.
-        #   - `loose-feeds-mcp` launched by an MCP client (Claude Desktop,
-        #     etc.) without an explicit `cwd` setting: CWD is wherever the
-        #     client put it (often `/` or `$HOME`) → `.env` is silently
-        #     ignored. Either configure the MCP client to chdir into the
-        #     repo, or set the necessary `LOOSE_FEEDS_*` env vars in the
-        #     client's process environment.
         #   - systemd / launchd units: CWD defaults to `/`. Set env vars in
         #     the unit definition rather than relying on `.env`.
         # The file is gitignored; `.env.example` at the repo root documents
@@ -60,10 +54,10 @@ class AppSettings(BaseSettings):
     # Per-request HTTP timeout for outbound fetches (RSS feeds, article
     # bodies, submit-flow URLs). Single source of truth — every
     # `httpx.AsyncClient` constructed at an entry point reads this value
-    # so an operator override propagates to all three transports
-    # (FastAPI default-components, MCP stdio entry, and the `run_ingest`
-    # fallback client). See docs/operations.md "Tuning knobs" for the
-    # operational signal that warrants tuning.
+    # so an operator override propagates to both transports
+    # (FastAPI default-components and the `run_ingest` fallback client).
+    # See docs/operations.md "Tuning knobs" for the operational signal
+    # that warrants tuning.
     http_timeout_sec: float = 30.0
     # Disable in dev when running uvicorn --reload (the reloader spawns the
     # app in both supervisor and worker, so the scheduler would start twice

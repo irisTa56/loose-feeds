@@ -29,11 +29,10 @@ Layout rationale:
   need to lock.
 
 `require_playwright_if_needed` reads `sites.toml` rather than taking a
-list of `SiteConfig`s so the same call works from both entry points
-(`api/app.py::_build_default_components` and `mcp/server.py::main`)
-*before* the stores are even constructed — the check is purely a
-configuration-file inspection (REQ-905 / NFR-901: do NOT launch Playwright
-at startup).
+list of `SiteConfig`s so it can run from
+`api/app.py::_build_default_components` *before* the stores are even
+constructed — the check is purely a configuration-file inspection
+(REQ-905 / NFR-901: do NOT launch Playwright at startup).
 """
 
 from __future__ import annotations

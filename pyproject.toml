@@ -32,7 +32,6 @@ browser = ["playwright"]
 
 [project.scripts]
 loose-feeds = "loose_feeds.__main__:main"
-loose-feeds-mcp = "loose_feeds.mcp.server:main"
 
 [build-system]
 requires = ["hatchling"]

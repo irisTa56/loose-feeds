@@ -1,11 +1,7 @@
-import asyncio
-import logging
 from typing import Any, Literal
 
-import httpx
 from fastmcp import FastMCP
 
-from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
 from loose_feeds.domain.prefilter import prefilter_vector_topk
@@ -18,13 +14,7 @@ from loose_feeds.domain.state_machine import (
 )
 from loose_feeds.domain.submit import SubmitError
 from loose_feeds.domain.submit import submit_url as submit_url_domain
-from loose_feeds.embed.base import build_embedder
-from loose_feeds.ingest.browser import require_playwright_if_needed
-from loose_feeds.store.migrations import run_migrations
-from loose_feeds.store.sqlite import Article, MetadataStore, StaleStateError
-from loose_feeds.store.vector import LanceVectorStore
-
-logger = logging.getLogger(__name__)
+from loose_feeds.store.sqlite import Article, StaleStateError
 
 PrefilterStrategy = Literal["none", "vector_topk", "hybrid"]
 StrategyApplied = Literal[
@@ -270,66 +260,3 @@ def build_mcp_server(components: Components) -> FastMCP:
         return await submit_url_impl(components, url, source_hint)
 
     return mcp
-
-
-def main() -> None:
-    """Entry point registered as `loose-feeds-mcp` for stdio transport."""
-    logging.basicConfig(
-        level=logging.INFO,
-        # See `loose_feeds.__main__` for the ISO 8601 + millisecond rationale.
-        format="%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S",
-    )
-    settings = AppSettings()
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    # TASK-910 / CON-903: same `requires_browser` startup gate as
-    # `api/app.py::_build_default_components`. Both entry points must
-    # share the check because either can hit `requires_browser=True` on
-    # `sites.toml` without the optional extra installed.
-    require_playwright_if_needed(settings.resolved_sites_toml_path)
-    embedder = build_embedder(settings)
-    # Stores assume migrations have already run against `data_dir`.
-    run_migrations(settings.data_dir, dim=embedder.dim)
-    meta = MetadataStore(settings.data_dir / "loose-feeds.db")
-    vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
-    http_client = httpx.AsyncClient(
-        timeout=settings.http_timeout_sec,
-        headers=DEFAULT_HTTP_HEADERS,
-    )
-    components = Components(
-        meta=meta,
-        vector=vector,
-        embedder=embedder,
-        http_client=http_client,
-        sites_toml_path=settings.resolved_sites_toml_path,
-        data_dir=settings.data_dir,
-    )
-    # RISK-702: validate persisted anchors against the live embedder dim at
-    # startup so a mismatch aborts the process here, not on the first
-    # `vector_topk` MCP call. Mirrors the same check in `api/app.py`'s lifespan.
-    components.get_anchors()
-    server = build_mcp_server(components)
-    try:
-        server.run(transport="stdio")
-    finally:
-        # `server.run` blocks on its own event loop and tears it down before
-        # returning, so we are back in sync context. Spin up a fresh loop to
-        # drive the async closers — both the http client and the Playwright
-        # bundle need it — so we coalesce them into one `asyncio.run` rather
-        # than booting the loop twice.
-        async def _aclose() -> None:
-            # REQ-906: persist browser storage_state and tear down the
-            # Chromium process. No-op when no browser was ever launched.
-            await components.close()
-            await http_client.aclose()
-
-        try:
-            asyncio.run(_aclose())
-        except Exception:  # noqa: BLE001
-            logger.exception("failed to close async resources during shutdown")
-        meta.close()
-        vector.close()
-
-
-if __name__ == "__main__":
-    main()

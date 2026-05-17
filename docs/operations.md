@@ -146,7 +146,7 @@ everywhere the value is used.
 
 | Knob | Role | When to tune | Observable signal |
 |------|------|--------------|-------------------|
-| [`http_timeout_sec`](../src/loose_feeds/config/settings.py#L29) (`LOOSE_FEEDS_HTTP_TIMEOUT_SEC`) | Per-request timeout for every outbound `httpx.AsyncClient` (HTTP API, MCP stdio, ingest fallback) | Raise if slow origins routinely exceed the cap; lower to fail-fast on a flaky network | `httpx.ReadTimeout` / `httpx.ConnectTimeout` lines in `loose-feeds.err.log` |
+| [`http_timeout_sec`](../src/loose_feeds/config/settings.py#L29) (`LOOSE_FEEDS_HTTP_TIMEOUT_SEC`) | Per-request timeout for every outbound `httpx.AsyncClient` (HTTP API + MCP mount, ingest fallback) | Raise if slow origins routinely exceed the cap; lower to fail-fast on a flaky network | `httpx.ReadTimeout` / `httpx.ConnectTimeout` lines in `loose-feeds.err.log` |
 
 ### Other module-level operational knobs
 

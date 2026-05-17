@@ -47,14 +47,9 @@ This starts the FastAPI app on `127.0.0.1:8765` (overridable with `LOOSE_FEEDS_H
 
 Open <http://127.0.0.1:8765/> for the HTMX card stack.
 
-The MCP stdio server is a separate entry point:
-
-```sh
-uv run loose-feeds-mcp
-```
-
-This speaks JSON-RPC over stdio, so running it interactively just blocks on input.
-Wire it into an MCP-capable client by registering `uv run loose-feeds-mcp` as the launch command in the client's config.
+The MCP surface is mounted inside the same FastAPI process at `http://127.0.0.1:8765/mcp` and speaks the FastMCP-default Streamable HTTP transport.
+Wire it into an MCP-capable client (e.g. Claude Desktop Custom Connectors) by pointing the connector at that URL — no separate process to launch.
+See [`plan/refactor-mcp-mount-fastapi-1.md`](plan/refactor-mcp-mount-fastapi-1.md) for the topology rationale.
 
 The MCP tool surface is documented in [`docs/prd.md`](docs/prd.md) §5.4.
 

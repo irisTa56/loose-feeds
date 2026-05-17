@@ -20,6 +20,7 @@ from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.embed.base import build_embedder
 from loose_feeds.ingest.browser import require_playwright_if_needed
+from loose_feeds.mcp.server import build_mcp_server
 from loose_feeds.scheduler.runner import IngestScheduler
 from loose_feeds.startup import run_startup_checks
 from loose_feeds.store.migrations import run_migrations
@@ -85,6 +86,14 @@ def create_app(
             components=_build_default_components(resolved),
         )
 
+    # REQ-001 / REQ-002: build the FastMCP server once per app instance against
+    # the *same* `Components` the HTTP routes see. The `path="/"` argument is
+    # load-bearing — `http_app(path="/mcp")` combined with `app.mount("/mcp", ...)`
+    # would expose the endpoint at `/mcp/mcp`. FastMCP's default `transport="http"`
+    # is the Streamable HTTP variant (REQ-003), so no `transport=` is passed.
+    mcp_server = build_mcp_server(state.components)
+    mcp_app = mcp_server.http_app(path="/")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Run startup checks inside the lifespan so the finally below
@@ -102,7 +111,14 @@ def create_app(
             scheduler = IngestScheduler(state.settings, state.components)
             scheduler.start()
         try:
-            yield
+            # REQ-005 / CON-003: chain the FastMCP ASGI lifespan unconditionally
+            # (it initializes the Streamable HTTP session manager and is
+            # unrelated to component ownership). Nested inside the outer try
+            # so the existing teardown order — scheduler → browser persist →
+            # http_client → meta → vector — is preserved by construction
+            # (REQ-006, ALT-005 rejected).
+            async with mcp_app.lifespan(app):
+                yield
         finally:
             if scheduler is not None:
                 scheduler.shutdown()
@@ -129,5 +145,10 @@ def create_app(
 
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+    # REQ-001 / REQ-004: mount AFTER routers and `/static` so no existing
+    # route path can be shadowed by an MCP-side path. The live endpoint is
+    # `/mcp/` (Starlette mounts a sub-app whose internal route is `/`).
+    app.mount("/mcp", mcp_app)
 
     return app

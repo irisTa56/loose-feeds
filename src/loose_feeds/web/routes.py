@@ -173,9 +173,9 @@ def ui_pending_delete(
     return 200 with a small inline fragment that replaces the row in place,
     so the operator can *see* that the operation was partial — relying on
     server logs alone is responsibility-abdication for surface-visible
-    state (CLAUDE.md "Error handling lifecycle"). The fragment replaces the
-    row via the same `hx-swap="outerHTML"` the success path uses, and the
-    operator can reload to clear it once they have acted on the log.
+    state (CLAUDE.md "Error handling lifecycle"). The fragment replaces
+    the row via the same `hx-swap="outerHTML"` the success path uses, and
+    the operator can reload to clear it once they have acted on the log.
     """
     try:
         delete_pending_article(state.components, article_id)

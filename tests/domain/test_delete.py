@@ -2,9 +2,11 @@
 
 The store-level happy / error branches are covered by
 `tests/store/test_sqlite_delete_pending.py`; this module focuses on the
-two-store contract: SQLite-then-LanceDB ordering, the `OrphanVectorError`
-path, and the assertion that `vector.delete` is not called when the SQLite
-transaction raises.
+two-store contract: SQLite-then-LanceDB ordering (NFR-002), the
+`OrphanVectorError` partial-failure path, and the assertion that
+`vector.delete` is not called when the SQLite transaction raises (so a
+stale-UI race against the recommender does not nuke a healthy
+recommended article's vector).
 """
 
 from collections.abc import AsyncIterator
@@ -88,6 +90,10 @@ def test_delete_pending_missing_id_does_not_touch_vector(components: Components)
 
 
 def test_delete_pending_wrong_status_does_not_touch_vector(components: Components) -> None:
+    """Stale-UI race guard: SQLite-first ordering means a stale-recommended
+    row's vector stays intact when the operator clicks delete on a row
+    that the recommender has already transitioned. The reverse ordering
+    would nuke a healthy recommended article's body."""
     aid = "d" * 32
     url = "https://x.test/d"
     _seed_pending(components, aid=aid, url=url, content="body")
@@ -113,10 +119,13 @@ def test_delete_pending_wrong_status_does_not_touch_vector(components: Component
 def test_delete_pending_orphan_vector_path(
     components: Components, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """RISK-002 / NFR-002: if `vector.delete` raises after the SQLite
-    transaction committed, the route still gets a deterministic signal
-    (`OrphanVectorError`), the SQLite delete is final (no double-write
-    rollback), and the operator gets a WARNING log carrying the article id.
+    """NFR-002 partial-failure clause: when `vector.delete` raises after
+    the SQLite transaction committed, `OrphanVectorError` carries the
+    article id and a WARNING is logged. The SQLite row is gone and the
+    URL is excluded — those side effects are final (no double-write
+    rollback). The route layer translates this into a visible
+    degraded-row fragment (PAT-003) so the operator can see the partial
+    state without relying on server logs alone.
     """
     aid = "e" * 32
     url = "https://x.test/e"

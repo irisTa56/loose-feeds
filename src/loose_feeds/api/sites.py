@@ -124,6 +124,11 @@ class SiteOut(BaseModel):
     # at the write boundaries (`SiteEntryInput._validate_shape` on POST,
     # `update_site` on PATCH).
     max_index_entries: int | None = None
+    # REQ-901 / REQ-902: exposed so the operator can confirm the on-disk
+    # flag from the API surface. Default-false rows surface as `False`;
+    # the elision in `_render_block` only affects the TOML write, not the
+    # JSON response shape.
+    requires_browser: bool = False
 
 
 class SiteListOut(BaseModel):
@@ -140,6 +145,7 @@ def _site_to_out(s: SiteConfig) -> SiteOut:
         half_life_days=s.half_life_days,
         per_pass_limit=s.per_pass_limit,
         max_index_entries=s.max_index_entries,
+        requires_browser=s.requires_browser,
     )
 
 

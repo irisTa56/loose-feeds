@@ -148,13 +148,24 @@ async def run_ingest(
     counts = dict.fromkeys(_Outcome, 0)
     try:
         for site in sites:
+            # REQ-908: dispatch fans out across the cross-product of
+            # backing-shape (REQ-304) and transport (REQ-901). The browser
+            # branch is intentionally `NotImplementedError` in this phase —
+            # Phase 1 (GOAL-901) ships the contract surface; Phase 3
+            # (GOAL-903 / TASK-916) replaces the stubs with calls into
+            # `ingest/browser.py`. Failure mapping (REQ-909) is wired at
+            # `_safe_fetch` / `_safe_extract` once those exist.
             if site.kind == "scrape":
+                if site.requires_browser:
+                    raise NotImplementedError("browser path not yet wired (REQ-908)")
                 # Scrape entries have no `published_at` (URL-pattern enumeration
                 # cannot derive one), so `max_article_age_days` is a no-op here
                 # by construction — the filter only drops entries with a
                 # parseable date.
                 entries = await fetch_scrape(site, meta, client=http_client)
             else:
+                if site.requires_browser:
+                    raise NotImplementedError("browser path not yet wired (REQ-908)")
                 entries = await fetch_feed(
                     site,
                     meta,
@@ -232,7 +243,7 @@ async def _process_entry(
         ):
             return _Outcome.SKIPPED
 
-    text = await _safe_extract(entry, ctx.http_client)
+    text = await _safe_extract(entry, ctx.http_client, site=site)
     if text is None:
         ctx.meta.record_failure(canon, "extract")
         return _Outcome.FAILED
@@ -283,7 +294,12 @@ async def _process_entry(
     return _Outcome.NEW
 
 
-async def _safe_extract(entry: FeedEntry, client: httpx.AsyncClient) -> str | None:
+async def _safe_extract(
+    entry: FeedEntry,
+    client: httpx.AsyncClient,
+    *,
+    site: SiteConfig,
+) -> str | None:
     # `fetch_and_extract` propagates `httpx.HTTPError` (REQ-411 — connect / read
     # / 4xx / 5xx all surface here rather than being silently rewritten into a
     # feed-snippet embedding). An empty extraction returns `""`, not a
@@ -293,6 +309,13 @@ async def _safe_extract(entry: FeedEntry, client: httpx.AsyncClient) -> str | No
     # since the pipeline was first written, retained because narrowing it
     # would silently rebreak the connect-error path that lacks a dedicated
     # test today.
+    if site.requires_browser:
+        # REQ-908 / REQ-909: dispatch surface for the Playwright path.
+        # Phase 3 (TASK-912 / TASK-916) replaces this stub with
+        # `fetch_and_extract_via_browser`; failure mapping then routes
+        # `BrowserFetchError` to `record_failure(canon, "extract")` and an
+        # empty rendered body to `record_failure(canon, "empty")`.
+        raise NotImplementedError("browser path not yet wired (REQ-908)")
     try:
         return await fetch_and_extract(entry.url, client=client)
     except Exception:  # noqa: BLE001 — never let one entry kill the loop

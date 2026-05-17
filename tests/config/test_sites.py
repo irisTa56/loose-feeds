@@ -341,6 +341,70 @@ max_index_entries = 10
     assert any("max_index_entries must be >= 1" in r.message for r in caplog.records)
 
 
+def test_load_sites_requires_browser_round_trips(tmp_path: Path) -> None:
+    """REQ-901: opt-in flag is loaded as `True` when present, `False` when
+    absent. Permitted on both feed and scrape shapes (orthogonal to
+    REQ-304)."""
+    p = tmp_path / "rb.toml"
+    p.write_text(
+        """
+[[site]]
+id = "feedy"
+name = "Feedy"
+feed_url = "https://f.test/feed"
+requires_browser = true
+
+[[site]]
+id = "scrapey"
+name = "Scrapey"
+index_url = "https://s.test/blog"
+article_url_pattern = "^/blog/[^/]+$"
+requires_browser = true
+
+[[site]]
+id = "plain"
+name = "Plain"
+feed_url = "https://p.test/feed"
+""",
+        encoding="utf-8",
+    )
+    by_id = {s.id: s for s in load_sites(p)}
+    assert by_id["feedy"].requires_browser is True
+    assert by_id["scrapey"].requires_browser is True
+    assert by_id["plain"].requires_browser is False
+
+
+def test_load_sites_rejects_non_bool_requires_browser(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """REQ-901: silent coercion of `"yes"` / `1` is the wrong answer — the
+    operator who typed it would never learn why ingest still uses httpx.
+    Loader rejects and the row is skipped (matching `per_pass_limit` /
+    `max_index_entries` boundary behavior)."""
+    import logging
+
+    p = tmp_path / "bad_rb.toml"
+    p.write_text(
+        """
+[[site]]
+id = "stringy"
+name = "Stringy"
+feed_url = "https://x.test/feed"
+requires_browser = "yes"
+
+[[site]]
+id = "ok"
+name = "OK"
+feed_url = "https://o.test/feed"
+""",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="loose_feeds.config.sites"):
+        sites = load_sites(p)
+    assert [s.id for s in sites] == ["ok"]
+    assert any("requires_browser must be a bool" in r.message for r in caplog.records)
+
+
 def test_load_sites_extra_fields_ignored(tmp_path: Path) -> None:
     p = tmp_path / "extra.toml"
     p.write_text(

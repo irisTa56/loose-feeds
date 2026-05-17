@@ -91,6 +91,11 @@ class SiteEntryInput(BaseModel):
     # interpreted by `_validate_shape` as "use the scrape default of 20"
     # for scrape shape, and "must remain None" for feed shape.
     max_index_entries: int | None = Field(default=None, ge=1)
+    # REQ-901 / REQ-902: opt-in routing through Playwright. Permitted on
+    # both feed and scrape shapes (orthogonal to REQ-304). Default is
+    # `False`; `_render_block` elides the line in that case so existing
+    # `sites.toml` files do not gain noise on save.
+    requires_browser: bool = False
 
     @field_validator("id")
     @classmethod
@@ -234,6 +239,11 @@ def _render_block(entry: SiteEntryInput) -> str:
     if entry.article_url_pattern:
         assert entry.max_index_entries is not None  # `_validate_shape` post-condition
         lines.append(f"max_index_entries = {int(entry.max_index_entries)}\n")
+    # REQ-902: emit `requires_browser` only when `True`. Default-false case
+    # is elided so registering a site without the flag does not introduce
+    # a new key in `sites.toml`.
+    if entry.requires_browser:
+        lines.append("requires_browser = true\n")
     return "".join(lines)
 
 
@@ -249,6 +259,7 @@ _PREFERRED_KEYS = (
     "half_life_days",
     "per_pass_limit",
     "max_index_entries",
+    "requires_browser",
     "css_selectors",
 )
 
@@ -322,6 +333,7 @@ def add_site(entry: SiteEntryInput, components: Components) -> SiteConfig:
         half_life_days=entry.half_life_days,
         per_pass_limit=entry.per_pass_limit,
         max_index_entries=entry.max_index_entries,
+        requires_browser=entry.requires_browser,
     )
 
 

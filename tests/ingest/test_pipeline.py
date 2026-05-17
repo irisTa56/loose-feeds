@@ -372,6 +372,29 @@ async def test_ingest_routes_scrape_site(
         assert before <= (a.fetched_at or -1) <= after
 
 
+async def test_ingest_browser_dispatch_stub_raises(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-908 / TASK-903 (Phase 1 scaffolding): a `requires_browser=True`
+    site short-circuits before the httpx fetch path and raises
+    `NotImplementedError`, confirming the dispatch wiring is in place. Phase
+    3 (TASK-916) replaces the stub with the real browser fetcher and this
+    test is updated to assert the success path instead. Pinning the stub
+    now ensures Phase 3 cannot accidentally land without flipping the
+    dispatch (we'd see this test stop raising)."""
+    meta, vec = stores
+    site = SiteConfig(
+        id="ex",
+        name="Example",
+        feed_url="https://example.com/feed.xml",
+        requires_browser=True,
+    )
+    # No transport needed — dispatch refuses before any HTTP call.
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(NotImplementedError, match="REQ-908"):
+            await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+
 async def test_ingest_per_pass_limit_rate_limits_backfill(
     stores: tuple[MetadataStore, LanceVectorStore],
 ) -> None:

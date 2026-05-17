@@ -35,6 +35,10 @@ class SiteConfig:
     # for a feed row. `None` on a scrape site is the explicit unlimited
     # sentinel (reachable only via direct construction).
     max_index_entries: int | None = None
+    # REQ-901: opt-in flag routing the site's fetches through Playwright
+    # instead of httpx. Orthogonal to feed-vs-scrape (REQ-304); the dispatch
+    # contract in `ingest/pipeline.py` consults this independently of `kind`.
+    requires_browser: bool = False
 
     @property
     def kind(self) -> Literal["feed", "scrape"]:
@@ -61,6 +65,22 @@ def _positive_int_from(raw: object, *, field_name: str) -> int | None:
     if value < 1:
         raise ValueError(f"{field_name} must be >= 1, got {value}")
     return value
+
+
+def _require_bool(raw: object, *, field_name: str) -> bool:
+    """Parse a boolean from a TOML scalar, refusing soft truthy values.
+
+    `None` defaults to `False` so absence in TOML maps cleanly to the
+    pre-flag behavior (REQ-901). A string `"true"` / `"false"` is rejected
+    rather than coerced — the only safe answer to a hand-edit like
+    `requires_browser = "yes"` is to fail fast, because silent coercion
+    would leave the operator unable to tell why ingest still uses httpx.
+    """
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be a bool, got {raw!r}")
+    return raw
 
 
 def load_sites(path: str | Path) -> list[SiteConfig]:
@@ -140,6 +160,10 @@ def load_sites(path: str | Path) -> list[SiteConfig]:
                         )
                         if pattern
                         else None
+                    ),
+                    requires_browser=_require_bool(
+                        entry.get("requires_browser", False),
+                        field_name="requires_browser",
                     ),
                 )
             )

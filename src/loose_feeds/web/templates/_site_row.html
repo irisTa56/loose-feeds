@@ -20,6 +20,13 @@
             aria-controls="health-detail-{{ s.id }}"
             title="{{ health_titles[health] }}"
             onclick="toggleHealthDetail(this)">{{ health }}</button>
+    {% if s.requires_browser %}
+      {# REQ-901 / TASK-905: read-only surface so the operator can see at a
+         glance which sites route through Playwright. The toggle itself is
+         hand-edited in `sites.toml` until a future iteration adds a UI
+         control. #}
+      <span class="badge badge-muted" title="Fetches for this site route through Playwright (REQ-901).">browser</span>
+    {% endif %}
     <div class="meta">
       <code>{{ s.id }}</code> ·
       {% if s.feed_url %}

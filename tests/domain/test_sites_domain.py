@@ -358,6 +358,81 @@ async def test_update_site_rejects_max_index_entries_on_feed_target(
         update_site("example", SitePatchInput(max_index_entries=5), components)
 
 
+async def test_add_site_persists_requires_browser_only_when_true(
+    components: Components, tmp_path: Path
+) -> None:
+    """REQ-902: default-false is elided from `sites.toml` so registering a
+    site without the flag does not introduce a new key. `True` materializes
+    `requires_browser = true` on disk and round-trips through `list_sites`."""
+    add_site(_entry(id="default"), components)
+    add_site(
+        _entry(
+            id="browsy",
+            name="Browsy",
+            feed_url="https://b.example.com/feed",
+            requires_browser=True,
+        ),
+        components,
+    )
+    text = (tmp_path / "sites.toml").read_text(encoding="utf-8")
+    # The default-false row must not gain the key…
+    assert "requires_browser = false" not in text
+    # …while the explicit-true row materializes it verbatim.
+    assert "requires_browser = true" in text
+
+    by_id = {s.id: s for s in list_sites(components)}
+    assert by_id["default"].requires_browser is False
+    assert by_id["browsy"].requires_browser is True
+
+
+async def test_delete_preserves_requires_browser_on_survivors(
+    components: Components, tmp_path: Path
+) -> None:
+    """REQ-902 + NFR-002: deleting one row must not strip `requires_browser`
+    from siblings. `_render_entry_from_dict` is the rewrite path; the flag
+    is in `_PREFERRED_KEYS` so it round-trips, but the invariant is fragile
+    (forgetting to add a future flag to `_PREFERRED_KEYS` would silently
+    drop it from every survivor on the next unrelated delete). Pin the
+    behavior so a refactor of the rewrite path or `_PREFERRED_KEYS` cannot
+    regress."""
+    path = tmp_path / "sites.toml"
+    path.write_text(
+        '[[site]]\nid = "keep"\nname = "K"\n'
+        'feed_url = "https://keep.example.com/rss"\n'
+        "half_life_days = 14\nper_pass_limit = 20\n"
+        "requires_browser = true\n"
+        '[[site]]\nid = "doomed"\nname = "D"\n'
+        'feed_url = "https://doomed.example.com/rss"\nhalf_life_days = 14\n',
+        encoding="utf-8",
+    )
+    delete_site("doomed", components)
+    after = path.read_text(encoding="utf-8")
+    assert "requires_browser = true" in after
+    survivor = next(s for s in list_sites(components) if s.id == "keep")
+    assert survivor.requires_browser is True
+
+
+async def test_site_entry_input_accepts_requires_browser_on_both_shapes() -> None:
+    """REQ-902: the flag is orthogonal to backing kind, so both feed and
+    scrape shapes accept it. Without this test a refactor of
+    `_validate_shape` could silently reject the flag on one side."""
+    feed_entry = SiteEntryInput(
+        id="ex-feed",
+        name="Ex Feed",
+        feed_url="https://example.com/feed",
+        requires_browser=True,
+    )
+    scrape_entry = SiteEntryInput(
+        id="ex-scrape",
+        name="Ex Scrape",
+        index_url="https://example.com/blog",
+        article_url_pattern="^/blog/[^/]+$",
+        requires_browser=True,
+    )
+    assert feed_entry.requires_browser is True
+    assert scrape_entry.requires_browser is True
+
+
 async def test_update_site_max_index_entries_on_scrape_target_works(
     components: Components,
 ) -> None:

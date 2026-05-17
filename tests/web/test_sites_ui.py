@@ -98,6 +98,23 @@ async def test_get_sites_page_renders(client: httpx.AsyncClient) -> None:
     assert 'name="url"' in body
 
 
+async def test_sites_page_omits_exclusions_badge(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """Even when the exclusion list is non-empty, the Sites nav must NOT
+    surface an `excluded` count badge. Operator-flagged as noise: an
+    excluded URL is a permanent operator-decided state, not something to
+    re-notify about. Pinning here so a future template edit that copies
+    the failures-badge pattern for exclusions is caught."""
+    components = app_state.components
+    components.meta.add_exclusion("https://example.com/excluded", "noisy")
+
+    resp = await client.get("/sites")
+    assert resp.status_code == 200
+    body = resp.text
+    assert "excluded" not in body.lower()
+
+
 async def test_discover_form_wires_error_target(client: httpx.AsyncClient) -> None:
     """htmx 1.x skips swap on non-2xx by default, so the server-side error
     fragments emitted by `ui_sites_discover` (502 / 422 / 400) would be

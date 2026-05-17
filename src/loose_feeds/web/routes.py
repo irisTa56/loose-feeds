@@ -98,6 +98,11 @@ def ui_action(
 
 
 PendingOrder = Literal["asc", "desc"]
+# Vocabulary deliberately matches `SiteSort` on /sites for cross-page
+# consistency (the operator flagged consistency as a goal). Default is
+# `registered_asc` to mirror /sites; the catch-all "(no site)" always
+# renders last regardless of this axis.
+PendingGroupSort = Literal["registered_asc", "registered_desc", "name_asc"]
 _UNGROUPED_LABEL = "(no site)"
 
 
@@ -106,14 +111,25 @@ def pending_page(
     request: Request,
     state: Annotated[AppState, Depends(get_state)],
     order: PendingOrder = "desc",
+    group_sort: PendingGroupSort = "registered_asc",
 ) -> HTMLResponse:
     """Operator-facing list of pending articles, grouped by source site (REQ-001/002/003).
 
     Grouping rule: `source_id` matching a current `site.id` lands the row in
     that site's group; any other value (`None`, or a `submit_url` row's
     free-form `source_hint`, or a row from a site that has since been
-    deleted) falls into the catch-all group. REQ-005's group ordering is
-    `sites.toml` order followed by the catch-all; empty groups are dropped.
+    deleted) falls into the catch-all group.
+
+    Two orthogonal sort axes:
+    - `order` (REQ-004): row order within each group by `articles.created_at`.
+    - `group_sort` (REQ-005): order of the site groups themselves.
+      Vocabulary mirrors `SiteSort` on /sites: `registered_asc` (default,
+      `sites.toml` order), `registered_desc` (reverse TOML), `name_asc`
+      (alphabetical by display name). Empty groups are dropped in every
+      case. The catch-all "(no site)" always appears last regardless of
+      `group_sort` so its position is stable as the operator flips the
+      toggle (it has no comparable "name" for alphabetical ordering and is
+      always the lowest-priority bucket).
     """
     rows = state.components.meta.list_by_status("pending")
     if order == "desc":
@@ -127,13 +143,21 @@ def pending_page(
             buckets[r.source_id].append(r)
         else:
             ungrouped.append(r)
+    if group_sort == "name_asc":
+        # casefold beats lower() for non-ASCII titles; matches the precedent
+        # `sites_page` set for its own `name_asc` sort axis.
+        ordered_sites = sorted(sites, key=lambda s: s.name.casefold())
+    elif group_sort == "registered_desc":
+        ordered_sites = list(reversed(sites))
+    else:  # registered_asc
+        ordered_sites = sites
     # `is_catchall` flag drives the template's `<details>` default-open state
     # for the "(no site)" bucket: that group is the submit_url-noise hot spot
     # operators routinely attack, so collapsing it by default would put a
     # mandatory click on the dominant workflow. Named-site groups stay
     # default-collapsed (the page-wide motivation for `<details>` at all).
     groups: list[tuple[str, list[dict[str, object]], bool]] = []
-    for s in sites:
+    for s in ordered_sites:
         site_rows = buckets[s.id]
         if site_rows:
             groups.append((site_name_by_id[s.id], [_pending_entry(a) for a in site_rows], False))
@@ -145,6 +169,7 @@ def pending_page(
         {
             "groups": groups,
             "order": order,
+            "group_sort": group_sort,
             "total_count": len(rows),
         },
     )
@@ -260,10 +285,12 @@ def sites_page(
         sites = list(reversed(sites))
     elif sort == "name_asc":
         sites = sorted(sites, key=lambda s: s.name.casefold())
-    # REQ-407: counts are read-only on page load. Cheap COUNT(*) (the indexes
-    # exist) — fine to recompute every render rather than caching.
+    # REQ-407: count is read-only on page load. Cheap COUNT(*) (index exists)
+    # — fine to recompute every render rather than caching.
+    # Exclusions count is intentionally NOT surfaced on /sites: an excluded
+    # URL is an operator-decided permanent action, not a state the operator
+    # needs to be re-notified about. The badge was operator-flagged as noise.
     failures_count = len(list_failure_records(state.components))
-    exclusions_count = len(list_exclusion_records(state.components))
     now = int(time.time())
     meta = state.components.meta
     rows = [{"site": s, "health": compute_health(meta.get_feed_state(s.id), now)} for s in sites]
@@ -273,7 +300,6 @@ def sites_page(
         {
             "rows": rows,
             "failures_count": failures_count,
-            "exclusions_count": exclusions_count,
             "sort": sort,
         },
     )

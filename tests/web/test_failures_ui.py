@@ -118,17 +118,23 @@ async def test_ui_unexclude_lifts_exclusion(client: httpx.AsyncClient, app_state
 async def test_sites_page_shows_failure_badge(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
-    """REQ-407: /sites surfaces a count badge linking to /failures."""
-    # Empty state: badges should not render.
+    """REQ-407: /sites surfaces a failure-count badge linking to /failures.
+
+    Exclusions are intentionally NOT surfaced here — operator-decided
+    permanent exclusions are not a state the operator needs to be
+    re-notified about (the badge was flagged as noise). Pinned by the
+    sibling `test_sites_page_omits_exclusions_badge` in `test_sites_ui.py`;
+    this test only covers the failure side."""
+    # Empty state: no badge.
     resp = await client.get("/sites")
     assert resp.status_code == 200
-    assert 'class="badge"' not in resp.text  # no count badge when 0
+    assert 'class="badge"' not in resp.text
     assert 'href="/failures"' in resp.text
 
-    # With rows, the count appears.
+    # Failure rows surface a count badge; exclusion rows do not.
     app_state.components.meta.record_failure("https://example.com/a", "extract")
     app_state.components.meta.add_exclusion("https://example.com/b", "r")
     resp = await client.get("/sites")
     assert 'class="badge"' in resp.text
     assert "1" in resp.text  # failure count
-    assert "1 excluded" in resp.text
+    assert "excluded" not in resp.text.lower()

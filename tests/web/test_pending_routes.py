@@ -110,12 +110,28 @@ async def test_pending_page_wires_response_targets_extension(
     assert 'hx-ext="response-targets"' in body, "<body> must opt into response-targets"
 
 
+async def test_pending_page_renders_sort_dropdowns(client: httpx.AsyncClient) -> None:
+    """Both sort axes are exposed as `<select>` dropdowns inside one GET
+    form (consistent with `/sites`'s sort UI). Pin the structure so a
+    future template edit cannot accidentally revert to plain links or
+    drop one of the two axes."""
+    resp = await client.get("/pending")
+    body = resp.text
+    assert 'name="group_sort"' in body
+    assert 'name="order"' in body
+    # The current selection must round-trip — default values pre-selected.
+    assert 'value="registered_asc" selected' in body
+    assert 'value="desc" selected' in body
+
+
 async def test_pending_page_groups_match_sites_toml_order_not_alphabetical(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
-    """REQ-005: groups render in registration (TOML) order. Pick names where
-    alphabetical order disagrees with registration order so the test would
-    fail if `list_sites` were ever silently re-sorted."""
+    """REQ-005 default (`group_sort=registered`): groups render in
+    registration (TOML) order. Pick names where alphabetical order
+    disagrees with registration order so the test would fail if
+    `list_sites` were ever silently re-sorted, OR if the default
+    `group_sort` value flipped from `registered` to `name_asc`."""
     _write_sites_toml(
         app_state,
         ("site_a", "Zeta", "https://a.test/feed"),
@@ -133,6 +149,48 @@ async def test_pending_page_groups_match_sites_toml_order_not_alphabetical(
     body = resp.text
     # Zeta heading must precede Alpha heading in the body, mirroring TOML order.
     assert body.index("Zeta") < body.index("Alpha")
+
+
+async def test_pending_page_group_sort_alternatives_reorder_groups(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """REQ-005 alternative axes: `name_asc` sorts groups alphabetically;
+    `registered_desc` reverses TOML order. The "(no site)" catch-all
+    stays last regardless — it has no comparable site name and is
+    structurally the lowest-priority bucket, so its position is stable
+    as the operator flips the toggle.
+
+    Vocabulary mirrors `/sites`'s `SiteSort` (registered_asc /
+    registered_desc / name_asc) for cross-page consistency."""
+    _write_sites_toml(
+        app_state,
+        ("site_a", "Zeta", "https://a.test/feed"),
+        ("site_b", "Alpha", "https://b.test/feed"),
+    )
+    _seed_article(
+        app_state, aid="a" * 32, url="https://x.test/a", source_id="site_a", fetched_at=1000
+    )
+    _seed_article(
+        app_state, aid="b" * 32, url="https://x.test/b", source_id="site_b", fetched_at=2000
+    )
+    # An ungrouped row so the catch-all renders too.
+    _seed_article(app_state, aid="c" * 32, url="https://x.test/c", source_id=None, fetched_at=3000)
+
+    # name_asc: alphabetical, Alpha before Zeta, catch-all last.
+    resp = await client.get("/pending?group_sort=name_asc")
+    body = resp.text
+    assert body.index("Alpha") < body.index("Zeta") < body.index("(no site)")
+
+    # registered_desc: TOML order reversed → Alpha (site_b, last in TOML)
+    # before Zeta (site_a, first in TOML), catch-all still last.
+    resp = await client.get("/pending?group_sort=registered_desc")
+    body = resp.text
+    assert body.index("Alpha") < body.index("Zeta") < body.index("(no site)")
+
+    # registered_asc (default): TOML order — Zeta before Alpha, catch-all last.
+    resp = await client.get("/pending?group_sort=registered_asc")
+    body = resp.text
+    assert body.index("Zeta") < body.index("Alpha") < body.index("(no site)")
 
 
 async def test_pending_page_groups_unknown_source_id_into_catchall(

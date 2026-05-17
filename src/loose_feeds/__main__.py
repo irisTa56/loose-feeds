@@ -31,7 +31,18 @@ def main() -> None:
     # root formatter set above. Without this, uvicorn resets them to its own
     # timestamp-less formatters and per-request access logs lose the asctime
     # prefix — the visible majority of log output the user is reading.
-    uvicorn.run(app, host=settings.host, port=settings.port, log_config=None)
+    # `ssl_keyfile` / `ssl_certfile` are passed unconditionally — uvicorn
+    # treats `None` as "no TLS", which matches the unset case. Pairing is
+    # validated by uvicorn (cert without key, or vice versa, raises at
+    # startup rather than silently degrading to HTTP).
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_config=None,
+        ssl_keyfile=settings.ssl_keyfile,
+        ssl_certfile=settings.ssl_certfile,
+    )
 
 
 if __name__ == "__main__":

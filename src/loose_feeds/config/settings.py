@@ -81,6 +81,13 @@ class AppSettings(BaseSettings):
     # has no operational meaning and would only mask the
     # `if max_article_age_days` truthiness footgun at the use sites.
     max_article_age_days: PositiveInt | None = None
+    # Optional TLS. Both must be set together — uvicorn requires the pair.
+    # Motivating case: Claude Desktop's Custom Connector refuses plain HTTP,
+    # so the mounted `/mcp/` endpoint has to be served over HTTPS even on
+    # loopback. Pair with a locally-trusted cert from `mkcert 127.0.0.1
+    # localhost` (`mkcert -install` puts the root CA in the OS trust store).
+    ssl_keyfile: Path | None = None
+    ssl_certfile: Path | None = None
 
     @property
     def resolved_sites_toml_path(self) -> Path:

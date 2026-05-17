@@ -157,17 +157,19 @@ class MetadataStore:
         # through SQLite's per-connection lock — do not construct a second
         # MetadataStore pointing at the same DB, since two connections would
         # contend for the file-level lock instead.
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA journal_mode = WAL")
         # DEP-401: `ON CONFLICT` upsert (used by `record_failure` and
         # `upsert_feed_state`) requires SQLite 3.24+. Fail fast so a degraded
         # environment errors at startup rather than the first upsert call.
+        # Checked before opening so a failure does not leak the underlying
+        # sqlite3 connection (Python warns at GC time otherwise).
         if sqlite3.sqlite_version_info < (3, 24, 0):
             raise RuntimeError(
                 f"SQLite >= 3.24 required for ON CONFLICT upsert; found {sqlite3.sqlite_version}"
             )
+        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA journal_mode = WAL")
 
     def close(self) -> None:
         self._conn.close()

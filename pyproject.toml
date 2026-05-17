@@ -72,7 +72,14 @@ asyncio_mode = "auto"
 addopts = "-ra --cov=loose_feeds --cov-report=term-missing --cov-fail-under=80"
 # Promote ResourceWarning to error so leaked sqlite/lance/file handles fail
 # loudly instead of surfacing as cryptic GC-time warnings during collection.
-filterwarnings = ["error::ResourceWarning"]
+# Also promote PytestUnraisableExceptionWarning — ResourceWarning raised from
+# `__del__` is caught by the unraisable-exception hook before it reaches
+# `error::ResourceWarning`, so without this entry a leaked stream / socket /
+# sqlite connection surfaces only as a printed warning at session summary.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 
 [tool.coverage.run]
 source = ["src/loose_feeds"]

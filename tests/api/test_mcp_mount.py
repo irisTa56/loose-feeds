@@ -30,6 +30,7 @@ from loose_feeds.domain.components import Components
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
+from tests.api.conftest import close_orphan_mcp_streams
 from tests.conftest import FakeEmbedder
 
 
@@ -68,6 +69,15 @@ async def test_get_user_history_through_mcp_mount(app_state: AppState) -> None:
 
     # ASGITransport does not run the ASGI lifespan; drive Starlette's
     # lifespan_context directly so FastMCP's session manager is initialized.
+    import gc as _gc
+
+    # See close_orphan_mcp_streams docstring: upstream MCP SSE handlers
+    # release `sse_stream_reader` references without calling `.close()`, so
+    # any GC cycle between the response finishing and our sweep below
+    # finalizes them and emits ResourceWarning. Pausing GC for the
+    # duration of the test pins the references in place; we close the
+    # orphans by hand and re-enable GC afterwards.
+    _gc.disable()
     try:
         async with app.router.lifespan_context(app):
             # Trailing slash is required: Starlette mounts a sub-app whose
@@ -84,3 +94,8 @@ async def test_get_user_history_through_mcp_mount(app_state: AppState) -> None:
         # `create_app(state=...)` does not own `http_client`; the fixture
         # built it sync, so its async teardown belongs here.
         await app_state.components.http_client.aclose()
+        # See tests/api/conftest.py — upstream MCP SSE handlers leave their
+        # `sse_stream_reader` end open. Sweep + close here so pytest's
+        # `collect_unraisable` hook does not see the resulting ResourceWarning.
+        close_orphan_mcp_streams()
+        _gc.enable()

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from loose_feeds.config.settings import AppSettings
+from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.embed.base import Embedder
@@ -132,7 +132,10 @@ async def run_ingest(
     """
     owns_http = http_client is None
     if http_client is None:
-        http_client = httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+        http_client = httpx.AsyncClient(
+            timeout=DEFAULT_HTTP_TIMEOUT_SEC,
+            headers=DEFAULT_HTTP_HEADERS,
+        )
     ctx = _Context(
         meta=meta,
         vector=vector,

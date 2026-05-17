@@ -8,6 +8,28 @@ def _default_data_dir() -> Path:
     return Path.home() / "Library" / "Application Support" / "loose-feeds"
 
 
+# Outbound headers for every httpx.AsyncClient the app constructs (FastAPI
+# default-components in api/app.py, MCP entry in mcp/server.py, and the
+# `run_ingest` fallback client in ingest/pipeline.py). Single dict rather
+# than a bare User-Agent string so the three construction sites stay in
+# lockstep when a future header tweak is needed (e.g., Accept-Language for
+# WAFs that score on it).
+#
+# The default httpx UA (`python-httpx/X.Y`) is on Cloudflare's bot
+# blocklist — sites like hacks.mozilla.org return 403 to it even for
+# public RSS endpoints. A *browser-shaped* UA is worse, not better:
+# Cloudflare reads it as "this client can solve a JS challenge" and serves
+# Turnstile, which httpx cannot solve (e.g. www.w3.org/blog/feed/ returns
+# 403 cf-mitigated=challenge to a Chrome UA but 200 to this one). The
+# `Mozilla/5.0 (compatible; <agent>; +<url>)` shape is the long-standing
+# convention for feed readers and crawlers and is what both sites accept.
+DEFAULT_HTTP_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (compatible; loose-feeds/0.1; +https://github.com/irisTa56/loose-feeds)"
+    ),
+}
+
+
 class AppSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="LOOSE_FEEDS_",

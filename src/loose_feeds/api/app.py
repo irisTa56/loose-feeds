@@ -16,7 +16,7 @@ from loose_feeds.api import (
     sites,
 )
 from loose_feeds.api.state import AppState
-from loose_feeds.config.settings import AppSettings
+from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.embed.base import build_embedder
 from loose_feeds.scheduler.runner import IngestScheduler
@@ -40,7 +40,10 @@ def _build_default_components(settings: AppSettings) -> Components:
     run_migrations(settings.data_dir, dim=embedder.dim)
     meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
-    http_client = httpx.AsyncClient(timeout=settings.http_timeout_sec)
+    http_client = httpx.AsyncClient(
+        timeout=settings.http_timeout_sec,
+        headers=DEFAULT_HTTP_HEADERS,
+    )
     return Components(
         meta=meta,
         vector=vector,

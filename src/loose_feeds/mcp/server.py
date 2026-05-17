@@ -5,7 +5,7 @@ from typing import Any, Literal
 import httpx
 from fastmcp import FastMCP
 
-from loose_feeds.config.settings import AppSettings
+from loose_feeds.config.settings import DEFAULT_HTTP_HEADERS, AppSettings
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
 from loose_feeds.domain.prefilter import prefilter_vector_topk
@@ -286,7 +286,10 @@ def main() -> None:
     run_migrations(settings.data_dir, dim=embedder.dim)
     meta = MetadataStore(settings.data_dir / "loose-feeds.db")
     vector = LanceVectorStore(settings.data_dir / "vectors.lance", dim=embedder.dim)
-    http_client = httpx.AsyncClient(timeout=settings.http_timeout_sec)
+    http_client = httpx.AsyncClient(
+        timeout=settings.http_timeout_sec,
+        headers=DEFAULT_HTTP_HEADERS,
+    )
     components = Components(
         meta=meta,
         vector=vector,

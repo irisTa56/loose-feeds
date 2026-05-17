@@ -234,16 +234,14 @@ class Components:
             # case. Playwright's default UA contains `HeadlessChrome/<ver>`
             # which Cloudflare's first-line bot check pattern-matches on
             # to serve a challenge that headless Chromium cannot solve
-            # (no `cf_clearance` cookie is ever set, ingest deadlocks at
-            # 30 s `networkidle` timeout). Stripping the `Headless` marker
-            # makes Cloudflare skip the challenge entirely — observed in
-            # live probes against `lab-brains.as-1.co.jp` (the canonical
-            # site driving REQ-901). We construct the UA from
-            # `browser.version` so the version stays in sync with whatever
+            # (no `cf_clearance` cookie is ever set, ingest stalls at the
+            # page load timeout). Stripping the `Headless` marker makes
+            # Cloudflare skip the challenge entirely. We construct the UA
+            # from `browser.version` so it stays in sync with whatever
             # Chromium Playwright bundles; hard-coding would silently
             # drift toward re-detection as the version ages. macOS
             # platform string is fixed per CON-902 (Linux deployment is
-            # out of scope).
+            # out of scope). See REQ-901 for the motivating site class.
             context = await browser.new_context(
                 storage_state=str(state_path) if state_path.exists() else None,
                 user_agent=(

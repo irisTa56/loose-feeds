@@ -332,10 +332,9 @@ async def _open_page(
         aborts every cross-host subresource (image CDNs, Google Fonts,
         analytics beacons — typical pages have dozens). Each abort
         registers as network activity, so the 500 ms idle window
-        never opens within the 30 s timeout. This was the prior
-        choice; replaced after observing 30 s timeouts on
-        `lab-brains.as-1.co.jp` even though the page itself loads in
-        under a second.
+        never opens within the timeout. This was the prior choice;
+        replaced after observing the timeout on a real
+        Cloudflare-fronted page that itself loads in under a second.
       - `domcontentloaded`: fires before SPA-hydrated content has
         rendered. Works for plain HTML pages and feed XML, but would
         miss the body on JS-rendered article pages — exactly the
@@ -346,15 +345,14 @@ async def _open_page(
         heavy case it's fast because aborts resolve immediately.
 
     Cloudflare challenge note: the previous comment claimed
-    `networkidle` was required for Turnstile. Live probes against
-    `lab-brains.as-1.co.jp` showed that headless Chromium with
-    Playwright's default `HeadlessChrome` UA cannot solve the
-    challenge regardless of wait condition (no `cf_clearance` is ever
-    issued). With the UA strip in `Components.ensure_browser`,
-    Cloudflare no longer serves a challenge on this class of site, so
-    waiting for the post-challenge reload is moot. Sites that DO
-    serve a challenge despite the UA strip fall under RISK-904 and
-    are operator-unflagged.
+    `networkidle` was required for Turnstile. Live probes showed that
+    headless Chromium with Playwright's default `HeadlessChrome` UA
+    cannot solve the challenge regardless of wait condition (no
+    `cf_clearance` is ever issued). With the UA strip in
+    `Components.ensure_browser`, Cloudflare no longer serves a
+    challenge on this class of site, so waiting for the post-challenge
+    reload is moot. Sites that DO serve a challenge despite the UA
+    strip fall under RISK-904 and are operator-unflagged.
     """
     host = _hostname(url)
     if not host:

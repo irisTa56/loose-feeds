@@ -319,9 +319,8 @@ async def test_ensure_browser_strips_headless_marker_from_ua(
     `HeadlessChrome/<version>`, which Cloudflare's first-line bot check
     pattern-matches on to serve an unsolvable challenge. The fix is to
     override the UA at `new_context` time so the `Headless` marker is
-    gone. Verified live against `lab-brains.as-1.co.jp` — without this
-    override, headless Playwright deadlocks at the 30 s `networkidle`
-    timeout because `cf_clearance` is never issued.
+    gone. Without this override, headless Playwright stalls until the
+    page load timeout because `cf_clearance` is never issued.
 
     Pin two properties:
 

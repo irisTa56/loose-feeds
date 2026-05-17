@@ -393,12 +393,11 @@ async def test_fetch_via_browser_uses_load_wait(
     installed in `_install_route_guard` aborts every cross-host
     subresource (image CDNs, fonts, analytics) on a typical page.
     Each abort registers as network activity, so `wait_until="networkidle"`
-    would never settle within the timeout — verified live against
-    `lab-brains.as-1.co.jp`, which hit a 30 s timeout on networkidle
-    despite the page itself loading in under a second. `load` fires
-    after main resources have loaded or errored (aborts count as
-    errored), which is fast and correct for our extract / parse
-    consumers.
+    never settles within the timeout — observed in live probes against
+    a Cloudflare-fronted page that itself loads in under a second.
+    `load` fires after main resources have loaded or errored (aborts
+    count as errored), which is fast and correct for our extract /
+    parse consumers.
 
     Pin the kwarg via the fake so a refactor that swaps `load` back to
     `networkidle` (or to `domcontentloaded`, which would miss

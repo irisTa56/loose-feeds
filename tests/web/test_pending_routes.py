@@ -96,6 +96,20 @@ async def test_pending_page_empty_state(client: httpx.AsyncClient) -> None:
     assert 'href="/failures"' in body
 
 
+async def test_pending_page_wires_response_targets_extension(
+    client: httpx.AsyncClient,
+) -> None:
+    """Pins the page-level htmx wiring that makes 404 / 409 responses
+    visible (rather than silently skipped by htmx 1.x's default
+    skip-swap-on-error). Without these, the operator's click on a stale
+    row would visually no-op — a silent-failure regression the test
+    suite needs to catch at template-edit time."""
+    resp = await client.get("/pending")
+    body = resp.text
+    assert "response-targets.js" in body, "response-targets extension script must load"
+    assert 'hx-ext="response-targets"' in body, "<body> must opt into response-targets"
+
+
 async def test_pending_page_groups_match_sites_toml_order_not_alphabetical(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
@@ -125,7 +139,14 @@ async def test_pending_page_groups_unknown_source_id_into_catchall(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
     """REQ-003: source_id=None and source_id pointing at a non-existent site
-    both fall into the catch-all "(no site)" group."""
+    both fall into the catch-all "(no site)" group. Also pins:
+    - Each group renders as `<details class="pending-group">` (so future
+      flat-list reverts get caught).
+    - The catch-all group is `<details ... open>` (default-open) while
+      named-site groups are not — operator's dominant workflow targets
+      this group, so a mandatory click on it is undesirable friction.
+    - The row form carries `hx-target-error` so 404 / 409 fragments can
+      swap the stale row in place (the bug Q2 closed)."""
     _write_sites_toml(app_state, ("site_a", "Site A", "https://a.test/feed"))
     _seed_article(
         app_state, aid="a" * 32, url="https://x.test/a", source_id="site_a", fetched_at=1000
@@ -144,6 +165,13 @@ async def test_pending_page_groups_unknown_source_id_into_catchall(
     # Both untagged rows live in the catch-all section.
     assert "https://x.test/b" in body
     assert "https://x.test/c" in body
+    # `<details class="pending-group">` for the named site (default-closed).
+    assert '<details class="pending-group">' in body
+    # `<details class="pending-group" open>` for the catch-all (default-open).
+    assert '<details class="pending-group" open>' in body
+    # Per-row form attributes that make 4xx visible.
+    assert 'hx-target-error="#pending-' in body
+    assert 'hx-swap-error="outerHTML"' in body
 
 
 async def test_pending_page_empty_site_group_not_rendered(
@@ -206,25 +234,66 @@ async def test_ui_pending_delete_pending_returns_200_and_removes_row(
     assert excl[0].reason == DELETED_FROM_PENDING_REASON
 
 
-async def test_ui_pending_delete_unknown_article_returns_404(
+async def test_ui_pending_delete_unknown_article_surfaces_stale_fragment(
     client: httpx.AsyncClient,
 ) -> None:
+    """404 path returns a `pending-row-stale` (informational, blue)
+    fragment — not `pending-row-degraded` (orange, real partial failure).
+    Distinguishing the two prevents operators from learning to ignore the
+    orange-warning color when it does matter (orphan vector)."""
     resp = await client.post(f"/ui/pending/{'c' * 32}/delete")
     assert resp.status_code == 404
+    assert "pending-row-stale" in resp.text
+    assert "pending-row-degraded" not in resp.text
+    assert "Reload the page" in resp.text
 
 
-async def test_ui_pending_delete_non_pending_returns_409(
+async def test_ui_pending_delete_non_pending_surfaces_stale_fragment(
     client: httpx.AsyncClient, app_state: AppState
 ) -> None:
+    """Stale-UI race surfacing: operator clicked delete on a row that the
+    recommender pass has since transitioned to `recommended`. The 409
+    response is `pending-row-stale` (not -degraded — nothing is broken,
+    just the operator's view) and the visible reason must name the new
+    status verbatim so the operator understands why the action failed."""
     aid = "d" * 32
     _seed_article(app_state, aid=aid, url="https://x.test/d", source_id=None, fetched_at=1000)
     app_state.components.meta.transition_status(aid, "pending", "recommended", "recommender")
 
     resp = await client.post(f"/ui/pending/{aid}/delete")
     assert resp.status_code == 409
-    # The row is still there.
+    assert "pending-row-stale" in resp.text
+    assert "pending-row-degraded" not in resp.text
+    assert "recommended" in resp.text
+    assert "Reload the page" in resp.text
+    # The row is still there in SQLite (no destructive write happened).
     article = app_state.components.meta.get_article(aid)
     assert article is not None and article.status == "recommended"
+
+
+async def test_ui_pending_delete_wrong_status_escapes_html_chars(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """Defense in depth: `articles.status` has no schema-level CHECK
+    constraint (`store/migrations.py`), so a tampered DB row could carry
+    markup. The route HTML-escapes the value before interpolation; this
+    pins the guard so a future refactor that drops the escape (e.g.
+    "trusted because Literal") is caught."""
+    aid = "f" * 32
+    _seed_article(app_state, aid=aid, url="https://x.test/f", source_id=None, fetched_at=1000)
+    # Bypass the high-level API to write a status value that would never
+    # come from the state machine — exactly the tampered-DB scenario the
+    # escape is defending against.
+    app_state.components.meta._conn.execute(  # noqa: SLF001
+        "UPDATE articles SET status = ? WHERE id = ?",
+        ("<script>alert(1)</script>", aid),
+    )
+    app_state.components.meta._conn.commit()  # noqa: SLF001
+
+    resp = await client.post(f"/ui/pending/{aid}/delete")
+    assert resp.status_code == 409
+    assert "<script>alert(1)</script>" not in resp.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in resp.text
 
 
 async def test_ui_pending_delete_orphan_vector_surfaces_degraded_fragment(

@@ -10,6 +10,8 @@
   <form hx-post="/ui/pending/{{ entry.article.id }}/delete"
         hx-target="#pending-{{ entry.article.id }}"
         hx-swap="outerHTML"
+        hx-target-error="#pending-{{ entry.article.id }}"
+        hx-swap-error="outerHTML"
         hx-confirm="Delete this article and exclude its URL from future ingest?">
     <button type="submit">Delete</button>
   </form>

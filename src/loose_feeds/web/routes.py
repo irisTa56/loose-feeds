@@ -1,3 +1,4 @@
+import html
 import time
 from pathlib import Path
 from typing import Annotated, Literal
@@ -126,13 +127,18 @@ def pending_page(
             buckets[r.source_id].append(r)
         else:
             ungrouped.append(r)
-    groups: list[tuple[str, list[dict[str, object]]]] = []
+    # `is_catchall` flag drives the template's `<details>` default-open state
+    # for the "(no site)" bucket: that group is the submit_url-noise hot spot
+    # operators routinely attack, so collapsing it by default would put a
+    # mandatory click on the dominant workflow. Named-site groups stay
+    # default-collapsed (the page-wide motivation for `<details>` at all).
+    groups: list[tuple[str, list[dict[str, object]], bool]] = []
     for s in sites:
         site_rows = buckets[s.id]
         if site_rows:
-            groups.append((site_name_by_id[s.id], [_pending_entry(a) for a in site_rows]))
+            groups.append((site_name_by_id[s.id], [_pending_entry(a) for a in site_rows], False))
     if ungrouped:
-        groups.append((_UNGROUPED_LABEL, [_pending_entry(a) for a in ungrouped]))
+        groups.append((_UNGROUPED_LABEL, [_pending_entry(a) for a in ungrouped], True))
     return templates.TemplateResponse(
         request,
         "pending.html",
@@ -151,13 +157,29 @@ def _pending_entry(article: Article) -> dict[str, object]:
     }
 
 
-_ORPHAN_VECTOR_FRAGMENT = (
-    '<div class="pending-row pending-row-degraded" role="status">'
-    '<div class="pending-meta">'
-    "Deleted, but vector cleanup failed (article id <code>{aid}</code>). "
-    "Reload the page to clear this notice; check server logs to reconcile."
-    "</div></div>"
+_DEGRADED_ROW_TEMPLATE = (
+    '<div class="pending-row {variant_class}" role="status">'
+    '<div class="pending-meta">{message_html}</div></div>'
 )
+
+
+def _stale_row(message_html: str) -> str:
+    """Inline marker for a no-op delete (404 / 409): operator's view was
+    stale. Visually distinct from `_failed_row` so operators do not learn
+    to ignore the orange-warning color when it does mean a real partial
+    failure."""
+    return _DEGRADED_ROW_TEMPLATE.format(
+        variant_class="pending-row-stale", message_html=message_html
+    )
+
+
+def _failed_row(message_html: str) -> str:
+    """Inline marker for a real partial failure (orphan vector). Reserved
+    for genuinely degraded system state — keeps the orange-warning signal
+    load-bearing."""
+    return _DEGRADED_ROW_TEMPLATE.format(
+        variant_class="pending-row-degraded", message_html=message_html
+    )
 
 
 @router.post("/ui/pending/{article_id}/delete", response_class=HTMLResponse)
@@ -167,25 +189,54 @@ def ui_pending_delete(
 ) -> HTMLResponse:
     """Delete a pending article and exclude its URL (REQ-009).
 
-    On full success: empty 200 → hx-swap removes the row.
+    Every non-success branch returns an HTML fragment (not a JSON detail)
+    so the htmx response-targets extension wired on `_pending_row.html`
+    can swap it in place of the stale row. Without this, htmx 1.x's
+    default skip-swap-on-error would leave the operator's click silently
+    no-op'd — exactly the "log-only failure" pattern CLAUDE.md "Error
+    handling lifecycle" memory warns against.
 
-    On `OrphanVectorError` (SQLite committed but LanceDB delete failed):
-    return 200 with a small inline fragment that replaces the row in place,
-    so the operator can *see* that the operation was partial — relying on
-    server logs alone is responsibility-abdication for surface-visible
-    state (CLAUDE.md "Error handling lifecycle"). The fragment replaces
-    the row via the same `hx-swap="outerHTML"` the success path uses, and
-    the operator can reload to clear it once they have acted on the log.
+    Status codes are preserved (404 / 409 / 200-with-degraded) so the
+    response is still semantically correct for non-HTMX callers and for
+    test introspection.
+
+    Any dynamic value interpolated into the fragments is passed through
+    `html.escape` first. `actual_status` originates from a `TEXT NOT NULL`
+    column with no CHECK constraint (see `store/migrations.py`), so a
+    tampered DB row could in principle smuggle markup into the response
+    body. Adding a schema-level CHECK is a separate concern; defense in
+    depth at the formatting site is the cheap correct guard here.
     """
     try:
         delete_pending_article(state.components, article_id)
-    except ArticleNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="article not found") from exc
-    except WrongStatusForDeleteError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except OrphanVectorError as exc:
+    except ArticleNotFoundError:
         return HTMLResponse(
-            content=_ORPHAN_VECTOR_FRAGMENT.format(aid=exc.article_id),
+            content=_stale_row(
+                "Already deleted by another action. Reload the page to refresh the list."
+            ),
+            status_code=404,
+        )
+    except WrongStatusForDeleteError as exc:
+        return HTMLResponse(
+            content=_stale_row(
+                f"Reclassified since this page loaded (now "
+                f"<code>{html.escape(exc.actual_status)}</code>). "
+                "Reload the page to refresh the list."
+            ),
+            status_code=409,
+        )
+    except OrphanVectorError as exc:
+        # `exc.article_id` is constrained by `validate_article_id` (PAT-004)
+        # before it can reach this branch — vector.delete validates and would
+        # raise ValueError on a malformed id, which the domain layer wraps
+        # but only after the SQLite step which also rejects bad ids. Escaping
+        # anyway for symmetry / defense in depth.
+        return HTMLResponse(
+            content=_failed_row(
+                f"Deleted, but vector cleanup failed (article id "
+                f"<code>{html.escape(exc.article_id)}</code>). "
+                "Reload the page to clear this notice; check server logs to reconcile."
+            ),
             status_code=200,
         )
     return HTMLResponse(content="", status_code=200)

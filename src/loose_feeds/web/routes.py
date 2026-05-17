@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 from typing import Annotated, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
@@ -25,7 +26,12 @@ from loose_feeds.domain.delete import (
     WrongStatusForDeleteError,
     delete_pending_article,
 )
-from loose_feeds.domain.discover import DiscoveryError, DiscoveryRejection, discover_site
+from loose_feeds.domain.discover import (
+    DiscoveryError,
+    DiscoveryRejection,
+    UnreachableURLError,
+    discover_site,
+)
 from loose_feeds.domain.failures import (
     exclude_url,
     list_exclusion_records,
@@ -34,6 +40,14 @@ from loose_feeds.domain.failures import (
     unexclude_url,
 )
 from loose_feeds.domain.health import compute_health
+from loose_feeds.domain.re_extract import (
+    ArticleNotFoundError as ReExtractArticleNotFoundError,
+)
+from loose_feeds.domain.re_extract import (
+    BrowserFetchError,
+    ReExtractEmptyError,
+    re_extract,
+)
 from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
@@ -175,10 +189,27 @@ def pending_page(
     )
 
 
-def _pending_entry(article: Article) -> dict[str, object]:
+def _pending_entry(
+    article: Article,
+    *,
+    content_length: int | None = None,
+    error_message: str | None = None,
+) -> dict[str, object]:
     return {
         "article": article,
         "created_at_human": _format_ts(article.created_at),
+        # TASK-922: surface body length so the re-extract success path
+        # has something to render next to the row. `None` on initial
+        # render (we don't pay a LanceDB roundtrip per row); the
+        # re-extract handler fills it in on the swap-back HTML fragment.
+        "content_length": content_length,
+        # Inline error from the most recent action against this row
+        # (e.g. re-extract failure). `None` on initial render and on
+        # the success-path swap-back, so the error block stays out of
+        # the DOM unless the operator's last action actually failed.
+        # The row keeps its `id="pending-{id}"` and action buttons so
+        # the operator can retry without reloading the page.
+        "error_message": error_message,
     }
 
 
@@ -265,6 +296,118 @@ def ui_pending_delete(
             status_code=200,
         )
     return HTMLResponse(content="", status_code=200)
+
+
+def _re_extract_failure_response(
+    request: Request,
+    article_id: str,
+    state: AppState,
+    error_message: str,
+    status_code: int,
+) -> HTMLResponse:
+    """Swap-back response that keeps the row identity (id + action buttons).
+
+    The delete-side `_failed_row` template emits a `<div>` with no `id`,
+    which is correct there because the article is gone — htmx swaps in
+    the orange-warning fragment and the operator reloads to refresh.
+    Re-extract is different: the article row still exists, the operator
+    will likely want to retry, and the next page reload re-renders it
+    anyway. Rendering the same `_pending_row.html` (carrying
+    `error_message`) preserves `id="pending-{id}"` and the action
+    buttons so a retry click hits the same swap target.
+
+    The `status_code` is preserved (422 / 502) so non-htmx callers and
+    test introspection see the semantically correct code; htmx's
+    `hx-target-error` configuration on the form swaps the body in
+    place regardless of class."""
+    article = state.components.meta.get_article(article_id)
+    if article is None:
+        # Lost the row between the failure and the swap-back render —
+        # treat as stale so the operator reloads.
+        return HTMLResponse(
+            content=_stale_row("Row vanished concurrently. Reload to refresh."),
+            status_code=status_code,
+        )
+    return templates.TemplateResponse(
+        request,
+        "_pending_row.html",
+        {"entry": _pending_entry(article, error_message=error_message)},
+        status_code=status_code,
+    )
+
+
+@router.post("/ui/pending/{article_id}/re-extract", response_class=HTMLResponse)
+async def ui_pending_re_extract(
+    request: Request,
+    article_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> HTMLResponse:
+    """Re-extract a pending article and swap the row in place (TASK-922).
+
+    Calls the same `re_extract` domain primitive the JSON route uses
+    (PAT-002). Success replaces the row fragment with a fresh
+    `_pending_row.html` rendering carrying the new `content_length`;
+    failures re-render the same template with an inline error message
+    so the row keeps its identity and action buttons (the operator
+    can retry without reloading)."""
+    try:
+        result = await re_extract(
+            article_id,
+            components=state.components,
+            http_timeout_sec=state.settings.http_timeout_sec,
+        )
+    except ReExtractArticleNotFoundError:
+        return HTMLResponse(
+            content=_stale_row(
+                "Already removed by another action. Reload the page to refresh the list."
+            ),
+            status_code=404,
+        )
+    except ReExtractEmptyError:
+        return _re_extract_failure_response(
+            request,
+            article_id,
+            state,
+            "Re-extract returned no body — likely a JS-rendered page (consider "
+            "requires_browser) or a paginated article. Retry or reload.",
+            status_code=422,
+        )
+    except BrowserFetchError as exc:
+        return _re_extract_failure_response(
+            request,
+            article_id,
+            state,
+            f"Browser fetch failed: {exc}. Retry or check server logs.",
+            status_code=502,
+        )
+    except httpx.HTTPError as exc:
+        return _re_extract_failure_response(
+            request,
+            article_id,
+            state,
+            f"Fetch failed: {exc}. Retry or check server logs.",
+            status_code=502,
+        )
+
+    # Success: render the row with the updated content_length so the
+    # operator sees the diagnostic immediately. The article row in
+    # SQLite is unchanged except for `fetched_at`/`updated_at`, so we
+    # re-fetch to pick those up in the template.
+    article = state.components.meta.get_article(article_id)
+    if article is None:
+        # Pathological: re-extract just succeeded against this id. A
+        # disappearance here means a concurrent delete; treat as stale.
+        return HTMLResponse(
+            content=_stale_row(
+                "Re-extracted, but the row vanished concurrently. Reload to refresh."
+            ),
+            status_code=200,
+        )
+    return templates.TemplateResponse(
+        request,
+        "_pending_row.html",
+        {"entry": _pending_entry(article, content_length=result.content_length)},
+    )
 
 
 SiteSort = Literal["registered_asc", "registered_desc", "name_asc"]
@@ -388,16 +531,54 @@ def ui_failure_unexclude(
     return Response(status_code=200, content="")
 
 
-def _render_error(request: Request, exc: Exception) -> HTMLResponse:
-    # Reuse the HTTP-side mapping so HTMX status codes match the JSON API and
-    # the rendered detail string stays consistent across surfaces.
-    http_exc = map_site_error(exc)
+def _render_discover_error(
+    request: Request,
+    *,
+    detail: str,
+    status_code: int,
+    retry_url: str,
+    retryable: bool,
+) -> HTMLResponse:
+    """Render `_discovery_error.html` with optional Retry-with-browser CTA.
+
+    Single helper for every discover failure fragment. The caller
+    decides `retryable` per failure shape — `_retryable_for_exception`
+    encodes the generic-exception case; `DiscoveryRejection` branches
+    set it explicitly because the rejection shape carries the relevant
+    signal (`needs_js` → True, `no_article_clusters` → False) more
+    directly than the exception class would.
+
+    Retry CTA visibility additionally requires the request to not have
+    been a browser attempt itself — that suppression happens at the
+    call site (callers pass `retryable=False` when `use_browser` was
+    already True), not here, to keep the helper's signature focused
+    on render input rather than dispatch state."""
     return templates.TemplateResponse(
         request,
         "_discovery_error.html",
-        {"detail": http_exc.detail},
-        status_code=http_exc.status_code,
+        {
+            "detail": detail,
+            "retryable_with_browser": retryable,
+            "retry_url": retry_url,
+        },
+        status_code=status_code,
     )
+
+
+def _retryable_for_exception(exc: Exception, *, use_browser_attempted: bool) -> bool:
+    """Decide whether a `DiscoveryError` shape is retry-worthy.
+
+    `UnreachableURLError` (Cloudflare 403, transient transport
+    failures Playwright sometimes pushes through via the rendered
+    network stack) is the only generic-exception case where switching
+    transport plausibly helps. `UnsafeURLError` and bare `DiscoveryError`
+    indicate operator-side issues (private IP, malformed URL) that
+    Playwright would refuse identically. Already-attempted browser
+    requests suppress the CTA unconditionally to avoid an infinite
+    Retry loop."""
+    if use_browser_attempted:
+        return False
+    return isinstance(exc, UnreachableURLError)
 
 
 @router.post("/ui/sites/discover", response_class=HTMLResponse)
@@ -405,35 +586,58 @@ async def ui_sites_discover(
     request: Request,
     state: Annotated[AppState, Depends(get_state)],
     url: Annotated[str, Form()],
+    use_browser: Annotated[bool, Form()] = False,
 ) -> HTMLResponse:
     try:
         result = await discover_site(
             url,
             state.components,
             max_article_age_days=state.settings.max_article_age_days,
+            use_browser=use_browser,
+            http_timeout_sec=state.settings.http_timeout_sec,
         )
     except DiscoveryRejection as exc:
         # `DiscoveryRejection` subclasses `DiscoveryError`, so without this
-        # branch the `_render_error` fallback would map it to 502. The JSON
-        # API in `api/sites.py` returns 422 for `needs_js`; mirror that here
-        # so the HTMX surface conveys the same actionable category (TASK-327).
+        # branch the `_render_discover_error` fallback would map it via
+        # `map_site_error` to 502. The JSON API in `api/sites.py` returns
+        # 422 for `needs_js`; mirror that here so the HTMX surface conveys
+        # the same actionable category (TASK-327). `no_article_clusters`
+        # is the operator pointing at the wrong page (top-level menu
+        # instead of article list); a browser retry would land in the
+        # same cluster analysis and reject identically — CTA suppressed.
         if exc.reason == "needs_js":
-            return templates.TemplateResponse(
+            return _render_discover_error(
                 request,
-                "_discovery_error.html",
-                {"detail": NEEDS_JS_MESSAGE},
+                detail=NEEDS_JS_MESSAGE,
                 status_code=422,
+                retry_url=url,
+                retryable=not use_browser,
             )
         if exc.reason == "no_article_clusters":
-            return templates.TemplateResponse(
+            return _render_discover_error(
                 request,
-                "_discovery_error.html",
-                {"detail": NO_ARTICLE_CLUSTERS_MESSAGE},
+                detail=NO_ARTICLE_CLUSTERS_MESSAGE,
                 status_code=422,
+                retry_url=url,
+                retryable=False,
             )
-        return _render_error(request, exc)
+        http_exc = map_site_error(exc)
+        return _render_discover_error(
+            request,
+            detail=http_exc.detail,
+            status_code=http_exc.status_code,
+            retry_url=url,
+            retryable=_retryable_for_exception(exc, use_browser_attempted=use_browser),
+        )
     except DiscoveryError as exc:
-        return _render_error(request, exc)
+        http_exc = map_site_error(exc)
+        return _render_discover_error(
+            request,
+            detail=http_exc.detail,
+            status_code=http_exc.status_code,
+            retry_url=url,
+            retryable=_retryable_for_exception(exc, use_browser_attempted=use_browser),
+        )
     return templates.TemplateResponse(
         request,
         "_candidates.html",
@@ -474,7 +678,16 @@ def ui_sites_add(
     try:
         site = add_site(entry, state.components)
     except SiteAlreadyExistsError as exc:
-        return _render_error(request, exc)
+        # Not a discover failure — retry-with-browser would not change a
+        # duplicate-id outcome, so we render the same error template
+        # without the Retry CTA.
+        http_exc = map_site_error(exc)
+        return templates.TemplateResponse(
+            request,
+            "_discovery_error.html",
+            {"detail": http_exc.detail, "retryable_with_browser": False, "retry_url": ""},
+            status_code=http_exc.status_code,
+        )
     health = compute_health(state.components.meta.get_feed_state(site.id), int(time.time()))
     return templates.TemplateResponse(
         request,

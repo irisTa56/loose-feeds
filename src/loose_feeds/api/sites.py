@@ -88,6 +88,13 @@ def map_site_error(exc: Exception) -> HTTPException:
 
 class DiscoverBody(BaseModel):
     url: HttpUrl
+    # Operator-opt-in browser-routed discover (REQ-911 follow-up). False
+    # is the cost-free default; `True` widens the SSRF allowlist for the
+    # single discover call and routes every fetch through Playwright.
+    # Used by the HTMX "Retry with browser" button surfaced on the
+    # `/sites` discover failure UI, and available on the JSON API for
+    # symmetry.
+    use_browser: bool = False
 
 
 class DiscoveryCandidateOut(BaseModel):
@@ -160,6 +167,8 @@ async def post_discover(
             str(body.url),
             state.components,
             max_article_age_days=state.settings.max_article_age_days,
+            use_browser=body.use_browser,
+            http_timeout_sec=state.settings.http_timeout_sec,
         )
     except DiscoveryRejection as exc:
         # `reason` is the machine-readable category; the HTTP code is fixed

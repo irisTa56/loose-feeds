@@ -1,1 +1,30 @@
-<div class="error">{{ detail }}</div>
+<div class="error">
+  {{ detail }}
+  {% if retryable_with_browser %}
+    {# Discover failed in a way that *might* mean the site needs JS
+       rendering or is behind Cloudflare (needs_js / 403 from an
+       allowlisted host). Offer an explicit opt-in to retry through
+       Playwright. Operator-driven so NFR-901 (no automatic browser
+       cost) is preserved — clicking this is the consent.
+
+       `retry_url` flows from a `Form()` field at the route layer
+       directly into the hidden input here. Jinja2's `Jinja2Templates`
+       enables autoescape for `.html` extensions by default, so the
+       `{{ retry_url }}` interpolation is HTML-escaped — a URL
+       containing `"` or `<` cannot break out of the `value` attribute.
+       Keep this template `.html`; renaming to `.htmx` or similar
+       would disable autoescape silently. #}
+    <form class="row"
+          hx-post="/ui/sites/discover"
+          hx-target="#discovery-result"
+          hx-swap="innerHTML"
+          hx-target-error="#discovery-result"
+          hx-swap-error="innerHTML"
+          style="margin-top: .5rem;">
+      <input type="hidden" name="url" value="{{ retry_url }}">
+      <input type="hidden" name="use_browser" value="true">
+      <button type="submit">Retry with browser</button>
+      <span class="htmx-indicator">retrying via browser…</span>
+    </form>
+  {% endif %}
+</div>

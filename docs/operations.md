@@ -155,6 +155,85 @@ everywhere the value is used.
 | [`search.py` over-fetch multiplier `k * 4`](../src/loose_feeds/domain/search.py#L38) | Status post-filter requires LanceDB to return more candidates than `k`; multiplier is the heuristic budget | Raise if a status filter on a sparse cohort (e.g., `recommended` in a sea of `pending`) systematically returns short results | Returned `len(hits) < k` despite ample matching candidates |
 | [`VoyageEmbedder.batch_size`](../src/loose_feeds/embed/voyage.py#L28) | Per-call batch to the Voyage API | Raise to amortize HTTPS round-trips; lower if hitting rate limits | Embedding RPS in logs / Voyage dashboard |
 
+## Sites requiring a browser
+
+Some sites cannot be ingested through `httpx`:
+
+- **Cloudflare JS challenge** (`cf-mitigated: challenge`): the server expects the client to run Turnstile JS and present a `cf_clearance` cookie. Header tweaks have no effect.
+- **JS-rendered SPAs**: the server returns `200 OK` with an empty shell; `trafilatura` extracts nothing.
+
+For these, set `requires_browser = true` on the site's `sites.toml` row. The flag is orthogonal to feed-vs-scrape — set it on either shape.
+
+```toml
+[[site]]
+id = "lab-brains"
+name = "lab-brains.as-1.co.jp"
+feed_url = "https://lab-brains.as-1.co.jp/feed/"
+requires_browser = true
+```
+
+### When to flag
+
+Flag a site after observing one of:
+
+- Repeated `403` rows in `failed_entries` (`last_error = "extract"`) for that host, with no header / cookie tweak helping.
+- Successful HTTP fetches but `last_error = "empty"` rows — `trafilatura` sees no body because the article content is JS-injected.
+
+If neither pattern matches, leave the flag off — Playwright is roughly 10× slower per fetch than `httpx`.
+
+### Registering a site that needs the browser
+
+Three paths:
+
+1. **Discover with "Retry with browser"** *(recommended)*. Paste the URL into the `/sites` discover form. If the httpx-path discover fails with `needs_js` or an `UnreachableURLError` (which Cloudflare-challenged sites surface as), the error fragment renders a **Retry with browser** button. Clicking it re-runs the same discover flow through Playwright, with the candidate host transiently widened in the SSRF allowlist for the duration of the call. On success the operator picks a candidate as usual; the resulting `add_site` POST should be sent with `requires_browser=true` so ingest takes the browser path going forward.
+2. **Direct `POST /api/sites` with `requires_browser=true`**. Skips discover entirely. You provide `feed_url` or `index_url`+`article_url_pattern` yourself. The endpoint probes the URL via the browser before persisting; a probe failure surfaces as 502.
+3. **Hand-edit `sites.toml`** + restart. Always works, no probe.
+
+Discover itself is NOT auto-routed through the browser — operator opt-in is required on every retry so we honor the "no automatic browser cost" invariant.
+
+### Installing the browser extra
+
+The `playwright` package is an optional dependency, and Chromium itself is a ~200 MB binary downloaded separately. Run both:
+
+```sh
+uv sync --extra browser
+uv run playwright install chromium
+```
+
+On startup, if `sites.toml` lists any `requires_browser = true` row but `playwright` is not importable, `loose-feeds` raises `MissingPlaywrightError` with the install command — fail-fast rather than discovering the issue at the first ingest tick.
+
+### What happens at runtime
+
+- Playwright **does not start at process boot**. The first time a flagged site is hit (ingest tick, manual submit of a matching URL, or `POST /api/sites` with `requires_browser=true`), `Components.ensure_browser` launches Chromium and opens a persistent context.
+- The persistent context's cookies — including `cf_clearance` — are saved to `data_dir/browser_state.json` on graceful shutdown and loaded back on the next start, so the challenge is not re-solved every tick.
+- Concurrent browser fetches are capped at 2 (`BROWSER_CONCURRENCY` in [`ingest/browser.py`](../src/loose_feeds/ingest/browser.py)). Raising the cap inflates peak memory without a workload that benefits at this app's scale.
+- SSRF is enforced in two layers (REQ-913): an entry-point host check before `page.goto`, and a `context.route("**/*", handler)` interceptor that aborts any in-page subresource / redirect to a host not in the allowlist. The allowlist is the union of `sites.toml`-registered hosts, the Cloudflare challenge subresource hosts (`BROWSER_INFRA_HOSTS`), and the request-time `add_site` candidate host (transient, override-only).
+
+### Verifying state persistence
+
+After a clean shutdown (`SIGTERM` to the FastAPI process, or `Ctrl-C` in foreground):
+
+```sh
+$ ls -lh "$LOOSE_FEEDS_DATA_DIR/browser_state.json"
+-rw-r--r--  1 you  staff   8.2K Mar 12 02:14 .../browser_state.json
+$ jq '.cookies | map(select(.name == "cf_clearance")) | length' "$LOOSE_FEEDS_DATA_DIR/browser_state.json"
+1
+```
+
+If the file is missing or has zero cookies after a successful navigation, the storage path is not being persisted — check stderr for the `failed to persist browser storage_state to ...` warning. The most common cause is the file's directory not being writable.
+
+### Re-extracting an article
+
+`POST /api/articles/{id}/re-extract` re-runs fetch + extract + embed against an existing article and overwrites the body + vector in place. The article's `status`, `summary`, `reason`, and history are preserved by construction.
+
+Use it to back-apply quality improvements (a new flag, an extractor fix) to existing rows without losing user decisions. The pending UI surfaces a Re-extract button per row.
+
+If the article's `source_id` matches a `requires_browser = true` site, re-extract routes through the browser automatically. Pass `?force_browser=true` to route a submit-origin (`source_id = null`) article through Playwright when you know it needs that transport.
+
+The operation deliberately does NOT consult or update `failed_entries` — the operator's intent is "try again unconditionally"; a new failure surfaces as `422` (empty body) or `502` (transport error) and does not start a backoff cycle. `excluded_urls` is also not consulted: re-extract refreshes an existing article's body and is orthogonal to the "block future ingest of this URL" semantic that exclusion provides.
+
+**Concurrency note**: re-extracts that need the browser-allowlist override (`force_browser=true` on a submit-origin article, or the `add_site` probe path) serialize behind one bundle-level lock. Bouncing through ten submit-origin re-extracts in rapid succession from the pending UI can serialize for up to `LOOSE_FEEDS_HTTP_TIMEOUT_SEC` per row. This is not the hot path — site-registered re-extracts run under the regular `BROWSER_CONCURRENCY` semaphore (default 2) without taking the override lock.
+
 ## Troubleshooting
 
 - **`launchctl bootstrap` complains the service is already loaded.** The installer calls `launchctl bootout` first and ignores its exit code, so this should not occur via the script. If you bootstrapped by hand, run `launchctl bootout "gui/$(id -u)" <plist>` once and retry.

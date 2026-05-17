@@ -313,6 +313,33 @@ class MetadataStore:
                 (article_id, from_status, to_status, actor, now),
             )
 
+    def refresh_article_body(self, article_id: str, fetched_at: int) -> None:
+        """Update `fetched_at` and `updated_at` only — used by `re_extract`.
+
+        REQ-924 + PAT-001: this writer is deliberately named distinctly from
+        `transition_status`, the state-machine writer. The four allowed
+        state-machine edges all mutate `status`; a body refresh from
+        `domain/re_extract.py::re_extract` deliberately does NOT change
+        status (or summary, reason, history, published_at). Routing it
+        through `transition_status` would either smuggle a status="..."
+        parameter we never want to vary or violate the "all `updated_at`
+        mutations route through the state machine" invariant.
+
+        A separate verb keeps that boundary explicit. Future readers
+        scanning for status-changing writes can grep `transition_status`
+        and trust that re-extract is not hiding under it.
+
+        Raises:
+            ArticleNotFoundError: row with `article_id` does not exist.
+        """
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE articles SET fetched_at = ?, updated_at = ? WHERE id = ?",
+                (fetched_at, fetched_at, article_id),
+            )
+            if cur.rowcount == 0:
+                raise ArticleNotFoundError(article_id)
+
     def delete_pending_article(self, article_id: str, exclusion_reason: str) -> None:
         """Logical delete of a `pending` article (REQ-009 / NFR-002).
 

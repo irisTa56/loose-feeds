@@ -18,6 +18,7 @@ from loose_feeds.domain.discover import (
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
+from tests._playwright_fake import install_fake_playwright_module
 from tests.conftest import FakeEmbedder
 
 RSS_BODY = (
@@ -1207,3 +1208,138 @@ def test_typical_path_candidates_dedupes_root_input() -> None:
 
     urls = _typical_path_candidates("https://example.com/")
     assert len(urls) == len(set(urls))
+
+
+# --- discover via browser (REQ-911 follow-up) ------------------------------
+#
+# These tests inject a fake `playwright.async_api` so `ensure_browser`'s
+# lazy import resolves without a real Chromium install. The fake response
+# replays a deterministic body for each requested URL — same shape the
+# httpx happy-path tests above use.
+
+
+def _install_fake_playwright_for_discover(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[str], tuple[int, bytes, dict[str, str]]],
+) -> None:
+    """Inject a fake `playwright.async_api` whose page.goto returns the
+    handler's `(status, body, headers)` for the requested URL.
+
+    The fake builds its own discover-specific `_FakeContext` (dispatches
+    via `handler` per URL — the test_browser_fetch.py fake instead
+    pre-stuffs a single body) and reuses the shared install boilerplate
+    from `tests/_playwright_fake.py`.
+
+    Redirect caveat: `_FakeResp.url == request URL`. Real Playwright
+    sets `response.url` to the post-redirect URL. A future test that
+    needs to simulate a redirect chain must extend `_FakeResp` to take
+    a `final_url` parameter (defaulting to `url`) and have `goto`
+    construct it explicitly. Today no test exercises the redirect
+    semantics, so the simpler default suffices."""
+
+    class _FakeResp:
+        def __init__(self, url: str, status: int, body: bytes, headers: dict[str, str]) -> None:
+            self.url = url
+            self.status = status
+            self._body = body
+            self.headers = {k.lower(): v for k, v in headers.items()}
+
+        async def body(self) -> bytes:
+            return self._body
+
+    class _FakePage:
+        async def goto(self, url: str, **_: object):
+            status, body, headers = handler(url)
+            return _FakeResp(url, status, body, headers)
+
+        async def content(self) -> str:
+            # `discover` uses raw body via `_fetch_raw_via_browser`, not
+            # `page.content()`, so this is unused — included so the
+            # shape matches in case future tests poke it.
+            return ""
+
+        async def close(self) -> None:
+            pass
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.routes: list[tuple[str, object]] = []
+
+        async def route(self, pattern: str, h: object) -> None:
+            self.routes.append((pattern, h))
+
+        async def new_page(self) -> _FakePage:
+            return _FakePage()
+
+        async def storage_state(self, *, path: str):
+            Path(path).write_text('{"cookies": []}', encoding="utf-8")
+            return {"cookies": []}
+
+    install_fake_playwright_module(monkeypatch, context=_FakeContext())
+
+
+async def test_discover_via_browser_routes_through_playwright(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """REQ-911 follow-up: `use_browser=True` runs discover through
+    Playwright instead of httpx. The httpx mock transport is configured
+    to fail on every request — if discover accidentally falls back to
+    httpx, the test fails with a connection error."""
+
+    def httpx_handler(_: httpx.Request) -> httpx.Response:
+        # Defensive: the browser path must not touch httpx. If it does,
+        # this 599 propagates as `UnreachableURLError` and the test
+        # below fails on the candidate assertion.
+        return httpx.Response(599, text="should not be hit")
+
+    def browser_handler(url: str) -> tuple[int, bytes, dict[str, str]]:
+        if url.endswith("/feed.xml"):
+            return 200, RSS_BODY, {"content-type": "application/rss+xml"}
+        return 200, HTML_WITH_RSS_LINK, {"content-type": "text/html"}
+
+    c = components_factory(httpx_handler)
+    c.data_dir = tmp_path
+    _install_fake_playwright_for_discover(monkeypatch, browser_handler)
+
+    try:
+        result = await discover_site("https://example.com/", c, use_browser=True)
+    finally:
+        await c.close()
+    assert len(result.candidates) == 1
+    assert result.candidates[0].feed_url == "https://example.com/feed.xml"
+
+
+async def test_discover_via_browser_widens_then_restores_allowlist(
+    components_factory: Callable[[Callable[[httpx.Request], httpx.Response]], Components],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The `AllowlistOverride` covering the discover body must be
+    released on exit, even when discovery raises. Without this guard
+    the operator would silently leak trust for a probed host after a
+    failed discover attempt."""
+
+    def httpx_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(599)
+
+    def browser_handler(_url: str) -> tuple[int, bytes, dict[str, str]]:
+        return 200, HTML_NO_LINKS, {"content-type": "text/html"}
+
+    c = components_factory(httpx_handler)
+    c.data_dir = tmp_path
+    _install_fake_playwright_for_discover(monkeypatch, browser_handler)
+
+    try:
+        # No feeds, no clusters -> `needs_js` rejection. The override
+        # must still be cleaned up on the exception path.
+        from loose_feeds.domain.discover import DiscoveryRejection as _Rej
+
+        with pytest.raises(_Rej):
+            await discover_site("https://example.com/", c, use_browser=True)
+        bundle = c._browser
+        assert bundle is not None
+        assert bundle.allowed_hosts_override is None
+    finally:
+        await c.close()

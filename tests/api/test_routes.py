@@ -315,3 +315,71 @@ async def test_submit_returns_502_on_submit_error(tmp_path: Path) -> None:
 
     assert resp.status_code == 502
     assert "fetch failed" in resp.json()["detail"]
+
+
+# --- POST /api/articles/{id}/re-extract (TASK-920) -------------------------
+
+
+_REX_ID = "abc1230000000000000000000000beef"
+
+
+async def test_re_extract_route_happy_path(client: httpx.AsyncClient, app_state: AppState) -> None:
+    """200 with `id` + `fetched_at` + `content_length`. The transport
+    is the same `_submit_transport()` used elsewhere in this file, so
+    the response body is non-empty trafilatura output."""
+    app_state.components.meta.insert_article(
+        id=_REX_ID,
+        canonical_url="https://example.com/x",
+        status="pending",
+        source_id=None,
+        fetched_at=1,
+    )
+    app_state.components.vector.upsert(_REX_ID, [0.0] * FakeEmbedder.dim, 1, content="old")
+
+    resp = await client.post(f"/api/articles/{_REX_ID}/re-extract")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["id"] == _REX_ID
+    assert body["content_length"] > 0
+    assert body["fetched_at"] >= 1
+
+
+async def test_re_extract_route_missing_id_returns_404(client: httpx.AsyncClient) -> None:
+    """`ArticleNotFoundError` -> 404 (REQ-921 error mapping)."""
+    resp = await client.post(f"/api/articles/{'f' * 32}/re-extract")
+    assert resp.status_code == 404
+
+
+async def test_re_extract_route_empty_body_returns_422(app_state: AppState, tmp_path: Path) -> None:
+    """`ReExtractEmptyError` -> 422 — URL fetched OK but trafilatura
+    found no body. Builds a fresh app with an empty-body transport so
+    the failure is observable without disturbing the file-scope
+    fixture's transport."""
+    app_state.components.meta.insert_article(
+        id=_REX_ID,
+        canonical_url="https://example.com/empty",
+        status="pending",
+        source_id=None,
+        fetched_at=1,
+    )
+    app_state.components.vector.upsert(_REX_ID, [0.0] * FakeEmbedder.dim, 1, content="old")
+
+    def _empty(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, text="<html><body></body></html>", headers={"Content-Type": "text/html"}
+        )
+
+    empty_client = httpx.AsyncClient(transport=httpx.MockTransport(_empty))
+    # Swap the http_client on the live Components — re_extract reads it
+    # through `components.http_client` at call time.
+    await app_state.components.http_client.aclose()
+    app_state.components.http_client = empty_client
+    try:
+        app = create_app(state=app_state)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            resp = await c.post(f"/api/articles/{_REX_ID}/re-extract")
+        assert resp.status_code == 422
+    finally:
+        await empty_client.aclose()

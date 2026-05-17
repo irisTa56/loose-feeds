@@ -1,10 +1,16 @@
 """RSS / Atom feed auto-discovery from an arbitrary site URL.
 
-Shared by HTTP `POST /api/sites/discover`, the MCP `discover_site` tool, and
-the HTMX `/ui/sites/discover` fragment endpoint (PAT-002). All outbound
-fetches go through `_safe_fetch` so SSRF mitigation (SEC-001) is applied
-uniformly at every hop — initial URL, redirect targets, and each candidate
-feed URL.
+Shared by HTTP `POST /api/sites/discover` and the HTMX `/ui/sites/discover`
+fragment endpoint. All outbound fetches go through a `_Fetcher` callable
+so SSRF mitigation is applied uniformly at every hop — initial URL,
+redirect targets, and each candidate feed URL. Two implementations:
+
+- `_safe_fetch` (default): httpx + `_check_safe_host` (private-IP guard).
+- `_browser_safe_fetch` (opt-in via `discover_site(..., use_browser=True)`):
+  routes through Playwright so Cloudflare-challenged / JS-rendered sites
+  can be registered through the same UX (REQ-911 extension). The
+  browser path's SSRF is enforced by `AllowlistOverride` + the existing
+  `context.route` guard (REQ-913).
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ import logging
 import re
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
@@ -26,6 +33,15 @@ from selectolax.parser import HTMLParser
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.feed_entries import filter_by_age, prepare_feed_entries
 from loose_feeds.domain.url import resolve_link
+
+# `ingest/browser.py` imports `UnsafeURLError` from this module at its
+# module top, so importing from `ingest.browser` at our module top
+# would create a cycle. The browser-path helpers (`AllowlistOverride`,
+# `BrowserFetchError`, `_fetch_raw_via_browser`) are therefore imported
+# lazily inside the two functions that use them. The cycle is the
+# load-bearing reason — the prior reviewer suggestion to consolidate
+# at module level cannot apply until `UnsafeURLError` moves to a
+# transport-neutral location.
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +255,63 @@ async def _safe_fetch(
     raise UnreachableURLError(f"too many redirects starting from {url}")
 
 
+# `_Fetcher` is the abstraction discover internals consume so the same
+# logic runs against either `_safe_fetch` (httpx + private-IP guard) or
+# `_browser_safe_fetch` (Playwright + route-guard allowlist). The
+# returned `_FetchedBody.url` is the post-redirect URL, the headers
+# carry `Content-Type` for downstream feed-type classification, and the
+# body is the raw bytes feedparser / HTML parser consume.
+_Fetcher = Callable[[str], Awaitable[_FetchedBody]]
+
+
+async def _browser_safe_fetch(
+    url: str,
+    *,
+    components: Components,
+    http_timeout_sec: float,
+) -> _FetchedBody:
+    """Browser-side analog of `_safe_fetch`.
+
+    The caller is responsible for widening the allowlist via
+    `AllowlistOverride` so the entry-point host is permitted; redirect
+    targets fall under the same override only if they land on the same
+    host. Cross-host redirects abort at the route guard and surface
+    here as `BrowserFetchError`, which we translate to
+    `UnreachableURLError` so the discover layer's error shape is
+    transport-agnostic.
+
+    HTTP errors >= 400 also surface as `BrowserFetchError` (raised by
+    `_fetch_raw_via_browser`) and map to `UnreachableURLError` — matches
+    the httpx-side semantics where a 4xx / 5xx becomes
+    `UnreachableURLError("http {n} for {url}")`."""
+    # Lazy import: `ingest/browser.py` imports `UnsafeURLError` from
+    # this module at its top, so importing from it at module scope
+    # would create a cycle. The cost of two function-level imports is
+    # trivial (cached on first call).
+    from loose_feeds.ingest.browser import BrowserFetchError, _fetch_raw_via_browser
+
+    bundle = await components.ensure_browser()
+    try:
+        final_url, body, headers = await _fetch_raw_via_browser(
+            url, bundle=bundle, http_timeout_sec=http_timeout_sec
+        )
+    except BrowserFetchError as exc:
+        raise UnreachableURLError(f"browser fetch failed for {url}: {exc}") from exc
+    # `UnsafeURLError` from the browser path is raised by
+    # `_fetch_raw_via_browser` directly; it already matches the
+    # discover-side error type so no translation is needed.
+    return _FetchedBody(
+        url=final_url,
+        # `_fetch_raw_via_browser` raises on status >= 400, so a body
+        # we receive here is always 2xx-class. Persisting an explicit
+        # 200 keeps `_FetchedBody.status_code` non-optional and
+        # symmetric with the httpx path.
+        status_code=200,
+        headers=httpx.Headers(headers),
+        content=body,
+    )
+
+
 # --- Slugify helpers --------------------------------------------------------
 
 _SLUG_NONALNUM = re.compile(r"[^a-z0-9]+")
@@ -343,7 +416,7 @@ def _typical_path_candidates(source_url: str) -> list[str]:
 async def _validate_candidate(
     url: str,
     declared_type: str | None,
-    http_client: httpx.AsyncClient,
+    fetcher: _Fetcher,
     *,
     age_cutoff_ts: int | None = None,
 ) -> _ValidatedFeed | None:
@@ -378,7 +451,7 @@ async def _validate_candidate(
     matches the section they pointed at (REQ-303 verifiability).
     """
     try:
-        resp = await _safe_fetch(url, http_client)
+        resp = await fetcher(url)
     except DiscoveryError as exc:
         logger.info("candidate fetch dropped %s: %s", url, exc)
         return None
@@ -532,21 +605,21 @@ def _regex_for_cluster_key(key: str) -> str:
 
 async def _gather_validated(
     seed: list[tuple[str, str | None]],
-    client: httpx.AsyncClient,
+    fetcher: _Fetcher,
     *,
     age_cutoff_ts: int | None = None,
 ) -> list[tuple[tuple[str, str | None], _ValidatedFeed]]:
     """Validate each (url, declared_type) seed in parallel; drop failures.
 
     Returns pairs of (seed, validation_result) for the candidates that
-    `_validate_candidate` returned non-`None` for. Exceptions raised by
-    `_safe_fetch` are absorbed via `return_exceptions=True`, mirroring the
-    pre-refactor behavior (NFR-301).
+    `_validate_candidate` returned non-`None` for. Exceptions raised
+    by the fetcher are absorbed via `return_exceptions=True`, mirroring
+    the pre-refactor behavior (NFR-301).
     """
     if not seed:
         return []
     results = await asyncio.gather(
-        *(_validate_candidate(u, t, client, age_cutoff_ts=age_cutoff_ts) for u, t in seed),
+        *(_validate_candidate(u, t, fetcher, age_cutoff_ts=age_cutoff_ts) for u, t in seed),
         return_exceptions=True,
     )
     out: list[tuple[tuple[str, str | None], _ValidatedFeed]] = []
@@ -562,6 +635,8 @@ async def discover_site(
     components: Components,
     *,
     max_article_age_days: int | None = None,
+    use_browser: bool = False,
+    http_timeout_sec: float = 30.0,
 ) -> DiscoveryResult:
     """Discover RSS / Atom feed candidates for an arbitrary site URL (REQ-001).
 
@@ -579,14 +654,85 @@ async def discover_site(
     A non-HTML body (JSON / XML that failed feed parse) returns an empty
     `DiscoveryResult` without raising — `needs_js` would be misleading
     there because the cluster algorithm only meaningfully applies to HTML.
+
+    `use_browser` (default `False`) routes every fetch through Playwright
+    instead of httpx so Cloudflare-challenged / JS-rendered sites can be
+    discovered from the same UX. Operator-opt-in only (NFR-901 is honored
+    because the default stays cost-free). SSRF for the browser path is
+    enforced by `AllowlistOverride` widening the candidate host for the
+    duration of the call, plus the persistent `context.route` guard.
     """
-    client = components.http_client
     age_cutoff_ts = (
         int(time.time()) - max_article_age_days * 86400
         if max_article_age_days is not None
         else None
     )
-    fetched = await _safe_fetch(url, client)
+
+    if use_browser:
+        # Lazy import — see `_browser_safe_fetch` for the cycle rationale.
+        from loose_feeds.ingest.browser import AllowlistOverride
+
+        host = (urlsplit(url).hostname or "").lower()
+        if not host:
+            raise UnsafeURLError(f"missing host in {url!r}")
+        bundle = await components.ensure_browser()
+        # The override covers the entire discover call so every fetch
+        # (initial URL, alternate links, typical-path probes, candidate
+        # validation) goes through the route guard with the discover
+        # host permitted. Same-host redirects pass; cross-host redirects
+        # abort at the route guard and surface as `UnreachableURLError`
+        # via `_browser_safe_fetch`. The discover layer's absorption
+        # differs by phase:
+        #
+        #   - **Operator-typed URL** (first `fetcher(url)` call in
+        #     `_discover_with_fetcher`): `UnreachableURLError`
+        #     propagates up the stack, so a cross-host first-hop
+        #     redirect fails the discover call visibly. That is the
+        #     intended UX — the operator pointed at a URL that
+        #     redirects away from the host they registered with the
+        #     allowlist.
+        #   - **Candidate hops** (alternate-link / typical-path probes
+        #     run via `_gather_validated` → `_validate_candidate`):
+        #     these absorb `UnreachableURLError` as "this candidate is
+        #     not a feed" and continue with the remaining seeds.
+        #
+        # Lock contention: `AllowlistOverride` holds
+        # `bundle.override_lock` for the entire discover body — 1 to
+        # ~12 fetches depending on the layers exercised. Concurrent
+        # `add_site` probe / `re_extract --force_browser` / parallel
+        # browser-discover serialize behind this lock, each bounded by
+        # `http_timeout_sec` × number-of-fetches in the holder. Operator
+        # workflows do not stack these in practice; if they ever do,
+        # consider per-fetch override scoping (currently rejected
+        # because concurrent discovers would race on a single
+        # mutable `allowed_hosts_override` slot).
+        async with AllowlistOverride(bundle, host):
+
+            async def fetcher(u: str) -> _FetchedBody:
+                return await _browser_safe_fetch(
+                    u, components=components, http_timeout_sec=http_timeout_sec
+                )
+
+            return await _discover_with_fetcher(url, fetcher, age_cutoff_ts=age_cutoff_ts)
+
+    client = components.http_client
+
+    async def fetcher(u: str) -> _FetchedBody:
+        return await _safe_fetch(u, client)
+
+    return await _discover_with_fetcher(url, fetcher, age_cutoff_ts=age_cutoff_ts)
+
+
+async def _discover_with_fetcher(
+    url: str,
+    fetcher: _Fetcher,
+    *,
+    age_cutoff_ts: int | None,
+) -> DiscoveryResult:
+    """Body of `discover_site` factored out so both transports run the
+    same logic. `fetcher` is the only place transport choice leaks in;
+    SSRF / private-IP gating is the fetcher's responsibility."""
+    fetched = await fetcher(url)
     final_url = fetched.url
     body = fetched.content
     content_type = fetched.headers.get("Content-Type", "")
@@ -614,7 +760,7 @@ async def discover_site(
         alt_seed.append((u, t))
 
     first_pass = self_seed + alt_seed
-    validated = await _gather_validated(first_pass, client, age_cutoff_ts=age_cutoff_ts)
+    validated = await _gather_validated(first_pass, fetcher, age_cutoff_ts=age_cutoff_ts)
 
     # Layer (c): typical-path probing. Only fires when no candidate from
     # layers (a) or (b) validated — REQ-301 (b) covers the `influxdata.com`
@@ -627,7 +773,7 @@ async def discover_site(
                 continue
             seen.add(u)
             typical_seed.append((u, None))
-        validated = await _gather_validated(typical_seed, client, age_cutoff_ts=age_cutoff_ts)
+        validated = await _gather_validated(typical_seed, fetcher, age_cutoff_ts=age_cutoff_ts)
 
     # Layer (d): URL-pattern scrape of the index page (REQ-302, GUD-301).
     # Only fires when no feed-shaped candidate validated above AND the body

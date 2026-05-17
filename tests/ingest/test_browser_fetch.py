@@ -8,7 +8,7 @@ What is exercised here without real Chromium:
   `_fetch_raw_via_browser`.
 - Route-handler guard (REQ-913 layer 2): handler aborts disallowed
   subresource fetches and allows infra hosts.
-- `_AllowlistOverride` widens then restores the bundle's override.
+- `AllowlistOverride` widens then restores the bundle's override.
 - The three dispatch siblings (`fetch_and_extract_via_browser`,
   `fetch_feed_via_browser`, `fetch_scrape_via_browser`) hit
   `components.ensure_browser` and produce the same shapes their httpx
@@ -21,8 +21,6 @@ become first-class so the dispatch can be driven through them.
 
 from __future__ import annotations
 
-import sys
-import types
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -37,9 +35,9 @@ from loose_feeds.domain.components import Components
 from loose_feeds.domain.discover import UnsafeURLError
 from loose_feeds.ingest.browser import (
     BROWSER_INFRA_HOSTS,
+    AllowlistOverride,
     BrowserBundle,
     BrowserFetchError,
-    _AllowlistOverride,
     _install_route_guard,
     compute_allowed_hosts,
     fetch_and_extract_via_browser,
@@ -51,6 +49,7 @@ from loose_feeds.ingest.browser import (
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
+from tests._playwright_fake import install_fake_playwright_module
 from tests.conftest import FakeEmbedder
 
 # --- compute_allowed_hosts ------------------------------------------------
@@ -91,17 +90,32 @@ class _FakeResponse:
     persist `ETag` / `Last-Modified`; surface those here so the feed
     path can be driven through the fake. Real Playwright normalizes
     header names to lowercase — the fake mirrors that so the case-
-    insensitive lookup in `fetch_feed_via_browser` is exercised."""
+    insensitive lookup in `fetch_feed_via_browser` is exercised.
+
+    `url` carries the post-redirect URL `_fetch_raw_via_browser` now
+    returns (REQ-911 follow-up: discover-via-browser needs the final
+    URL to resolve relative `<link>` tags). Stored as the original
+    request URL when no redirect is simulated.
+
+    Redirect caveat: this fake does NOT model multi-hop redirects.
+    Real Playwright sets `response.url` to the post-redirect URL and
+    invokes `context.route` on every redirect target. A future test
+    that needs to exercise redirect-chain semantics must thread a
+    `final_url` argument through `_FakePage.goto` and have it return
+    a `_FakeResponse(url=final_url, ...)`. Today no test relies on
+    the difference."""
 
     def __init__(
         self,
         status: int = 200,
         body: bytes = b"",
         headers: dict[str, str] | None = None,
+        url: str = "https://example.test/",
     ) -> None:
         self.status = status
         self._body = body
         self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+        self.url = url
 
     async def body(self) -> bytes:
         return self._body
@@ -165,46 +179,12 @@ class _FakeContext:
         return {"cookies": []}
 
 
-class _FakeBrowser:
-    def __init__(self, context: _FakeContext) -> None:
-        self._context = context
-        self.closed = False
-
-    async def new_context(self, **_: Any) -> _FakeContext:
-        return self._context
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class _FakePlaywright:
-    def __init__(self, chromium: Any) -> None:
-        self.chromium = chromium
-        self.stopped = False
-
-    async def stop(self) -> None:
-        self.stopped = True
-
-
 def _install_fake_playwright(
     monkeypatch: pytest.MonkeyPatch,
     *,
     context: _FakeContext,
 ) -> None:
-    browser = _FakeBrowser(context)
-    chromium = MagicMock()
-    chromium.launch = AsyncMock(return_value=browser)
-    playwright = _FakePlaywright(chromium)
-
-    pw_starter = MagicMock()
-    pw_starter.start = AsyncMock(return_value=playwright)
-    factory = MagicMock(return_value=pw_starter)
-
-    fake_module = types.ModuleType("playwright.async_api")
-    fake_module.async_playwright = factory  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_module)
-    if "playwright" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    install_fake_playwright_module(monkeypatch, context=context)
 
 
 @pytest.fixture
@@ -377,7 +357,7 @@ async def test_route_guard_reads_override_first() -> None:
     route.continue_.assert_awaited_once()
 
 
-# --- _AllowlistOverride ---------------------------------------------------
+# --- AllowlistOverride ---------------------------------------------------
 
 
 async def test_allowlist_override_widens_and_restores() -> None:
@@ -392,13 +372,13 @@ async def test_allowlist_override_widens_and_restores() -> None:
     bundle.allowed_hosts_override = None
     bundle.override_lock = asyncio.Lock()
 
-    async with _AllowlistOverride(bundle, "PROBE.test"):
+    async with AllowlistOverride(bundle, "PROBE.test"):
         assert bundle.allowed_hosts_override == frozenset({"a.test", "probe.test"})
     assert bundle.allowed_hosts_override is None
 
     # Exception path: override must still clear
     with pytest.raises(RuntimeError):
-        async with _AllowlistOverride(bundle, "x.test"):
+        async with AllowlistOverride(bundle, "x.test"):
             raise RuntimeError("boom")
     assert bundle.allowed_hosts_override is None
 

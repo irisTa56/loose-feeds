@@ -90,6 +90,18 @@ BROWSER_CONCURRENCY = 2
 # here.
 BROWSER_INFRA_HOSTS: frozenset[str] = frozenset({"challenges.cloudflare.com"})
 
+# Per-fetch body size cap, applied to both `fetch_via_browser`
+# (rendered HTML) and `_fetch_raw_via_browser` (raw body). Symmetric
+# with the httpx-side `_MAX_BODY_BYTES = 2 MiB` in `domain/discover.py`
+# but more generous because rendered article HTML legitimately exceeds
+# 2 MiB on long-form sites (10 MiB covers every page we have observed).
+# Without this, a 200 MB page (malicious or accidental — operator paste
+# of a CDN download URL, etc.) is fully buffered into the Python
+# process before `BrowserFetchError` can fire. The route guard does
+# not help here because the request itself is on an allowlisted host;
+# the cap is the only defense against runaway body size.
+_MAX_BROWSER_BODY_BYTES = 10 * 1024 * 1024
+
 
 class MissingPlaywrightError(RuntimeError):
     """Raised when `requires_browser=True` is configured but `playwright` is not installed.
@@ -365,9 +377,25 @@ async def fetch_via_browser(
             raise BrowserFetchError(f"goto failed for {url!r}: {exc}") from exc
         try:
             try:
-                return await page.content()
+                html = await page.content()
             except Exception as exc:
                 raise BrowserFetchError(f"content() failed for {url!r}: {exc}") from exc
+            # Body-size guard: `page.content()` already loaded the full
+            # rendered DOM into the Python str, so by the time we check
+            # the cap the memory is allocated. Failing here is still
+            # better than passing a multi-hundred-MB string downstream
+            # to trafilatura / feedparser / SQLite — those would either
+            # OOM or take seconds per call. Use `len(html)` (code-point
+            # count) rather than UTF-8 byte length to skip the encode
+            # round-trip; for the practical case (mostly-ASCII HTML)
+            # the two are equal, and for CJK heavy pages code-point
+            # count is the smaller of the two — failing safe.
+            if len(html) > _MAX_BROWSER_BODY_BYTES:
+                raise BrowserFetchError(
+                    f"rendered HTML for {url!r} exceeds "
+                    f"{_MAX_BROWSER_BODY_BYTES} bytes ({len(html)} chars)"
+                )
+            return html
         finally:
             await page.close()
 
@@ -377,17 +405,22 @@ async def _fetch_raw_via_browser(
     *,
     bundle: BrowserBundle,
     http_timeout_sec: float,
-) -> tuple[bytes, dict[str, str]]:
-    """Return `(raw response body bytes, response headers)` for *url*.
+) -> tuple[str, bytes, dict[str, str]]:
+    """Return `(final URL after redirects, raw body bytes, response headers)`.
 
     Used by `fetch_feed_via_browser` because RSS / Atom feeds are XML;
     `page.content()` would wrap the XML in the browser's DOM tree-view
     envelope, which `feedparser` would then fail to parse. `response.body()`
     returns the bytes Playwright actually received on the wire, after
     the browser solved any redirect / challenge chain needed to reach
-    the resource. The headers are returned alongside so the feed-path
-    caller can persist `ETag` / `Last-Modified` for site-health parity
-    with the httpx path.
+    the resource.
+
+    Also returned: the post-redirect URL (`response.url`) and the
+    response headers. The URL is what `domain/discover.py::_safe_fetch`
+    surfaces so the discover-via-browser variant can resolve relative
+    `<link rel="alternate">` against the right base. The headers carry
+    `ETag` / `Last-Modified` so feed-path callers can persist them
+    for site-health parity with the httpx path.
 
     Risk note (Phase 5 integration test, TASK-925, validates against
     real Chromium): if a future Playwright version stops surfacing the
@@ -421,9 +454,18 @@ async def _fetch_raw_via_browser(
                 body = await response.body()
             except Exception as exc:
                 raise BrowserFetchError(f"body() failed for {url!r}: {exc}") from exc
+            # Body-size guard mirrors `fetch_via_browser` above; without
+            # it a 200 MB feed XML (or a CDN URL the operator pasted
+            # into discover) is fully buffered. The cap also bounds the
+            # downstream feedparser parse / discover HTML processing.
+            if len(body) > _MAX_BROWSER_BODY_BYTES:
+                raise BrowserFetchError(
+                    f"raw body for {url!r} exceeds "
+                    f"{_MAX_BROWSER_BODY_BYTES} bytes ({len(body)} bytes)"
+                )
             # Playwright normalizes header names to lowercase; the caller
             # is responsible for case-insensitive lookup.
-            return body, dict(response.headers)
+            return str(response.url), body, dict(response.headers)
         finally:
             await page.close()
 
@@ -483,7 +525,19 @@ async def fetch_feed_via_browser(
 
     now = int(time.time())
     try:
-        raw, headers = await _fetch_raw_via_browser(
+        # `_` is the post-redirect URL. We deliberately pass
+        # `site.feed_url` (NOT the post-redirect URL) to
+        # `prepare_feed_entries` below so the canonical feed identity
+        # stays anchored to what the operator registered, even if the
+        # feed is currently mirrored through a CDN that adds a path
+        # segment. Trade-off acknowledged: real RSS / Atom feeds
+        # typically embed absolute entry URLs, so the base only matters
+        # for relative-link resolution. If a feed publishes relative
+        # entry links AND uses cross-path redirects (uncommon
+        # combination), the resolved entry URLs will be wrong here —
+        # accept that for canonical-id stability over redirect target
+        # tracking.
+        _, raw, headers = await _fetch_raw_via_browser(
             site.feed_url,
             bundle=await components.ensure_browser(),
             http_timeout_sec=http_timeout_sec,
@@ -615,7 +669,7 @@ async def fetch_scrape_via_browser(
 # --- add_site probe helper -------------------------------------------------
 
 
-class _AllowlistOverride:
+class AllowlistOverride:
     """Async context manager that widens `bundle.allowed_hosts` for one probe.
 
     Plays the role REQ-913 calls out for the `add_site` flow: the
@@ -666,7 +720,7 @@ async def probe_via_browser(url: str, *, components: Components, http_timeout_se
     HTTP boundary. Successful probe leaves no side effects (no row
     written, no allowlist change persisted)."""
     bundle = await components.ensure_browser()
-    async with _AllowlistOverride(bundle, _hostname(url)):
+    async with AllowlistOverride(bundle, _hostname(url)):
         html = await fetch_via_browser(url, bundle=bundle, http_timeout_sec=http_timeout_sec)
     if not html.strip():
         raise BrowserFetchError(f"probe of {url!r} returned empty HTML")

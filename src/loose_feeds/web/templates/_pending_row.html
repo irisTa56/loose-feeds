@@ -1,18 +1,45 @@
-<div class="pending-row" id="pending-{{ entry.article.id }}">
+<div class="pending-row{% if entry.error_message %} pending-row-with-error{% endif %}" id="pending-{{ entry.article.id }}">
   <div class="pending-meta">
     <a href="{{ entry.article.canonical_url }}" target="_blank" rel="noopener noreferrer">
       {{ entry.article.canonical_url }}
     </a>
     <div class="meta">
       inserted {{ entry.created_at_human }} · id {{ entry.article.id[:8] }}…
+      {% if entry.content_length is not none %}
+        · {{ entry.content_length }} chars
+      {% endif %}
     </div>
+    {% if entry.error_message %}
+      {# Re-extract / similar action failed. The row keeps its id so a
+         retry click on the action button below still targets it; the
+         message is rendered inline so the operator can decide whether
+         to retry, edit something, or move on. Cleared on the next
+         successful swap-back (the template only renders this block
+         when `entry.error_message` is set). #}
+      <div class="meta error" role="alert">{{ entry.error_message }}</div>
+    {% endif %}
   </div>
-  <form hx-post="/ui/pending/{{ entry.article.id }}/delete"
-        hx-target="#pending-{{ entry.article.id }}"
-        hx-swap="outerHTML"
-        hx-target-error="#pending-{{ entry.article.id }}"
-        hx-swap-error="outerHTML"
-        hx-confirm="Delete this article and exclude its URL from future ingest?">
-    <button type="submit">Delete</button>
-  </form>
+  <div class="pending-row-actions">
+    {# TASK-922: re-extract action. POSTs to /ui/pending/{id}/re-extract,
+       which calls the same `re_extract` domain primitive the JSON route
+       uses. Response swaps the row in place so the operator sees the new
+       content_length without a page reload. #}
+    <form hx-post="/ui/pending/{{ entry.article.id }}/re-extract"
+          hx-target="#pending-{{ entry.article.id }}"
+          hx-swap="outerHTML"
+          hx-target-error="#pending-{{ entry.article.id }}"
+          hx-swap-error="outerHTML">
+      <button type="submit" title="Re-fetch + re-extract this article's body">
+        Re-extract
+      </button>
+    </form>
+    <form hx-post="/ui/pending/{{ entry.article.id }}/delete"
+          hx-target="#pending-{{ entry.article.id }}"
+          hx-swap="outerHTML"
+          hx-target-error="#pending-{{ entry.article.id }}"
+          hx-swap-error="outerHTML"
+          hx-confirm="Delete this article and exclude its URL from future ingest?">
+      <button type="submit">Delete</button>
+    </form>
+  </div>
 </div>

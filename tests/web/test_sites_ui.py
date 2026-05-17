@@ -256,6 +256,13 @@ async def test_ui_discover_needs_js_returns_422_fragment(tmp_path: Path) -> None
     # Shared `NEEDS_JS_MESSAGE` substring — asserted on both surfaces so a
     # copy-edit drift between the JSON and HTMX rendering paths is caught.
     assert "JavaScript rendering" in resp.text
+    # REQ-911 follow-up: `needs_js` is the prototype "try the browser"
+    # case, so the rendered fragment MUST offer a Retry-with-browser
+    # button. Without it the operator is stranded on a useful-looking
+    # error message with no in-UI recovery path.
+    assert "Retry with browser" in resp.text
+    assert 'name="use_browser"' in resp.text
+    assert 'value="https://example.com/"' in resp.text
 
 
 async def test_ui_discover_no_article_clusters_returns_422_fragment(tmp_path: Path) -> None:
@@ -289,6 +296,12 @@ async def test_ui_discover_no_article_clusters_returns_422_fragment(tmp_path: Pa
     assert resp.status_code == 422
     assert _error_fragment_rendered(resp.text)
     assert "site navigation" in resp.text
+    # `no_article_clusters` is NOT retry-worthy with the browser — same
+    # cluster analysis would reject identically — so the Retry button
+    # must NOT appear. Pins the counterpart of the `needs_js` test
+    # above; without this assertion the retry CTA could leak into
+    # operator-correctable-URL failures and waste Chromium time.
+    assert "Retry with browser" not in resp.text
 
 
 async def test_ui_discover_rejects_private_address(
@@ -308,6 +321,10 @@ async def test_ui_discover_rejects_private_address(
     resp = await client.post("/ui/sites/discover", data={"url": "http://127.0.0.1/feed.xml"})
     assert resp.status_code == 400
     assert _error_fragment_rendered(resp.text)
+    # SSRF refusal MUST NOT offer a browser retry — switching transports
+    # would not make a private-IP target safe. Pins the per-failure-shape
+    # retry policy in `_render_discover_error`.
+    assert "Retry with browser" not in resp.text
 
 
 async def test_ui_delete_site_returns_empty_body(client: httpx.AsyncClient) -> None:

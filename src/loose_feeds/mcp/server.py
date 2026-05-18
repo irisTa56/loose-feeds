@@ -33,7 +33,14 @@ StrategyApplied = Literal[
 ]
 
 
-def _article_summary(article: Article) -> dict[str, Any]:
+def _history_item(article: Article) -> dict[str, Any]:
+    """Article projection for `get_user_history` (REQ-1101).
+
+    Mirrors `_pending_listing_item` plus `summary`. The two helpers are kept
+    distinct so the per-tool projection contract (GUD-1100) is visible at
+    the call site rather than expressed as an opt-in flag. `search_articles`
+    constructs its own dict (it carries `score`) but is the same contract.
+    """
     return {
         "id": article.id,
         "canonical_url": article.canonical_url,
@@ -45,12 +52,33 @@ def _article_summary(article: Article) -> dict[str, Any]:
     }
 
 
+def _pending_listing_item(article: Article) -> dict[str, Any]:
+    """Listing-only projection for `list_pending_articles` (REQ-1100).
+
+    Identical to `_history_item` minus `summary`. The triage-then-fetch
+    workflow (PAT-1100) treats `list_pending_articles` as the high-volume
+    triage surface — recommender shortlists on title + triage metadata, then
+    calls `get_article_content` for the bodies of items it chose to
+    investigate. Sending `summary` up-front pays per-row cost regardless of
+    which rows the recommender will act on. Per-tool projection is a
+    tool-level contract (GUD-1100); sibling tools keep the richer shape.
+    """
+    return {
+        "id": article.id,
+        "canonical_url": article.canonical_url,
+        "title": article.title,
+        "status": article.status,
+        "fetched_at": article.fetched_at,
+        "created_at": article.created_at,
+    }
+
+
 def _empty_prefilter_metadata() -> dict[str, Any]:
     """Per-item triage fields with default values.
 
     Used by the `prefilter_strategy="none"` branch so the response shape is
     uniform across strategies (REQ-810). The dict-mapping does NOT widen
-    `_article_summary` per REQ-811 — `get_user_history` / `search_articles`
+    `_history_item` per REQ-811 — `get_user_history` / `search_articles`
     continue to use the bare-article shape.
     """
     return {
@@ -91,14 +119,14 @@ def list_pending_articles_impl(
     if prefilter_strategy == "none":
         rows = components.meta.list_by_status("pending", limit=limit, since=since)
         strategy_applied = "none"
-        items = [{**_article_summary(a), **_empty_prefilter_metadata()} for a in rows]
+        items = [{**_pending_listing_item(a), **_empty_prefilter_metadata()} for a in rows]
     elif prefilter_strategy == "vector_topk":
         prefilter_items, strategy_applied = prefilter_vector_topk(
             components, limit=limit, since=since
         )
         items = [
             {
-                **_article_summary(it.article),
+                **_pending_listing_item(it.article),
                 "cluster_id": it.cluster_id,
                 "centroid_distance": it.centroid_distance,
                 "nearest_interested_distance": it.nearest_interested_distance,
@@ -148,7 +176,7 @@ def get_user_history_impl(
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     rows = components.meta.list_by_status(status, limit=limit)
-    return [_article_summary(a) for a in rows]
+    return [_history_item(a) for a in rows]
 
 
 def _apply_recommender_transition(

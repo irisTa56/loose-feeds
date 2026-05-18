@@ -534,6 +534,124 @@ async def test_anchor_tools_roundtrip_via_fastmcp_transport(
     assert final.structured_content == {"result": []}
 
 
+async def test_list_pending_articles_omits_summary(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1100: `list_pending_articles` must drop `summary` from the per-item
+    projection across BOTH prefilter strategies, while keeping the five
+    triage-metadata fields (REQ-810)."""
+    from loose_feeds.domain.prefilter import HISTORY_THRESHOLD
+
+    mcp, components = server_and_components
+    dim = FakeEmbedder.dim
+
+    pending_id = aid_hex(50_000)
+    components.meta.insert_article(
+        id=pending_id,
+        canonical_url=f"https://t/{pending_id}",
+        status="pending",
+        title="t",
+        summary="paragraphs of summary text that must not be emitted",
+        fetched_at=int(time.time()),
+    )
+    components.vector.upsert(pending_id, axis_unit_vector(50_000, axis=0, dim=dim), 1, content=None)
+
+    triage_keys = {
+        "cluster_id",
+        "centroid_distance",
+        "nearest_interested_distance",
+        "matched_anchors",
+        "is_exploration",
+    }
+
+    none_result = list_pending_articles_impl(components, prefilter_strategy="none")
+    assert none_result["items"]
+    for item in none_result["items"]:
+        assert "summary" not in item
+        assert triage_keys <= item.keys()
+
+    # Seed enough interested rows to push `vector_topk` past the fallback path
+    # so the centroid branch actually runs.
+    for i in range(HISTORY_THRESHOLD):
+        aid = aid_hex(i)
+        components.meta.insert_article(
+            id=aid,
+            canonical_url=f"https://t/{aid}",
+            status="interested",
+            title="t",
+            summary="interested-summary should not leak via listing",
+        )
+        components.vector.upsert(
+            aid, axis_unit_vector(i, axis=0, dim=dim, perturb=0.01 + i * 0.001), 1, content=None
+        )
+
+    vtopk_result = list_pending_articles_impl(components, limit=5, prefilter_strategy="vector_topk")
+    # Pin the sub-strategy so a regression where `prefilter_vector_topk`
+    # silently falls back to `_fallback_history` (which also has no `summary`
+    # via a different code path) cannot pass this test.
+    assert vtopk_result["strategy_applied"] == "vector_topk_single_centroid"
+    assert vtopk_result["items"]
+    for item in vtopk_result["items"]:
+        assert "summary" not in item
+        assert triage_keys <= item.keys()
+
+
+async def test_get_user_history_still_emits_summary(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1101 regression guard: `get_user_history` keeps the rich
+    `_history_item` shape including `summary`."""
+    mcp, components = server_and_components
+    components.meta.insert_article(
+        id="a" * 32,
+        canonical_url="https://example.com/i",
+        status="interested",
+        title="t",
+        summary="kept on interested",
+    )
+    components.meta.insert_article(
+        id="b" * 32,
+        canonical_url="https://example.com/j",
+        status="rejected",
+        title="t",
+        summary="kept on rejected",
+    )
+    for status in ("interested", "rejected"):
+        result = await mcp.call_tool("get_user_history", {"status": status})
+        assert result.structured_content is not None
+        items = result.structured_content["result"]
+        assert items
+        for item in items:
+            assert "summary" in item
+            assert item["summary"] is not None
+
+
+async def test_search_articles_still_emits_summary(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1101 regression guard: `search_articles` has its own dict shape
+    but the contract is the same — `summary` is part of the response."""
+    mcp, components = server_and_components
+    aid = "c" * 32
+    components.meta.insert_article(
+        id=aid,
+        canonical_url="https://example.com/s",
+        status="recommended",
+        title="t",
+        summary="alpha bravo summary preserved",
+    )
+    [vec] = components.embedder.embed(["alpha bravo charlie"])
+    components.vector.upsert(aid, vec, int(time.time()), content="alpha bravo charlie")
+
+    result = await mcp.call_tool("search_articles", {"query": "alpha bravo"})
+    assert result.structured_content is not None
+    items = result.structured_content["result"]
+    assert items
+    for item in items:
+        assert "summary" in item
+        assert item["summary"] is not None
+
+
 async def test_delete_anchor_tool_schema_rejects_non_int(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:

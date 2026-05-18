@@ -3,13 +3,13 @@ goal: Bound the per-item byte cost of `list_pending_articles` by dropping `summa
 version: 1.0
 date_created: 2026-05-18
 owner: irisTa56
-status: 'Planned'
+status: 'Completed'
 tags: ['refactor', 'mcp', 'response-size']
 ---
 
 # Introduction
 
-![Status: Planned](https://img.shields.io/badge/status-Planned-blue)
+![Status: Completed](https://img.shields.io/badge/status-Completed-brightgreen)
 
 A recent recommender pass exceeded the MCP tool response budget: `list_pending_articles(limit=200)` returned 386K characters and forced a retry at `limit=30`. The retry returned 38 anchor-forced items, leaving zero budget for the centroid / exploration layers — triage ran on the anchor layer only.
 
@@ -40,10 +40,10 @@ The two phenomena are independent (small limit alone, or many anchor matches alo
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-1100 | In [src/loose_feeds/mcp/server.py](../src/loose_feeds/mcp/server.py), define `_pending_listing_item(article: Article) -> dict[str, Any]` directly above `_empty_prefilter_metadata`. Returns `{"id", "canonical_url", "title", "status", "fetched_at", "created_at"}` — identical to `_article_summary` minus `summary`. Docstring cites REQ-1100 / GUD-1100 / PAT-1100 and the triage-then-fetch workflow. | |  |
-| TASK-1101 | Replace `_article_summary` with `_pending_listing_item` at both call sites inside `list_pending_articles_impl`: line 94 (`prefilter_strategy="none"` branch) and line 101 (`vector_topk` branch). The triage-metadata spread (`**_empty_prefilter_metadata()` and the per-item triage dict) is unchanged. Do NOT touch the call site in `get_user_history_impl` (line 151). | |  |
-| TASK-1102 | Add a one-line comment to `_article_summary` noting that `list_pending_articles` deliberately uses the leaner `_pending_listing_item` projection (REQ-1100 reference). The comment goes inside the function body or immediately above the def so it is co-located with the shape it documents. | |  |
-| TASK-1103 | Before landing Phase 1, run a one-shot diagnostic against the live SQLite to validate that `summary` is the dominant per-row field: `SELECT max(length(summary)), avg(length(summary)), max(length(canonical_url)), max(length(title)) FROM articles WHERE status = 'pending'`. If `summary` is NOT dominant, stop and revisit the design — the projection plan is wrong and needs the actual driver identified before continuing. | |  |
+| TASK-1100 | In [src/loose_feeds/mcp/server.py](../src/loose_feeds/mcp/server.py), define `_pending_listing_item(article: Article) -> dict[str, Any]` directly above `_empty_prefilter_metadata`. Returns `{"id", "canonical_url", "title", "status", "fetched_at", "created_at"}` — identical to `_article_summary` minus `summary`. Docstring cites REQ-1100 / GUD-1100 / PAT-1100 and the triage-then-fetch workflow. | ✅ | 2026-05-18 |
+| TASK-1101 | Replace `_article_summary` with `_pending_listing_item` at both call sites inside `list_pending_articles_impl`: line 94 (`prefilter_strategy="none"` branch) and line 101 (`vector_topk` branch). The triage-metadata spread (`**_empty_prefilter_metadata()` and the per-item triage dict) is unchanged. Do NOT touch the call site in `get_user_history_impl` (line 151). | ✅ | 2026-05-18 |
+| TASK-1102 | Add a one-line comment to `_article_summary` noting that `list_pending_articles` deliberately uses the leaner `_pending_listing_item` projection (REQ-1100 reference). The comment goes inside the function body or immediately above the def so it is co-located with the shape it documents. | ✅ | 2026-05-18 |
+| TASK-1103 | Before landing Phase 1, run a one-shot diagnostic against the live SQLite to validate that `summary` is the dominant per-row field: `SELECT max(length(summary)), avg(length(summary)), max(length(canonical_url)), max(length(title)) FROM articles WHERE status = 'pending'`. If `summary` is NOT dominant, stop and revisit the design — the projection plan is wrong and needs the actual driver identified before continuing. Result: `summary` max 85,764 / avg 1,811; canonical_url max 165; title max 153 — summary dominant by ~10×. | ✅ | 2026-05-18 |
 
 ### Implementation Phase 2 — Tests
 
@@ -51,9 +51,9 @@ The two phenomena are independent (small limit alone, or many anchor matches alo
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-1110 | Add `test_list_pending_articles_omits_summary` to [tests/mcp/test_tools.py](../tests/mcp/test_tools.py) covering BOTH `prefilter_strategy="none"` and `prefilter_strategy="vector_topk"`. Assert: every item dict has no `summary` key; the five triage-metadata keys ARE present. | |  |
-| TASK-1111 | Add `test_get_user_history_still_emits_summary` to the same file. Assert: `summary` key IS present in every returned item across statuses (`interested`, `rejected`). Regression guard on REQ-1101. | |  |
-| TASK-1112 | Add `test_search_articles_still_emits_summary` to the same file (search has its own dict shape, not `_article_summary`, but the contract is the same). Assert: `summary` key IS present. Regression guard on REQ-1101. | |  |
+| TASK-1110 | Add `test_list_pending_articles_omits_summary` to [tests/mcp/test_tools.py](../tests/mcp/test_tools.py) covering BOTH `prefilter_strategy="none"` and `prefilter_strategy="vector_topk"`. Assert: every item dict has no `summary` key; the five triage-metadata keys ARE present. | ✅ | 2026-05-18 |
+| TASK-1111 | Add `test_get_user_history_still_emits_summary` to the same file. Assert: `summary` key IS present in every returned item across statuses (`interested`, `rejected`). Regression guard on REQ-1101. | ✅ | 2026-05-18 |
+| TASK-1112 | Add `test_search_articles_still_emits_summary` to the same file (search has its own dict shape, not `_article_summary`, but the contract is the same). Assert: `summary` key IS present. Regression guard on REQ-1101. | ✅ | 2026-05-18 |
 
 ## 3. Alternatives
 

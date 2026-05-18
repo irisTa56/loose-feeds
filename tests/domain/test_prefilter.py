@@ -752,10 +752,13 @@ def test_matched_anchors_empty_when_no_match(components: Components) -> None:
 
 
 def test_matched_anchors_on_fallback_history_items(components: Components) -> None:
-    """In fallback_history mode, matched_anchors is still populated.
+    """In fallback_history mode, matched_anchors is populated on every item.
 
-    Anchor force-insertion is bypassed (the whole pool is returned), but the
-    map must still surface anchor matches so the recommender sees them.
+    Even when the pending pool fits inside `limit` so anchor force-insertion
+    has nothing extra to do, every returned item must still carry its
+    `matched_anchors`. The window-overflow case where force-insertion is the
+    *only* way an anchor match survives is covered separately by
+    `test_fallback_history_force_inserts_outside_ingest_order_window`.
     """
     # Below HISTORY_THRESHOLD → fallback_history path.
     _seed_interested_cluster(components, base_aid=0, count=3, axis=0)
@@ -773,6 +776,203 @@ def test_matched_anchors_on_fallback_history_items(components: Components) -> No
     target_items = [it for it in items if it.article.id == target]
     assert len(target_items) == 1
     assert target_items[0].matched_anchors == ("fallback-anchor",)
+
+
+def test_fallback_history_force_inserts_outside_ingest_order_window(
+    components: Components,
+) -> None:
+    """PAT-803 recall safety applies to fallback_history too.
+
+    `prefilter_vector_topk` calls `list_by_status(..., limit=limit)` in the
+    fallback path; SQLite orders `created_at ASC, id ASC` (see
+    `MetadataStore.list_by_status`) so the top-`limit` window holds the
+    OLDEST pending rows. An anchor match with `created_at` past that
+    window — i.e. a newer pending row — would be dropped unless
+    force-insertion rescues it. This is the same recall-safety contract as
+    the centroid modes. Forced items are prepended; while forced ≤ limit
+    they take slots from the tail of the ingest-order window (PAT-803 size
+    invariant: `total ≤ max(limit, len(forced))`).
+    """
+    # Below HISTORY_THRESHOLD interested → fallback_history path.
+    _seed_interested_cluster(components, base_aid=0, count=3, axis=0)
+
+    # `limit` non-anchor pending rows at the EARLIEST created_at values, so
+    # the top-`limit` (oldest-first) window is fully occupied by them.
+    limit = 5
+    for i in range(limit):
+        _seed_article(
+            components,
+            aid=_aid(500 + i),
+            status="pending",
+            vector=_unit(i, axis=3),
+            created_at=10 + i,
+        )
+
+    # The anchor-matching pending is NEWER than the window — its higher
+    # `created_at` puts it past the oldest-`limit` cutoff. Without
+    # force-insertion it would be dropped.
+    forced_id = _aid(900)
+    anchor_vec = _unit(0, axis=7)
+    _seed_article(
+        components,
+        aid=forced_id,
+        status="pending",
+        vector=anchor_vec,
+        created_at=1000,
+    )
+    components.meta.add_anchor(
+        text="topic-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=DIM,
+        created_at=1,
+    )
+
+    items, strategy = prefilter_vector_topk(components, limit=limit, since=None)
+    assert strategy == "vector_topk_fallback_history"
+    ids = [it.article.id for it in items]
+    # Recall: anchor match survives despite sitting past the oldest-`limit`
+    # cutoff.
+    assert forced_id in ids
+    # PAT-803 ordering: forced items are prepended.
+    assert ids[0] == forced_id
+    assert items[0].matched_anchors == ("topic-7",)
+    # Size invariant: forced ≤ limit → total == limit (forced takes one slot
+    # from the tail of the ingest-order window). The four oldest rows fill
+    # the rest.
+    assert len(items) == limit
+    rest_ids = [i for i in ids if i != forced_id]
+    assert set(rest_ids) == {_aid(500 + i) for i in range(limit - 1)}
+    # `is_exploration` is False on all fallback_history items (no exploration
+    # in this mode).
+    assert all(not it.is_exploration for it in items)
+
+
+def test_fallback_history_force_insert_does_not_duplicate_window_hit(
+    components: Components,
+) -> None:
+    """When an anchor match is ALSO inside the ingest-order window, no duplicate.
+
+    The overfetch + filter step in the fallback branch must drop the forced
+    id from the pool-fill so the same article does not appear twice.
+    """
+    _seed_interested_cluster(components, base_aid=0, count=3, axis=0)
+
+    # The anchor target is itself in the top-`limit` (oldest-first) window —
+    # smallest `created_at`. The remaining pending also sit in the window.
+    overlap_id = _aid(900)
+    anchor_vec = _unit(0, axis=7)
+    _seed_article(
+        components,
+        aid=overlap_id,
+        status="pending",
+        vector=anchor_vec,
+        created_at=1,
+    )
+    for i in range(3):
+        _seed_article(
+            components,
+            aid=_aid(500 + i),
+            status="pending",
+            vector=_unit(i, axis=3),
+            created_at=10 + i,
+        )
+    components.meta.add_anchor(
+        text="topic-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=DIM,
+        created_at=1,
+    )
+
+    items, strategy = prefilter_vector_topk(components, limit=5, since=None)
+    assert strategy == "vector_topk_fallback_history"
+    ids = [it.article.id for it in items]
+    # No duplicate even though the forced id was inside the ingest-order
+    # window.
+    assert ids.count(overlap_id) == 1
+    # Forced is still prepended.
+    assert ids[0] == overlap_id
+
+
+def test_fallback_history_forced_exceeds_limit_overflows(components: Components) -> None:
+    """`len(forced) > limit` → all forced items returned, total exceeds limit.
+
+    PAT-803 size invariant: `total ≤ max(limit, len(forced))`. Forced is the
+    only contributor allowed to push total above `limit`. This test pins the
+    overflow case in the fallback branch independently of the centroid
+    branches' equivalent (the two paths share `_collect_anchor_floor` but
+    compose it differently).
+    """
+    _seed_interested_cluster(components, base_aid=0, count=3, axis=0)
+
+    # Three anchor-matching pending rows — more than `limit`.
+    anchor_vec = _unit(0, axis=7)
+    forced_ids = [_aid(900 + i) for i in range(3)]
+    for fid in forced_ids:
+        _seed_article(components, aid=fid, status="pending", vector=anchor_vec)
+    # One non-anchor pending so `rest` would be non-empty if `remaining > 0`.
+    _seed_article(components, aid=_aid(500), status="pending", vector=_unit(0, axis=3))
+
+    components.meta.add_anchor(
+        text="topic-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=DIM,
+        created_at=1,
+    )
+
+    limit = 2
+    items, strategy = prefilter_vector_topk(components, limit=limit, since=None)
+    assert strategy == "vector_topk_fallback_history"
+    ids = [it.article.id for it in items]
+    # All three forced rows survive, exceeding `limit=2`.
+    assert set(forced_ids) <= set(ids)
+    # `remaining = max(0, limit - len(forced)) = 0` → no non-forced fill.
+    assert _aid(500) not in ids
+    # Size invariant: total == len(forced).
+    assert len(items) == len(forced_ids)
+
+
+def test_fallback_history_since_filter_applies_to_forced(components: Components) -> None:
+    """`since` filters both `forced` and the pool fill consistently.
+
+    `_collect_anchor_floor` and `list_by_status` both apply `since` as an
+    inclusive lower bound on `created_at`. An anchor match with
+    `created_at < since` must NOT be force-inserted — surfacing it would
+    leak a row the caller explicitly excluded.
+    """
+    _seed_interested_cluster(components, base_aid=0, count=3, axis=0)
+
+    anchor_vec = _unit(0, axis=7)
+    # Two anchor-matching pendings: one before `since`, one after.
+    excluded_forced = _aid(900)
+    included_forced = _aid(901)
+    _seed_article(
+        components,
+        aid=excluded_forced,
+        status="pending",
+        vector=anchor_vec,
+        created_at=10,
+    )
+    _seed_article(
+        components,
+        aid=included_forced,
+        status="pending",
+        vector=anchor_vec,
+        created_at=100,
+    )
+    components.meta.add_anchor(
+        text="topic-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=DIM,
+        created_at=1,
+    )
+
+    items, strategy = prefilter_vector_topk(components, limit=10, since=50)
+    assert strategy == "vector_topk_fallback_history"
+    ids = {it.article.id for it in items}
+    # The excluded forced row is NOT surfaced despite being an anchor match.
+    assert excluded_forced not in ids
+    # The included forced row IS surfaced.
+    assert included_forced in ids
 
 
 # ---------------------------------------------------------------------------

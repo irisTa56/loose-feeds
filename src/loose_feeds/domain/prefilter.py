@@ -6,10 +6,16 @@ This module owns the `vector_topk` strategy. The single entry point is
 
 1. anchor_forced — pending items whose cosine similarity to any operator-
    curated anchor exceeds `ANCHOR_THRESHOLD_SIMILARITY` (recall safety net).
+   Active in all three cold-start modes — fallback_history is also subject
+   to a filter (`list_by_status(limit=limit)` truncates by ingest order,
+   `created_at ASC` so the window holds the OLDEST pending rows) so anchor
+   matches outside that window need the same rescue path as in the
+   centroid modes.
 2. centroid_selected — top-N from k cluster centroids over the `interested`
    vectors, allocated proportionally by cluster size.
 3. exploration — uniform sample from the remaining pending pool (recall
-   regression observation, doubling as PRD §7 random-bypass).
+   regression observation, doubling as PRD §7 random-bypass). Omitted in
+   `fallback_history` mode where the pool is already centroid-unbiased.
 
 Every returned `PrefilterItem` carries triage metadata (`cluster_id`,
 `centroid_distance`, `nearest_interested_distance`, `matched_anchors`,
@@ -623,10 +629,16 @@ def prefilter_vector_topk(
     Algorithm (PAT-803 ordering):
 
     1. Resolve `payload = components.get_centroid()`.
-    2. `fallback_history` branch: return unfiltered pending with anchor
-       matches surfaced (no force-insertion since the pool is unbounded) and
-       `nearest_interested_distance` populated when interested is non-empty
-       (REQ-808 cold-start coverage).
+    2. `fallback_history` branch: anchor_forced items go in first (the
+       `list_by_status(limit=limit)` call orders `created_at ASC, id ASC`,
+       so the top-`limit` window is the OLDEST pending rows — anchor
+       matches with `created_at` past that window would otherwise be
+       dropped), then the remaining `limit - len(forced)` slots are filled
+       from the pending pool with forced ids excluded.
+       `nearest_interested_distance` is populated when interested is
+       non-empty (REQ-808 cold-start coverage). Exploration is omitted in
+       this mode: the pool itself is already centroid-unbiased so the
+       recall-regression safety net has nothing to guard against.
     3. Else: compute exploration_budget, anchor_floor (forced + map),
        centroid_set with remaining budget, exploration sample over the
        complement, and assemble the response in order
@@ -662,24 +674,53 @@ def prefilter_vector_topk(
 
     # --- fallback_history branch -----------------------------------------
     if payload.mode == "fallback_history":
-        pool = components.meta.list_by_status("pending", limit=limit, since=since)
-        # Compute anchor matches for the matched_anchors map only — force-
-        # insertion is moot when everything pending is already returned.
-        _forced_unused, matched_anchors_by_id = _collect_anchor_floor(
+        forced_pairs, matched_anchors_by_id = _collect_anchor_floor(
             components, limit=limit, since=since
         )
-        nid_map = _nearest_interested_distances([a.id for a in pool], components, payload)
-        items = [
-            PrefilterItem(
-                article=a,
-                cluster_id=None,
-                centroid_distance=None,
-                nearest_interested_distance=nid_map.get(a.id),
-                matched_anchors=tuple(matched_anchors_by_id.get(a.id, [])),
-                is_exploration=False,
+        forced_ids = {a.id for a, _anchors in forced_pairs}
+        # Remaining budget for the ingest-order pool fill. `list_by_status`
+        # orders `created_at ASC, id ASC` (see `MetadataStore.list_by_status`)
+        # so the top-`limit` window is the OLDEST pending rows — anchor
+        # matches whose `created_at` falls past that window are dropped
+        # unless force-insertion rescues them. `forced` is the only
+        # contributor allowed to push total above `limit` (PAT-803), so the
+        # rest is clamped to `limit - len(forced)`. Overfetch by
+        # `len(forced_ids)` so that even if every forced row also happens to
+        # sit inside the ingest-order window we still land `remaining`
+        # non-forced rows.
+        remaining = max(0, limit - len(forced_pairs))
+        pool = components.meta.list_by_status(
+            "pending",
+            limit=remaining + len(forced_ids),
+            since=since,
+        )
+        rest = [a for a in pool if a.id not in forced_ids][:remaining]
+
+        all_ids = [a.id for a, _ in forced_pairs] + [a.id for a in rest]
+        nid_map = _nearest_interested_distances(all_ids, components, payload)
+        items: list[PrefilterItem] = []
+        for article, anchors in forced_pairs:
+            items.append(
+                PrefilterItem(
+                    article=article,
+                    cluster_id=None,
+                    centroid_distance=None,
+                    nearest_interested_distance=nid_map.get(article.id),
+                    matched_anchors=tuple(anchors),
+                    is_exploration=False,
+                )
             )
-            for a in pool
-        ]
+        for article in rest:
+            items.append(
+                PrefilterItem(
+                    article=article,
+                    cluster_id=None,
+                    centroid_distance=None,
+                    nearest_interested_distance=nid_map.get(article.id),
+                    matched_anchors=tuple(matched_anchors_by_id.get(article.id, [])),
+                    is_exploration=False,
+                )
+            )
         return (items, applied)
 
     # --- single / clusters branch ----------------------------------------

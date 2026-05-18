@@ -1,10 +1,16 @@
 """Anchor curation as domain logic (REQ-707 / REQ-708).
 
 Single entry point for "create an anchor" and "delete an anchor" so the
-JSON router (`api/anchors.py`) and the HTMX route (`web/routes.py`) cannot
-drift on the load-bearing details: text normalization, one-time embedding,
-SQLite insert, and the cache invalidation that REQ-707 mandates after every
-mutation.
+three curation surfaces — the JSON router (`api/anchors.py`), the HTMX
+route (`web/routes.py`), and the MCP tools (`mcp/server.py`,
+`list_anchors` / `create_anchor` / `delete_anchor`) — cannot drift on the
+load-bearing details: text normalization, one-time embedding, the
+SQL-layer count cap, the SQLite insert, and the cache invalidation that
+REQ-707 mandates after every successful mutation.
+
+The MCP surface is exposed under the hard `MAX_ANCHORS = 100` cap defined
+below; see `plan/feature-anchor-mcp-tools-1.md` for why the REQ-710
+"HTTP-only" stance was reversed (bounded Voyage `embed_query` exposure).
 
 The recommender side of the anchor floor lives in `domain/prefilter.py`;
 this module is only the curation surface. Mirrors the `domain/sites.py`
@@ -19,11 +25,19 @@ import time
 import numpy as np
 
 from loose_feeds.domain.components import Components
-from loose_feeds.store.sqlite import Anchor, AnchorExistsError, AnchorNotFoundError
+from loose_feeds.store.sqlite import (
+    MAX_ANCHORS,
+    Anchor,
+    AnchorExistsError,
+    AnchorLimitExceededError,
+    AnchorNotFoundError,
+)
 
 __all__ = [
+    "MAX_ANCHORS",
     "Anchor",
     "AnchorExistsError",
+    "AnchorLimitExceededError",
     "AnchorNotFoundError",
     "AnchorTextEmptyError",
     "create_anchor",
@@ -75,6 +89,7 @@ def create_anchor(components: Components, text: str) -> Anchor:
         embedding=blob,
         embedding_dim=components.embedder.dim,
         created_at=int(time.time()),
+        max_anchors=MAX_ANCHORS,
     )
     components.invalidate_anchor_cache()
     return anchor

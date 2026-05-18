@@ -2,6 +2,14 @@ from typing import Any, Literal
 
 from fastmcp import FastMCP
 
+from loose_feeds.domain.anchors import (
+    AnchorExistsError,
+    AnchorLimitExceededError,
+    AnchorNotFoundError,
+    AnchorTextEmptyError,
+)
+from loose_feeds.domain.anchors import create_anchor as create_anchor_domain
+from loose_feeds.domain.anchors import delete_anchor as delete_anchor_domain
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
 from loose_feeds.domain.prefilter import prefilter_vector_topk
@@ -200,6 +208,48 @@ def search_articles_impl(
     ]
 
 
+def list_anchors_impl(components: Components) -> list[dict[str, Any]]:
+    """Return all anchors as `{id, text, created_at}` dicts.
+
+    The raw float32 `embedding` blob is omitted (REQ-1006) — it is bandwidth
+    noise to an LLM tool consumer and the projection matches `AnchorOut` in
+    the HTTP router.
+    """
+    return [
+        {"id": a.id, "text": a.text, "created_at": a.created_at}
+        for a in components.meta.list_anchors()
+    ]
+
+
+def create_anchor_impl(components: Components, text: str) -> dict[str, Any]:
+    """Create an anchor and return its `{id, text, created_at}` projection.
+
+    REQ-1007: the three create-side domain errors (`AnchorTextEmptyError`,
+    `AnchorExistsError`, `AnchorLimitExceededError`) all map to `ValueError`
+    with the exception's stringified message so the wire failure shape is
+    uniform — FastMCP surfaces `ValueError` as a tool error.
+    """
+    try:
+        anchor = create_anchor_domain(components, text)
+    except (AnchorTextEmptyError, AnchorExistsError, AnchorLimitExceededError) as exc:
+        raise ValueError(str(exc)) from exc
+    return {"id": anchor.id, "text": anchor.text, "created_at": anchor.created_at}
+
+
+def delete_anchor_impl(components: Components, anchor_id: int) -> dict[str, int]:
+    """Delete an anchor by id, returning `{id: anchor_id}` on success.
+
+    REQ-1008: `AnchorNotFoundError` maps to `ValueError`. The `int` annotation
+    matches `MetadataStore.delete_anchor`; FastMCP's schema layer rejects
+    non-integers before this body runs.
+    """
+    try:
+        delete_anchor_domain(components, anchor_id)
+    except AnchorNotFoundError as exc:
+        raise ValueError(str(exc)) from exc
+    return {"id": anchor_id}
+
+
 async def submit_url_impl(
     components: Components, url: str, source_hint: str | None = None
 ) -> dict[str, Any]:
@@ -258,5 +308,17 @@ def build_mcp_server(components: Components) -> FastMCP:
     @mcp.tool(name="submit_url")
     async def submit_url_tool(url: str, source_hint: str | None = None) -> dict[str, Any]:
         return await submit_url_impl(components, url, source_hint)
+
+    @mcp.tool
+    def list_anchors() -> list[dict[str, Any]]:
+        return list_anchors_impl(components)
+
+    @mcp.tool
+    def create_anchor(text: str) -> dict[str, Any]:
+        return create_anchor_impl(components, text)
+
+    @mcp.tool
+    def delete_anchor(anchor_id: int) -> dict[str, int]:
+        return delete_anchor_impl(components, anchor_id)
 
     return mcp

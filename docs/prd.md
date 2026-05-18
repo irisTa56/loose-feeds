@@ -131,8 +131,11 @@ User-driven UI transitions go through the HTTP API in §5.5; MCP exposes the rec
 | `mark_rejected(id, reason)`                                   | `pending → rejected`.                                            |
 | `search_articles(query, status_filter)`                       | Semantic search across all articles.                             |
 | `submit_url(url, source_hint)`                                | Add a URL as `pending` for the next recommender pass.            |
+| `list_anchors()`                                              | List operator-curated anchor topics (id, text, created_at).      |
+| `create_anchor(text)`                                         | Add an anchor topic. Caps at `MAX_ANCHORS = 100` to bound `embed_query` exposure. |
+| `delete_anchor(anchor_id)`                                    | Remove an anchor topic by id.                                    |
 
-Site management (`/api/sites/*`, see §5.5) and anchor management (`/api/anchors`, see §5.5) are HTTP-only — both are one-off human curation activities, not part of the recommender's tool surface.
+Site management (`/api/sites/*`, see §5.5) is HTTP-only — site registration is a one-off human curation activity with no LLM utility, so it is not part of the recommender's tool surface. Anchor management is exposed on both HTTP (`/api/anchors`, see §5.5) and MCP: the `embed_query` cost concern that originally motivated the HTTP-only stance is closed by the hard `MAX_ANCHORS = 100` cap enforced inside `MetadataStore.add_anchor`, which bounds the lifetime Voyage exposure regardless of how aggressively the LLM tool surface is exercised. See `plan/feature-anchor-mcp-tools-1.md` for the reasoning.
 
 State transitions are explicit per-tool (no generic `set_status`).
 No score parameter — recommend / reject is binary, since absolute scores drift across models.

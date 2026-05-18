@@ -4,12 +4,18 @@ Anchors are operator-curated free-text topics ("must not miss" categories).
 Each row carries a one-time `embed_query` embedding (CON-701) that the
 `vector_topk` prefilter consults as a recall-safety floor (REQ-705).
 
-The MCP surface deliberately does NOT expose these endpoints — anchors are a
-human-curation concern, parallel to site management (REQ-710, PRD §5.4).
+Anchor curation is exposed on both HTTP and MCP surfaces (see
+`plan/feature-anchor-mcp-tools-1.md`). The original REQ-710 "HTTP-only"
+stance is superseded by a hard count cap (`MAX_ANCHORS = 100`) enforced
+inside `MetadataStore.add_anchor`, which bounds the worst-case Voyage
+`embed_query` exposure regardless of how aggressively the LLM tool surface
+is exercised. Site management remains HTTP-only — site registration is a
+one-off human activity with no LLM utility.
 
-Both this JSON router and the HTMX surface in `web/routes.py` delegate the
-load-bearing parts (normalization, embedding, insert, cache invalidation) to
-`domain.anchors.create_anchor` / `delete_anchor` so the two surfaces cannot
+All three surfaces (this JSON router, the HTMX route in `web/routes.py`,
+and the MCP tools in `mcp/server.py`) delegate the load-bearing parts
+(normalization, embedding, insert, cache invalidation) to
+`domain.anchors.create_anchor` / `delete_anchor` so the surfaces cannot
 drift on policy.
 """
 
@@ -24,6 +30,7 @@ from loose_feeds.api.state import AppState, get_state
 from loose_feeds.domain.anchors import (
     Anchor,
     AnchorExistsError,
+    AnchorLimitExceededError,
     AnchorNotFoundError,
     AnchorTextEmptyError,
     create_anchor,
@@ -72,6 +79,8 @@ def post_anchor(
         anchor = create_anchor(state.components, body.text)
     except AnchorTextEmptyError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AnchorLimitExceededError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AnchorExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _to_out(anchor)

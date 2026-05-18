@@ -16,6 +16,7 @@ from loose_feeds.api.transitions import apply_transition
 from loose_feeds.config.sites import SiteConfig
 from loose_feeds.domain.anchors import (
     AnchorExistsError,
+    AnchorLimitExceededError,
     AnchorNotFoundError,
     AnchorTextEmptyError,
     create_anchor,
@@ -807,6 +808,8 @@ def ui_anchors_add(
         create_anchor(state.components, text)
     except AnchorTextEmptyError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AnchorLimitExceededError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AnchorExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _render_anchors_section(request, state, status_code=201)

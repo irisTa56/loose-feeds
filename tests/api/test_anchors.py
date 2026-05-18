@@ -201,3 +201,40 @@ async def test_anchor_cache_untouched_on_404(
     resp = await client.delete("/api/anchors/9999")
     assert resp.status_code == 404
     assert app_state.components.get_anchors() is cached
+
+
+async def test_post_anchor_at_cap_returns_409(
+    client: httpx.AsyncClient, app_state: AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-1010: `AnchorLimitExceededError` maps to HTTP 409 with a detail
+    string mentioning the limit. Override `MAX_ANCHORS` to a small value so
+    the test does not need 100 rows. Patching the symbol at the module
+    `domain.anchors` reads its constant at call time (`max_anchors=MAX_ANCHORS`
+    is bound inside the function body, not as a default)."""
+    from loose_feeds.domain import anchors as anchors_module
+
+    monkeypatch.setattr(anchors_module, "MAX_ANCHORS", 2)
+    for i in range(2):
+        r = await client.post("/api/anchors", json={"text": f"t{i}"})
+        assert r.status_code == 201, r.text
+    full = await client.post("/api/anchors", json={"text": "overflow"})
+    assert full.status_code == 409
+    assert "limit" in full.json()["detail"].lower()
+    # Cache should not have been invalidated on the rejected insert.
+    assert len(app_state.components.meta.list_anchors()) == 2
+
+
+async def test_anchor_cache_untouched_on_limit(
+    client: httpx.AsyncClient, app_state: AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-1004: `AnchorLimitExceededError` MUST NOT invalidate the anchor
+    cache. The store raises before any successful write, so the cached
+    snapshot stays identical (same object identity)."""
+    from loose_feeds.domain import anchors as anchors_module
+
+    monkeypatch.setattr(anchors_module, "MAX_ANCHORS", 1)
+    await client.post("/api/anchors", json={"text": "first"})
+    cached = app_state.components.get_anchors()
+    rejected = await client.post("/api/anchors", json={"text": "second"})
+    assert rejected.status_code == 409
+    assert app_state.components.get_anchors() is cached

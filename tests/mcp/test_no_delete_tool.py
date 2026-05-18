@@ -45,6 +45,9 @@ _EXPECTED_TOOL_NAMES = frozenset(
         "mark_rejected",
         "search_articles",
         "submit_url",
+        "list_anchors",
+        "create_anchor",
+        "delete_anchor",
     }
 )
 

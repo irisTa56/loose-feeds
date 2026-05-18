@@ -7,6 +7,7 @@ import pytest
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import (
     AnchorExistsError,
+    AnchorLimitExceededError,
     AnchorNotFoundError,
     MetadataStore,
     StaleStateError,
@@ -463,3 +464,42 @@ def test_list_anchors_orders_by_created_at(store: MetadataStore) -> None:
     store.add_anchor(text="a", embedding=b"\x00" * 64, embedding_dim=16, created_at=100)
     rows = store.list_anchors()
     assert [r.text for r in rows] == ["a", "b"]
+
+
+def test_add_anchor_cap_rejects_over_limit(store: MetadataStore) -> None:
+    """REQ-1003: the conditional INSERT raises `AnchorLimitExceededError`
+    once the row count hits `max_anchors`. After a delete the cap floor
+    drops back and the next insert succeeds — proves the cap is "current
+    count", not a monotonic counter."""
+    for i in range(3):
+        store.add_anchor(
+            text=f"t{i}", embedding=b"\x00" * 64, embedding_dim=16, created_at=i, max_anchors=3
+        )
+    with pytest.raises(AnchorLimitExceededError):
+        store.add_anchor(
+            text="t3", embedding=b"\x00" * 64, embedding_dim=16, created_at=4, max_anchors=3
+        )
+    rows = store.list_anchors()
+    store.delete_anchor(rows[0].id)
+    a = store.add_anchor(
+        text="t-new", embedding=b"\x00" * 64, embedding_dim=16, created_at=5, max_anchors=3
+    )
+    assert a.id > 0
+
+
+def test_add_anchor_serialization_at_boundary(store: MetadataStore) -> None:
+    """REQ-1003 / CON-1001: with the single-connection model, the SQL-level
+    conditional INSERT closes the boundary under sequential writes. This is
+    not a race test (the connection lock makes Python-level interleaving
+    unobservable); it defends the SQL semantics against a "simplification"
+    back to a Python-level pre-check."""
+    store.add_anchor(
+        text="t0", embedding=b"\x00" * 64, embedding_dim=16, created_at=0, max_anchors=2
+    )
+    store.add_anchor(
+        text="t1", embedding=b"\x00" * 64, embedding_dim=16, created_at=1, max_anchors=2
+    )
+    with pytest.raises(AnchorLimitExceededError):
+        store.add_anchor(
+            text="t2", embedding=b"\x00" * 64, embedding_dim=16, created_at=2, max_anchors=2
+        )

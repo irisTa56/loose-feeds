@@ -10,7 +10,13 @@ from pydantic import ValidationError
 
 from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import article_id_for
-from loose_feeds.mcp.server import build_mcp_server, list_pending_articles_impl
+from loose_feeds.mcp.server import (
+    build_mcp_server,
+    create_anchor_impl,
+    delete_anchor_impl,
+    list_anchors_impl,
+    list_pending_articles_impl,
+)
 from loose_feeds.store.migrations import run_migrations
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import LanceVectorStore
@@ -455,3 +461,84 @@ async def test_submit_url_propagates_submit_error(tmp_path: Path) -> None:
         await http_client.aclose()
         meta.close()
         vector.close()
+
+
+# --- anchor tools (REQ-1005 — REQ-1009) ---
+
+
+def test_create_anchor_impl_empty_text_raises_value_error(components: Components) -> None:
+    """REQ-1007: `AnchorTextEmptyError` maps to `ValueError`."""
+    with pytest.raises(ValueError, match="empty"):
+        create_anchor_impl(components, "   ")
+
+
+def test_create_anchor_impl_duplicate_raises_value_error(components: Components) -> None:
+    """REQ-1007: `AnchorExistsError` maps to `ValueError`."""
+    create_anchor_impl(components, "topic-a")
+    with pytest.raises(ValueError, match="already exists"):
+        create_anchor_impl(components, "topic-a")
+
+
+def test_create_anchor_impl_at_cap_raises_value_error(
+    components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-1007: `AnchorLimitExceededError` maps to `ValueError`."""
+    from loose_feeds.domain import anchors as anchors_module
+
+    monkeypatch.setattr(anchors_module, "MAX_ANCHORS", 1)
+    create_anchor_impl(components, "first")
+    with pytest.raises(ValueError, match="limit"):
+        create_anchor_impl(components, "second")
+
+
+def test_delete_anchor_impl_unknown_id_raises_value_error(components: Components) -> None:
+    """REQ-1008: `AnchorNotFoundError` maps to `ValueError`."""
+    with pytest.raises(ValueError, match="not found"):
+        delete_anchor_impl(components, 999)
+
+
+def test_list_anchors_impl_excludes_embedding(components: Components) -> None:
+    """REQ-1006: the raw embedding bytes MUST NOT be in the response."""
+    create_anchor_impl(components, "kubernetes")
+    rows = list_anchors_impl(components)
+    assert len(rows) == 1
+    assert set(rows[0].keys()) == {"id", "text", "created_at"}
+    assert rows[0]["text"] == "kubernetes"
+
+
+async def test_anchor_tools_roundtrip_via_fastmcp_transport(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1005 + REQ-1008 schema layer: drive list → create → list → delete →
+    list through the in-process FastMCP transport so the schema-layer `int`
+    type on `anchor_id` is exercised end-to-end."""
+    mcp, _ = server_and_components
+
+    empty = await mcp.call_tool("list_anchors", {})
+    assert empty.structured_content == {"result": []}
+
+    created = await mcp.call_tool("create_anchor", {"text": "ml safety"})
+    payload = created.structured_content
+    assert payload is not None
+    anchor_id = payload["id"]
+    assert payload["text"] == "ml safety"
+    assert "embedding" not in payload
+
+    listed = await mcp.call_tool("list_anchors", {})
+    assert listed.structured_content == {"result": [payload]}
+
+    deleted = await mcp.call_tool("delete_anchor", {"anchor_id": anchor_id})
+    assert deleted.structured_content == {"id": anchor_id}
+
+    final = await mcp.call_tool("list_anchors", {})
+    assert final.structured_content == {"result": []}
+
+
+async def test_delete_anchor_tool_schema_rejects_non_int(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1008: the `int` annotation lets FastMCP's schema layer reject
+    non-integer ids before the impl body runs."""
+    mcp, _ = server_and_components
+    with pytest.raises((ValidationError, ToolError)):
+        await mcp.call_tool("delete_anchor", {"anchor_id": "not-an-int"})

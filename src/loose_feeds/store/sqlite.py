@@ -125,6 +125,31 @@ class AnchorNotFoundError(Exception):
         self.anchor_id = anchor_id
 
 
+# Hard upper bound on the number of anchors. Defined here (re-exported from
+# `domain/anchors.py`) so `add_anchor`'s keyword-only default can reference it
+# without a domain → store import-direction reversal. See
+# `plan/feature-anchor-mcp-tools-1.md` REQ-1001 / CON-1001 for the rationale:
+# the cap bounds Voyage `embed_query` exposure under LLM-driven curation and
+# MUST be enforced at the SQL layer, not by a Python-level pre-check.
+MAX_ANCHORS = 100
+
+
+class AnchorLimitExceededError(Exception):
+    """Raised by `add_anchor` when the row count would exceed `max_anchors`.
+
+    SQL-level enforcement (REQ-1003): the conditional INSERT atomically
+    checks `(SELECT COUNT(*) FROM anchors) < max_anchors`, and a `rowcount
+    == 0` after execute means the cap blocked the insert. Subclasses bare
+    `Exception` (matching `AnchorExistsError` / `AnchorNotFoundError`); the
+    MCP layer wraps it in `ValueError(str(exc))` so the wire failure shape
+    is uniform across the three create-side errors.
+    """
+
+    def __init__(self, max_anchors: int) -> None:
+        super().__init__(f"anchor limit reached (max {max_anchors})")
+        self.max_anchors = max_anchors
+
+
 def _row_to_article(row: sqlite3.Row) -> Article:
     return Article(
         id=row["id"],
@@ -785,21 +810,39 @@ class MetadataStore:
         embedding: bytes,
         embedding_dim: int,
         created_at: int,
+        max_anchors: int = MAX_ANCHORS,
     ) -> Anchor:
         """Insert a new anchor row, returning the materialized record.
 
-        Raises `AnchorExistsError` on UNIQUE collision with an existing `text`.
-        The embedding is stored as opaque bytes; callers (the HTTP layer) are
-        responsible for producing `numpy.asarray(...).tobytes()` of the right
-        dtype/length so the dim assertion on load succeeds.
+        Raises `AnchorExistsError` on UNIQUE collision with an existing `text`,
+        and `AnchorLimitExceededError` when the insert would push the row count
+        above `max_anchors`. The cap check is enforced atomically inside the
+        INSERT (`SELECT ... WHERE (SELECT COUNT(*) FROM anchors) < ?`) so two
+        concurrent writers cannot both observe `count == max_anchors - 1` and
+        race past the boundary (CON-1001).
+
+        `max_anchors` is keyword-only and defaults to `MAX_ANCHORS`; production
+        callers (`domain/anchors.py::create_anchor`) MUST NOT override it.
+        Tests may pass a lower value to exercise cap-boundary behavior without
+        creating 100 rows. The embedding is stored as opaque bytes; callers
+        produce `numpy.asarray(...).tobytes()` of the right dtype/length so the
+        dim assertion on load succeeds.
         """
         try:
             with self._conn:
                 cur = self._conn.execute(
                     "INSERT INTO anchors (text, embedding, embedding_dim, created_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (text, embedding, embedding_dim, created_at),
+                    "SELECT ?, ?, ?, ? "
+                    "WHERE (SELECT COUNT(*) FROM anchors) < ?",
+                    (text, embedding, embedding_dim, created_at, max_anchors),
                 )
+                if cur.rowcount == 0:
+                    raise AnchorLimitExceededError(max_anchors)
+                # `lastrowid` is read ONLY after the rowcount guard. SQLite's
+                # `last_insert_rowid()` is sticky per-connection — when this
+                # `INSERT ... SELECT` produced zero rows, `lastrowid` retains
+                # the previous successful insert's id. Reordering these two
+                # lines would silently fabricate a stale id on cap-block.
                 new_id = int(cur.lastrowid or 0)
         except sqlite3.IntegrityError as exc:
             raise AnchorExistsError(text) from exc

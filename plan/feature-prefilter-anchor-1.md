@@ -211,3 +211,4 @@ Two design choices made up front and worth re-reading before implementation:
 - [plan/feature-schema-migration-infra-1.md](feature-schema-migration-infra-1.md) — migration framework providing the v3 entry.
 - [plan/refactor-recommendation-only-1.md](refactor-recommendation-only-1.md) — established `interested` as the positive feedback channel this plan reads.
 - [plan/feature-voyage-embedder-1.md](feature-voyage-embedder-1.md) — `embed_query` vs `embed` asymmetric encoding contract (CON-701).
+- [plan/feature-anchor-mcp-tools-1.md](feature-anchor-mcp-tools-1.md) — reverses the REQ-710 "HTTP-only" stance: anchor curation is exposed on MCP under a hard `MAX_ANCHORS = 100` cap that bounds Voyage `embed_query` exposure.

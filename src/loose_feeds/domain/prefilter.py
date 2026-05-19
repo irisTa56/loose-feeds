@@ -390,8 +390,13 @@ def _select_centroid_set(
     candidate_lists: list[list[tuple[str, float]]] = []
     for c in range(cluster_count):
         per_cluster_alloc = allocation[c]
-        # `overfetch = max(limit, per_cluster_allocation * 4)` per REQ-805.
-        overfetch = max(limit, per_cluster_alloc * 4, 1)
+        # `overfetch = max(limit, per_cluster_allocation * 4)` per REQ-805,
+        # extended by `len(exclude_ids)` (REQ-1206 / RISK-1201). Without this,
+        # an `exclude_ids` set deeper than the base overfetch could wipe every
+        # candidate from a cluster's list and leave slack redistribution with
+        # nothing to redistribute — `candidate_lists` is built once and the
+        # second pass at `_take_allocated` re-walks the same prefix.
+        overfetch = max(limit, per_cluster_alloc * 4, 1) + len(exclude_ids)
         candidate_lists.append(components.vector.search(payload.centroids[c], k=overfetch))
 
     # Per-article best (closest) cluster assignment across the candidate
@@ -493,6 +498,7 @@ def _collect_anchor_floor(
     *,
     limit: int,
     since: int | None,
+    exclude_ids: set[str],
 ) -> tuple[list[tuple[Article, list[str]]], dict[str, list[str]]]:
     """Return `(forced, matched_anchors_by_id)`.
 
@@ -504,12 +510,25 @@ def _collect_anchor_floor(
     `matched_anchors_by_id` covers ALL pending items that matched any anchor,
     not only the forced ones, so cluster-selected / exploration items can
     look up their own anchor matches at assembly time.
+
+    `exclude_ids` filters forced items by identity (REQ-1202). The PAT-803
+    anchor exemption is from `limit` (size), not from identity — an id the
+    caller has already processed in this session must not re-surface even if
+    it would otherwise be force-inserted. The per-session semantic means an
+    anchor match suppressed here re-surfaces unconditionally in the next
+    session (which starts with `exclude_ids` empty), preserving REQ-705 /
+    REQ-807 recall safety across the session boundary.
     """
     matched_anchors_by_id: dict[str, list[str]] = {}
     # Best-distance-per-article (across anchors) for ordering forced items.
     best_distance: dict[str, float] = {}
 
-    overfetch = max(limit * 4, 1)
+    # `overfetch` extended by `len(exclude_ids)` so anchor matches that would
+    # have surfaced within the base window still surface after the caller's
+    # accumulated set knocks out the top of LanceDB's per-anchor result. The
+    # early-break at `distance >= ANCHOR_THRESHOLD_DISTANCE` bounds the actual
+    # work — beyond-threshold candidates are not iterated.
+    overfetch = max(limit * 4, 1) + len(exclude_ids)
     for anchor, anchor_vec in components.get_anchors():
         candidates = components.vector.search(anchor_vec, k=overfetch)
         for aid, distance in candidates:
@@ -525,6 +544,8 @@ def _collect_anchor_floor(
     # distance ascending (closest match first → strongest recall signal).
     forced: list[tuple[Article, list[str], float]] = []
     for aid, anchors in matched_anchors_by_id.items():
+        if aid in exclude_ids:
+            continue
         article = components.meta.get_article(aid)
         if article is None or article.status != "pending":
             continue
@@ -623,6 +644,7 @@ def prefilter_vector_topk(
     *,
     limit: int,
     since: int | None,
+    exclude_ids: set[str] | None = None,
 ) -> tuple[list[PrefilterItem], PrefilterApplied]:
     """Single entry point for the `vector_topk` MCP strategy.
 
@@ -656,7 +678,15 @@ def prefilter_vector_topk(
     `limit` (PAT-803 recall safety). Exploration is clamped so
     `len(centroid_selected) + len(exploration) ≤ max(0, limit - len(forced))`;
     total response size is therefore `≤ max(limit, len(forced))`.
+
+    `exclude_ids` (REQ-1200 / REQ-1206) shrinks the candidate pool *before*
+    each layer ranks (PAT-1200) — every returned item's `id` is guaranteed
+    absent from the set. Applied uniformly across all three modes and across
+    the anchor layer (identity ≠ size exemption, REQ-1202). The per-session
+    semantic is the caller's contract: the recommender accumulates ids across
+    a triage pass and starts empty at the next pass.
     """
+    client_exclude_ids: set[str] = set(exclude_ids or ())
     payload = components.get_centroid()
 
     # Pick the strategy label from the payload mode so a `limit <= 0` caller
@@ -675,7 +705,7 @@ def prefilter_vector_topk(
     # --- fallback_history branch -----------------------------------------
     if payload.mode == "fallback_history":
         forced_pairs, matched_anchors_by_id = _collect_anchor_floor(
-            components, limit=limit, since=since
+            components, limit=limit, since=since, exclude_ids=client_exclude_ids
         )
         forced_ids = {a.id for a, _anchors in forced_pairs}
         # Remaining budget for the ingest-order pool fill. `list_by_status`
@@ -689,12 +719,20 @@ def prefilter_vector_topk(
         # sit inside the ingest-order window we still land `remaining`
         # non-forced rows.
         remaining = max(0, limit - len(forced_pairs))
+        # Overfetch by `len(forced_ids) + len(client_exclude_ids)` so even if
+        # every excluded id sits inside the oldest-`remaining` ingest-order
+        # window, the post-filter slice still yields `remaining` rows whenever
+        # the true pending pool is large enough. When the pool is smaller, the
+        # response naturally falls below `limit` — REQ-1204's termination
+        # signal.
         pool = components.meta.list_by_status(
             "pending",
-            limit=remaining + len(forced_ids),
+            limit=remaining + len(forced_ids) + len(client_exclude_ids),
             since=since,
         )
-        rest = [a for a in pool if a.id not in forced_ids][:remaining]
+        rest = [a for a in pool if a.id not in forced_ids and a.id not in client_exclude_ids][
+            :remaining
+        ]
 
         all_ids = [a.id for a, _ in forced_pairs] + [a.id for a in rest]
         nid_map = _nearest_interested_distances(all_ids, components, payload)
@@ -725,7 +763,7 @@ def prefilter_vector_topk(
 
     # --- single / clusters branch ----------------------------------------
     forced_pairs, matched_anchors_by_id = _collect_anchor_floor(
-        components, limit=limit, since=since
+        components, limit=limit, since=since, exclude_ids=client_exclude_ids
     )
     forced_ids = {a.id for a, _anchors in forced_pairs}
 
@@ -743,11 +781,11 @@ def prefilter_vector_topk(
         payload,
         limit=centroid_budget,
         since=since,
-        exclude_ids=forced_ids,
+        exclude_ids=forced_ids | client_exclude_ids,
     )
     centroid_ids = {a.id for a, _c, _d in centroid_triples}
 
-    taken_for_exploration = forced_ids | centroid_ids
+    taken_for_exploration = forced_ids | centroid_ids | client_exclude_ids
     exploration_articles = _sample_exploration(
         components,
         taken_ids=taken_for_exploration,

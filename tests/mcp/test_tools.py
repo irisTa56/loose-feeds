@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import article_id_for
 from loose_feeds.mcp.server import (
+    MAX_EXCLUDE_IDS,
     build_mcp_server,
     create_anchor_impl,
     delete_anchor_impl,
@@ -650,6 +651,157 @@ async def test_search_articles_still_emits_summary(
     for item in items:
         assert "summary" in item
         assert item["summary"] is not None
+
+
+# ---------------------------------------------------------------------------
+# exclude_ids — REQ-1200 / REQ-1203 / REQ-1204 / REQ-1205 / REQ-1208
+# ---------------------------------------------------------------------------
+
+
+def _seed_pending_at(components: Components, n: int, created_at: int) -> str:
+    aid = aid_hex(n)
+    components.meta.insert_article(
+        id=aid,
+        canonical_url=f"https://t/{n}",
+        status="pending",
+        fetched_at=created_at,
+    )
+    components.meta.conn.execute(
+        "UPDATE articles SET created_at = ? WHERE id = ?", (created_at, aid)
+    )
+    components.meta.conn.commit()
+    return aid
+
+
+def test_list_pending_articles_excludes_ids_in_none_strategy(
+    components: Components,
+) -> None:
+    ids = [_seed_pending_at(components, i, created_at=10 + i) for i in range(8)]
+    r1 = list_pending_articles_impl(components, limit=3, prefilter_strategy="none")
+    seen = {it["id"] for it in r1["items"]}
+    assert len(seen) == 3
+    r2 = list_pending_articles_impl(
+        components,
+        limit=3,
+        prefilter_strategy="none",
+        exclude_ids=list(seen),
+    )
+    returned2 = {it["id"] for it in r2["items"]}
+    assert returned2 & seen == set()
+    assert len(r2["items"]) == 3
+
+    # Drain the pool to surface the REQ-1204 termination signal.
+    accumulated = set(seen) | returned2
+    r3 = list_pending_articles_impl(
+        components,
+        limit=3,
+        prefilter_strategy="none",
+        exclude_ids=list(accumulated),
+    )
+    accumulated |= {it["id"] for it in r3["items"]}
+    r4 = list_pending_articles_impl(
+        components,
+        limit=3,
+        prefilter_strategy="none",
+        exclude_ids=list(accumulated),
+    )
+    # Pool of 8 drained over four calls — last call yields < limit (the
+    # termination signal). The exact prior-call sizes are not pinned because
+    # this loop is the documented termination contract, not a fixed-cadence
+    # protocol.
+    assert len(r4["items"]) < 3
+    # No id appears twice across the whole iteration.
+    assert len({it["id"] for it in r1["items"]}) + len({it["id"] for it in r2["items"]}) + len(
+        {it["id"] for it in r3["items"]}
+    ) + len({it["id"] for it in r4["items"]}) == len(ids)
+
+
+def test_list_pending_articles_rejects_oversized_exclude_ids(
+    components: Components,
+) -> None:
+    too_many = [aid_hex(i) for i in range(MAX_EXCLUDE_IDS + 1)]
+    with pytest.raises(ValueError, match=f"MAX_EXCLUDE_IDS={MAX_EXCLUDE_IDS}"):
+        list_pending_articles_impl(components, exclude_ids=too_many)
+
+
+def test_list_pending_articles_rejects_malformed_exclude_ids(
+    components: Components,
+) -> None:
+    with pytest.raises(ValueError, match="invalid article id"):
+        list_pending_articles_impl(components, exclude_ids=["not-a-valid-id"])
+
+
+def test_list_pending_articles_accepts_duplicate_exclude_ids_under_cap(
+    components: Components,
+) -> None:
+    """REQ-1208: dedupe by set semantics — the cap is on raw length, not unique count."""
+    target = _seed_pending_at(components, 1, created_at=10)
+    _seed_pending_at(components, 2, created_at=20)
+    duped = [target] * (MAX_EXCLUDE_IDS - 1)
+    r_dup = list_pending_articles_impl(
+        components,
+        prefilter_strategy="none",
+        exclude_ids=duped,
+    )
+    r_one = list_pending_articles_impl(
+        components,
+        prefilter_strategy="none",
+        exclude_ids=[target],
+    )
+    ids_dup = {it["id"] for it in r_dup["items"]}
+    ids_one = {it["id"] for it in r_one["items"]}
+    assert target not in ids_dup
+    assert ids_dup == ids_one
+
+
+def test_list_pending_articles_termination_signal_with_pool_variation(
+    components: Components,
+) -> None:
+    """REQ-1204 termination under mid-iteration pool mutation."""
+    ids = [_seed_pending_at(components, i, created_at=10 + i) for i in range(30)]
+    accumulated: set[str] = set()
+    iterations = 0
+    while True:
+        iterations += 1
+        assert iterations < 100  # safety
+        r = list_pending_articles_impl(
+            components,
+            limit=10,
+            prefilter_strategy="none",
+            exclude_ids=list(accumulated),
+        )
+        batch = {it["id"] for it in r["items"]}
+        # No duplicates across iterations.
+        assert batch & accumulated == set()
+        accumulated |= batch
+        if len(r["items"]) < 10:
+            if iterations == 1:
+                # No termination signal yet — mutate pool and continue.
+                mutated_id = ids[0]
+                components.meta.conn.execute(
+                    "UPDATE articles SET status='interested' WHERE id = ?",
+                    (mutated_id,),
+                )
+                components.meta.conn.commit()
+                accumulated.discard(mutated_id)
+                _seed_pending_at(components, 9999, created_at=10_000)
+                continue
+            break
+        # Between iterations 1 and 2, transition one excluded id to interested
+        # (which should NOT cause it to re-appear because it is in accumulated
+        # and its status is no longer pending) and ingest a new pending row.
+        if iterations == 1:
+            mutated_id = next(iter(accumulated))
+            components.meta.conn.execute(
+                "UPDATE articles SET status='interested' WHERE id = ?",
+                (mutated_id,),
+            )
+            components.meta.conn.commit()
+            new_id = _seed_pending_at(components, 9999, created_at=10_000)
+            assert new_id not in accumulated
+    # Final iteration's `len(items) < limit` is the only termination signal.
+    # New pending row was reachable (it sits in accumulated by now).
+    assert aid_hex(9999) in accumulated
 
 
 async def test_delete_anchor_tool_schema_rejects_non_int(

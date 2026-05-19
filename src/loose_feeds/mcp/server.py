@@ -90,6 +90,15 @@ def _empty_prefilter_metadata() -> dict[str, Any]:
     }
 
 
+# REQ-1203: hard cap on the raw input length of `exclude_ids` so the wire
+# payload cost is bounded before parsing. Sized for the observed 530-item
+# recommender pass with headroom; at 32 chars/id this bounds the wire payload
+# at ~32 KB. Unlike `MAX_ANCHORS` (persistent global cap on a stored resource),
+# this is an ephemeral per-call input cap — the structural difference matters
+# when either is tuned.
+MAX_EXCLUDE_IDS: int = 1000
+
+
 # --- Tool implementations ---------------------------------------------------
 #
 # Defined at module scope (rather than as closures inside `build_mcp_server`)
@@ -105,6 +114,7 @@ def list_pending_articles_impl(
     limit: int = 50,
     since: int | None = None,
     prefilter_strategy: PrefilterStrategy = "none",
+    exclude_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch to the configured prefilter strategy.
 
@@ -113,16 +123,42 @@ def list_pending_articles_impl(
     back to the unfiltered pending list because `interested` history is below
     HISTORY_THRESHOLD (REQ-703 / REQ-709). The recommender uses this to
     detect an unbounded response and adjust prompt budget.
+
+    `exclude_ids` (REQ-1200) is a caller-supplied list of article ids to
+    suppress from the response. Validation order: raw length capped at
+    `MAX_EXCLUDE_IDS` (REQ-1203, `ValueError`), then per-element
+    `validate_article_id` (REQ-1205, propagates unchanged), then `set(...)`
+    dedupe (REQ-1208). Applied uniformly across all `prefilter_strategy`
+    values and across every layer of `vector_topk` including the anchor
+    floor (REQ-1201 / REQ-1202).
+
+    Termination convention (REQ-1204): an item count strictly less than
+    `limit` means the candidate pool — for this client's exclusion set — is
+    drained. The response schema is NOT widened with `has_more` / `exhausted`.
     """
+    if exclude_ids is not None and len(exclude_ids) > MAX_EXCLUDE_IDS:
+        raise ValueError(f"exclude_ids exceeds MAX_EXCLUDE_IDS={MAX_EXCLUDE_IDS}")
+    if exclude_ids:
+        for eid in exclude_ids:
+            validate_article_id(eid)
+    excluded: set[str] = set(exclude_ids or ())
+
     strategy_applied: StrategyApplied
     items: list[dict[str, Any]]
     if prefilter_strategy == "none":
-        rows = components.meta.list_by_status("pending", limit=limit, since=since)
+        # Overfetch by `len(excluded)` so the filtered prefix still yields
+        # `limit` rows whenever the pool is large enough; when the pool is
+        # smaller the post-filter list naturally falls below `limit`
+        # (REQ-1204 termination signal).
+        rows = components.meta.list_by_status("pending", limit=limit + len(excluded), since=since)
+        if excluded:
+            rows = [a for a in rows if a.id not in excluded]
+        rows = rows[:limit]
         strategy_applied = "none"
         items = [{**_pending_listing_item(a), **_empty_prefilter_metadata()} for a in rows]
     elif prefilter_strategy == "vector_topk":
         prefilter_items, strategy_applied = prefilter_vector_topk(
-            components, limit=limit, since=since
+            components, limit=limit, since=since, exclude_ids=excluded
         )
         items = [
             {
@@ -306,8 +342,18 @@ def build_mcp_server(components: Components) -> FastMCP:
         limit: int = 50,
         since: int | None = None,
         prefilter_strategy: PrefilterStrategy = "none",
+        exclude_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        return list_pending_articles_impl(components, limit, since, prefilter_strategy)
+        """List pending articles for recommender triage.
+
+        `exclude_ids` lets the recommender carry "ids already seen this pass"
+        across calls so the pool can be iterated without duplicates. Cap is
+        `MAX_EXCLUDE_IDS = 1000` (raw length); per-element ids must be
+        valid 32-char hex (PAT-004). Termination convention: an item count
+        strictly less than `limit` means the pool for this exclusion set is
+        drained — there is no `has_more` / `next_cursor` key.
+        """
+        return list_pending_articles_impl(components, limit, since, prefilter_strategy, exclude_ids)
 
     @mcp.tool
     def get_article_content(id: str) -> dict[str, Any]:

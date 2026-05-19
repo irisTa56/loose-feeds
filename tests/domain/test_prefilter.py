@@ -14,6 +14,7 @@ from loose_feeds.domain.components import Components
 from loose_feeds.domain.prefilter import (
     EXPLORATION_RATIO,
     HISTORY_THRESHOLD,
+    MULTIMODAL_HISTORY_THRESHOLD,
     _allocate_per_cluster,
     _collect_anchor_floor,
     _compute_centroid_payload,
@@ -994,7 +995,239 @@ def test_collect_anchor_floor_returns_map_for_all_matches(components: Components
         embedding_dim=DIM,
         created_at=1,
     )
-    _forced, matched_map = _collect_anchor_floor(components, limit=10, since=None)
+    _forced, matched_map = _collect_anchor_floor(
+        components, limit=10, since=None, exclude_ids=set()
+    )
     assert set(matched_map.keys()) >= {a1, a2}
     assert "t" in matched_map[a1]
     assert "t" in matched_map[a2]
+
+
+# ---------------------------------------------------------------------------
+# exclude_ids — REQ-1200 / REQ-1202 / REQ-1206
+# ---------------------------------------------------------------------------
+
+
+def test_prefilter_vector_topk_excludes_ids_in_clusters_mode(components: Components) -> None:
+    """Clusters mode: ids returned on call 1 must not re-appear on call 2."""
+    half = MULTIMODAL_HISTORY_THRESHOLD // 2
+    for i in range(half):
+        _seed_article(
+            components,
+            aid=_aid(i),
+            status="interested",
+            vector=_unit(i, axis=0, perturb=0.02),
+        )
+    for i in range(MULTIMODAL_HISTORY_THRESHOLD - half):
+        _seed_article(
+            components,
+            aid=_aid(1000 + i),
+            status="interested",
+            vector=_unit(1000 + i, axis=7, perturb=0.02),
+        )
+    for i in range(30):
+        _seed_article(
+            components,
+            aid=_aid(5000 + i),
+            status="pending",
+            vector=_unit(i, axis=(0 if i % 2 == 0 else 7), perturb=0.05),
+        )
+
+    items1, applied1 = prefilter_vector_topk(components, limit=10, since=None)
+    assert applied1 == "vector_topk_clusters"
+    seen = {it.article.id for it in items1}
+    items2, _ = prefilter_vector_topk(components, limit=10, since=None, exclude_ids=seen)
+    returned2 = {it.article.id for it in items2}
+    assert returned2 & seen == set()
+
+
+def test_prefilter_vector_topk_excludes_ids_in_single_centroid_mode(
+    components: Components,
+) -> None:
+    """Single-centroid mode: same two-call exclusion roundtrip."""
+    for i in range(HISTORY_THRESHOLD):
+        _seed_article(
+            components,
+            aid=_aid(i),
+            status="interested",
+            vector=_unit(i, axis=0, perturb=0.01),
+        )
+    for i in range(20):
+        _seed_article(
+            components,
+            aid=_aid(500 + i),
+            status="pending",
+            vector=_unit(i, axis=0, perturb=0.05),
+        )
+    items1, applied1 = prefilter_vector_topk(components, limit=5, since=None)
+    assert applied1 == "vector_topk_single_centroid"
+    seen = {it.article.id for it in items1}
+    items2, _ = prefilter_vector_topk(components, limit=5, since=None, exclude_ids=seen)
+    returned2 = {it.article.id for it in items2}
+    assert returned2 & seen == set()
+
+
+def test_prefilter_vector_topk_excludes_ids_in_fallback_history_mode(
+    components: Components,
+) -> None:
+    """Fallback mode: list_by_status overfetch keeps `min(limit, pool_remainder)`."""
+    for i in range(5):
+        _seed_article(components, aid=_aid(i), status="interested", vector=_unit(i, axis=0))
+    for i in range(20):
+        _seed_article(
+            components,
+            aid=_aid(500 + i),
+            status="pending",
+            vector=_unit(i, axis=3),
+            created_at=10 + i,
+        )
+    items1, applied1 = prefilter_vector_topk(components, limit=5, since=None)
+    assert applied1 == "vector_topk_fallback_history"
+    seen = {it.article.id for it in items1}
+    assert len(items1) == 5
+    items2, _ = prefilter_vector_topk(components, limit=5, since=None, exclude_ids=seen)
+    returned2 = {it.article.id for it in items2}
+    assert returned2 & seen == set()
+    assert len(items2) == 5
+
+
+def test_prefilter_vector_topk_excludes_anchor_forced_when_in_exclude_ids(
+    components: Components,
+) -> None:
+    """REQ-1202: anchor exemption is from `limit`, not from identity."""
+    for i in range(HISTORY_THRESHOLD):
+        _seed_article(
+            components,
+            aid=_aid(i),
+            status="interested",
+            vector=_unit(i, axis=0, perturb=0.01),
+        )
+    forced = _aid(500)
+    anchor_vec = _unit(7, axis=7)
+    _seed_article(components, aid=forced, status="pending", vector=anchor_vec)
+    components.meta.add_anchor(
+        text="t-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=DIM,
+        created_at=1,
+    )
+    items1, _ = prefilter_vector_topk(components, limit=10, since=None)
+    assert forced in {it.article.id for it in items1}
+    items2, _ = prefilter_vector_topk(components, limit=10, since=None, exclude_ids={forced})
+    assert forced not in {it.article.id for it in items2}
+
+
+def test_prefilter_vector_topk_anchor_surfaces_past_base_overfetch(
+    components: Components,
+) -> None:
+    """Anchor-floor counterpart to the centroid overfetch test.
+
+    `_collect_anchor_floor` issues `vector.search(anchor, k=base_overfetch)`
+    per anchor. The base is `max(limit * 4, 1)`. We seed `base_overfetch + N`
+    pending vectors all matching one anchor; after a first call captures the
+    top `limit` matches, the second call's `exclude_ids` could knock out the
+    top of LanceDB's per-anchor result. Anchor matches past `base_overfetch`
+    survive only if `k` grew with `len(exclude_ids)`.
+    """
+    # Single-centroid path is enough — anchor logic is independent of mode.
+    for i in range(HISTORY_THRESHOLD):
+        _seed_article(
+            components,
+            aid=_aid(i),
+            status="interested",
+            vector=_unit(i, axis=0, perturb=0.01),
+        )
+    anchor_vec = _unit(0, axis=7)
+    # limit=10 → base anchor overfetch = 40. Seed 80 anchor-matching pendings.
+    matching_ids = [_aid(5000 + i) for i in range(80)]
+    for aid in matching_ids:
+        _seed_article(components, aid=aid, status="pending", vector=anchor_vec)
+    components.meta.add_anchor(
+        text="t-7",
+        embedding=np.asarray(anchor_vec, dtype=np.float32).tobytes(),
+        embedding_dim=DIM,
+        created_at=1,
+    )
+
+    # Call 1 captures up to `limit` anchor-forced matches (or more — the
+    # anchor layer is exempt from `limit`, but with one anchor whose matches
+    # are all identical the ordering picks an arbitrary prefix).
+    items1, _ = prefilter_vector_topk(components, limit=10, since=None)
+    seen = {it.article.id for it in items1}
+    assert seen, "first call must return items"
+
+    # Call 2 must surface anchor matches not in `seen`. Without the
+    # `+ len(exclude_ids)` bump on the anchor-side overfetch, LanceDB's per-
+    # anchor top-40 could be entirely in `seen`, and the anchor layer would
+    # silently surface nothing.
+    items2, _ = prefilter_vector_topk(components, limit=10, since=None, exclude_ids=seen)
+    returned2_anchor = {
+        it.article.id for it in items2 if it.matched_anchors and not it.is_exploration
+    }
+    assert returned2_anchor, (
+        "anchor layer collapsed under deep exclude_ids — per-anchor overfetch "
+        "did not compensate for the excluded prefix"
+    )
+    assert returned2_anchor.isdisjoint(seen)
+
+
+def test_prefilter_vector_topk_centroid_surfaces_past_base_overfetch(
+    components: Components,
+) -> None:
+    """RISK-1201 + reviewer C1: across an iteration that accumulates more
+    excluded ids than the base per-cluster overfetch, the centroid layer must
+    keep surfacing fresh candidates.
+
+    `candidate_lists` is built once per call as `vector.search(centroid, k=overfetch)`.
+    The base overfetch is `max(limit, per_cluster_alloc * 4, 1)`. As the
+    recommender iterates, `exclude_ids` grows — eventually past the base
+    overfetch — and the centroid layer collapses unless `k` grows with
+    `len(exclude_ids)`. The reporter's 11-call / 530-item pass that motivated
+    this plan is exactly this regime.
+    """
+    half = MULTIMODAL_HISTORY_THRESHOLD // 2
+    for i in range(half):
+        _seed_article(
+            components,
+            aid=_aid(i),
+            status="interested",
+            vector=_unit(i, axis=0, perturb=0.02),
+        )
+    for i in range(MULTIMODAL_HISTORY_THRESHOLD - half):
+        _seed_article(
+            components,
+            aid=_aid(1000 + i),
+            status="interested",
+            vector=_unit(1000 + i, axis=7, perturb=0.02),
+        )
+    # 100 perfectly axis-aligned pendings per cluster — deep enough that
+    # accumulating exclude_ids past the base overfetch (≤ 20 per cluster at
+    # limit=4) takes ~5 iterations but the true pool is far from drained.
+    for i in range(100):
+        _seed_article(components, aid=_aid(5000 + i), status="pending", vector=_unit(0, axis=0))
+    for i in range(100):
+        _seed_article(components, aid=_aid(6000 + i), status="pending", vector=_unit(0, axis=7))
+
+    limit = 4
+    seen: set[str] = set()
+    centroid_yield_per_call: list[int] = []
+    # 8 iterations × limit 4 = 32 accumulated exclude_ids — well past the
+    # base per-cluster overfetch.
+    for _ in range(8):
+        items, applied = prefilter_vector_topk(
+            components, limit=limit, since=None, exclude_ids=seen
+        )
+        assert applied == "vector_topk_clusters"
+        batch_ids = {it.article.id for it in items}
+        # Each call yields fresh ids only.
+        assert batch_ids.isdisjoint(seen)
+        seen.update(batch_ids)
+        centroid_yield_per_call.append(
+            sum(1 for it in items if it.cluster_id is not None and not it.is_exploration)
+        )
+    # The centroid layer kept contributing in late iterations — if the bug
+    # were present, the final iterations would be exploration-only and the
+    # tail of `centroid_yield_per_call` would be zeros.
+    assert centroid_yield_per_call[-1] > 0, (
+        f"centroid layer collapsed in late iterations: yields={centroid_yield_per_call}"
+    )

@@ -238,6 +238,126 @@ def _apply_v4_sqlite(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE feeds ADD COLUMN {name} {decl}")
 
 
+# --- v5: split `articles.reason` into purpose-named feedback signals ---
+
+
+_V5_NEW_ARTICLE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("recommend_category", "TEXT"),
+    ("reject_note", "TEXT"),
+)
+
+
+def _apply_v5_sqlite(conn: sqlite3.Connection) -> None:
+    """Split the overloaded `articles.reason` column into three feedback signals.
+
+    See `plan/feature-feedback-signal-split-1.md` REQ-1309 for the full
+    contract. DO NOT EDIT after landing.
+
+    Idempotent per the runner contract:
+      - Step 1 ADD COLUMNs are guarded by `PRAGMA table_info`.
+      - Step 2 RENAME is guarded by checking both names against `table_info`.
+      - Step 3 back-fill WHERE clauses include precedence guards so a second
+        apply matches zero rows.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
+    if not cols:
+        # `articles` table absent — only happens in migration tests that seed
+        # a partial schema. Real DBs always have it from v1. No-op so the
+        # other test fixtures keep working.
+        return
+
+    # Step 1: add the two new columns.
+    for name, decl in _V5_NEW_ARTICLE_COLUMNS:
+        if name in cols:
+            continue
+        conn.execute(f"ALTER TABLE articles ADD COLUMN {name} {decl}")
+
+    # Step 2: rename `reason` -> `reject_reason`.
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
+    if "reason" in cols and "reject_reason" not in cols:
+        conn.execute("ALTER TABLE articles RENAME COLUMN reason TO reject_reason")
+
+    # Step 3: back-fill. Rule A — recommend-category prefixes inherited from
+    # the recommender step into `reject_reason`. Move them to
+    # `recommend_category` and NULL out `reject_reason`. Rows that history
+    # marks as user-rejected belong to Rule C (which stamps
+    # `reject_reason='user:not_interested'`); exclude them here so the rule
+    # order is commutative per REQ-1309.
+    #
+    # The Rule A prefix list (`A-urgent:`, `B-high-regular:`, `deep:`) and the
+    # Rule C NOT LIKE list (`learn-triage:`, `anchor-fp:`, `haiku-fp:`) are
+    # disjoint by design: Rule A enumerates the recommend-category prefixes;
+    # Rule C excludes the recommender-reject-reason prefixes (so Rule C
+    # cannot rewrite a row already correctly carrying a recommender-side
+    # reject reason). Disambiguation between "A-urgent row that the user
+    # later rejected" and "A-urgent row still in the recommender pipeline"
+    # is done by the `NOT EXISTS` history subquery on Rule A — without it,
+    # Rule A would steal Rule C's input and the user-reject signal would
+    # be lost.
+    conn.execute(
+        """
+        UPDATE articles
+        SET recommend_category = reject_reason,
+            reject_reason = NULL
+        WHERE recommend_category IS NULL
+          AND reject_reason IS NOT NULL
+          AND (
+            reject_reason LIKE 'A-urgent:%'
+            OR reject_reason LIKE 'B-high-regular:%'
+            OR reject_reason LIKE 'deep:%'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM history h
+            WHERE h.article_id = articles.id
+              AND h.actor = 'user'
+              AND h.to_status = 'rejected'
+          )
+        """
+    )
+
+    # Rule C — rows where a user-reject preserved an inherited recommend
+    # category. Detect via `history` (actor='user', to_status='rejected'), move
+    # the category and stamp `reject_reason='user:not_interested'`.
+    conn.execute(
+        """
+        UPDATE articles
+        SET recommend_category = reject_reason,
+            reject_reason = 'user:not_interested'
+        WHERE recommend_category IS NULL
+          AND reject_reason IS NOT NULL
+          AND reject_reason != 'user:not_interested'
+          AND reject_reason NOT LIKE 'learn-triage:%'
+          AND reject_reason NOT LIKE 'anchor-fp:%'
+          AND reject_reason NOT LIKE 'haiku-fp:%'
+          AND EXISTS (
+            SELECT 1 FROM history h
+            WHERE h.article_id = articles.id
+              AND h.actor = 'user'
+              AND h.to_status = 'rejected'
+          )
+        """
+    )
+
+    # Rule D — anything not matched by A, B, or C: leave the value in place
+    # but log a WARNING per row so the operator can investigate post-hoc.
+    unmatched = conn.execute(
+        """
+        SELECT id, reject_reason FROM articles
+        WHERE reject_reason IS NOT NULL
+          AND reject_reason != 'user:not_interested'
+          AND reject_reason NOT LIKE 'learn-triage:%'
+          AND reject_reason NOT LIKE 'anchor-fp:%'
+          AND reject_reason NOT LIKE 'haiku-fp:%'
+        """
+    ).fetchall()
+    for row in unmatched:
+        logger.warning(
+            "v5 migration: unmatched reject_reason value on article %s: %r",
+            row[0],
+            row[1],
+        )
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -273,6 +393,12 @@ MIGRATIONS: list[Migration] = [
         version=4,
         description="extend feeds with consecutive_empty_passes",
         apply_sqlite=_apply_v4_sqlite,
+        apply_lance=None,
+    ),
+    Migration(
+        version=5,
+        description="split articles.reason into recommend_category / reject_reason / reject_note",
+        apply_sqlite=_apply_v5_sqlite,
         apply_lance=None,
     ),
 ]

@@ -33,7 +33,9 @@ def transition(
     actor: Actor,
     *,
     summary: str | None = None,
-    reason: str | None = None,
+    recommend_category: str | None = None,
+    reject_reason: str | None = None,
+    reject_note: str | None = None,
 ) -> None:
     """Single state-machine entry point (PAT-001).
 
@@ -58,7 +60,9 @@ def transition(
         to_state,
         actor,
         summary=summary,
-        reason=reason,
+        recommend_category=recommend_category,
+        reject_reason=reject_reason,
+        reject_note=reject_note,
     )
     # PAT-702: any transition that adds to or removes from the `interested`
     # cohort must invalidate the cached centroid. The "remove" arm has no

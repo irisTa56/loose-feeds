@@ -51,7 +51,14 @@ def _seed(store: MetadataStore, status: str, aid: str = "a" * 32) -> str:
 
 def test_pending_to_recommended(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "pending")
-    transition(components, aid, "recommended", "recommender", summary="s", reason="r")
+    transition(
+        components,
+        aid,
+        "recommended",
+        "recommender",
+        summary="s",
+        recommend_category="A-urgent:safety",
+    )
     assert store.get_article(aid).status == "recommended"  # type: ignore[union-attr]
     history = store.get_history(aid)
     assert len(history) == 1
@@ -62,7 +69,13 @@ def test_pending_to_recommended(components: Components, store: MetadataStore) ->
 
 def test_pending_to_rejected(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "pending")
-    transition(components, aid, "rejected", "recommender", reason="nope")
+    transition(
+        components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
     assert store.get_article(aid).status == "rejected"  # type: ignore[union-attr]
 
 

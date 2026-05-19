@@ -3,13 +3,13 @@ goal: Split the overloaded `articles.reason` column into two purpose-named colum
 version: 1.0
 date_created: 2026-05-19
 owner: irisTa56
-status: 'Planned'
+status: 'Completed'
 tags: ['feature', 'mcp', 'schema', 'feedback', 'recommender']
 ---
 
 # Introduction
 
-![Status: Planned](https://img.shields.io/badge/status-Planned-blue)
+![Status: Completed](https://img.shields.io/badge/status-Completed-brightgreen)
 
 Today the `articles.reason` column carries three semantically distinct signals in one TEXT field:
 

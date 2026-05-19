@@ -50,6 +50,7 @@ from loose_feeds.domain.re_extract import (
     ReExtractEmptyError,
     re_extract,
 )
+from loose_feeds.domain.reject_reason import USER_NOT_INTERESTED
 from loose_feeds.domain.sites import (
     SiteAlreadyExistsError,
     SiteEntryInput,
@@ -114,7 +115,13 @@ def ui_action(
     target = ACTIONS.get(action)
     if target is None:
         raise HTTPException(status_code=404, detail=f"unknown action {action!r}")
-    apply_transition(state.components, article_id, target, "user")
+    apply_transition(
+        state.components,
+        article_id,
+        target,
+        "user",
+        reject_reason=USER_NOT_INTERESTED if target == "rejected" else None,
+    )
     # HTMX hx-swap="outerHTML" replaces the card with this empty body.
     return Response(status_code=200, content="")
 

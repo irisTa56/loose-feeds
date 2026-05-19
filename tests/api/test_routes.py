@@ -130,6 +130,38 @@ async def test_rejected_transitions_recommended_to_rejected(
     assert resp.json() == {"id": aid, "to": "rejected"}
     art = app_state.components.meta.get_article(aid)
     assert art is not None and art.status == "rejected"
+    # REQ-1307 / TASK-1343: the JSON endpoint writes the server-side
+    # `USER_NOT_INTERESTED` constant — without it the endpoint would silently
+    # leave `reject_reason=NULL`, masking the user-reject signal.
+    assert art.reject_reason == "user:not_interested"
+    assert art.reject_note is None
+
+
+async def test_rejected_preserves_recommend_category(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """TASK-1343: a user-reject must not clobber the recommender's pre-set
+    `recommend_category` — the disagreement signal ("recommender said urgent,
+    user said no") is exactly the GUD-1300 row shape we want first-class."""
+    aid = "2" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/c3", status="pending"
+    )
+    # Set the recommend category via the recommender edge first.
+    app_state.components.meta.transition_status(
+        aid,
+        "pending",
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    resp = await client.post(f"/api/articles/{aid}/rejected")
+    assert resp.status_code == 200
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None
+    assert art.status == "rejected"
+    assert art.reject_reason == "user:not_interested"
+    assert art.recommend_category == "A-urgent:safety"
 
 
 async def test_interested_from_pending_returns_409(

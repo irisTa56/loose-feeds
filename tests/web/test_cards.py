@@ -114,6 +114,32 @@ async def test_unknown_action_404(client: httpx.AsyncClient, app_state: AppState
     assert resp.status_code == 404
 
 
+async def test_ui_reject_writes_user_not_interested(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """REQ-1307 / TASK-1343 (UI mirror): the HTMX reject button writes the
+    server-side `USER_NOT_INTERESTED` constant and preserves any pre-set
+    `recommend_category`."""
+    aid = "f" * 32
+    app_state.components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/f", status="pending"
+    )
+    app_state.components.meta.transition_status(
+        aid,
+        "pending",
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    resp = await client.post(f"/ui/articles/{aid}/rejected")
+    assert resp.status_code == 200
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None
+    assert art.status == "rejected"
+    assert art.reject_reason == "user:not_interested"
+    assert art.recommend_category == "A-urgent:safety"
+
+
 async def test_action_illegal_returns_409(client: httpx.AsyncClient, app_state: AppState) -> None:
     aid = "e" * 32
     app_state.components.meta.insert_article(

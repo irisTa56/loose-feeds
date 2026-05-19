@@ -61,7 +61,14 @@ def test_insert_does_not_append_history(store: MetadataStore) -> None:
 def test_transition_appends_history(store: MetadataStore) -> None:
     aid = "e" * 32
     store.insert_article(id=aid, canonical_url="https://h.test/", status="pending")
-    store.transition_status(aid, "pending", "recommended", "recommender", summary="s", reason="r")
+    store.transition_status(
+        aid,
+        "pending",
+        "recommended",
+        "recommender",
+        summary="s",
+        recommend_category="A-urgent:safety",
+    )
     got = store.get_article(aid)
     assert got is not None and got.status == "recommended"
     assert got.summary == "s"

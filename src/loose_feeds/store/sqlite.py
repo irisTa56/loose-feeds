@@ -19,7 +19,9 @@ class Article:
     fetched_at: int | None
     status: str
     summary: str | None
-    reason: str | None
+    recommend_category: str | None
+    reject_reason: str | None
+    reject_note: str | None
     published_at: int | None
     created_at: int
     updated_at: int
@@ -159,7 +161,9 @@ def _row_to_article(row: sqlite3.Row) -> Article:
         fetched_at=row["fetched_at"],
         status=row["status"],
         summary=row["summary"],
-        reason=row["reason"],
+        recommend_category=row["recommend_category"],
+        reject_reason=row["reject_reason"],
+        reject_note=row["reject_note"],
         published_at=row["published_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -213,18 +217,21 @@ class MetadataStore:
         title: str | None = None,
         fetched_at: int | None = None,
         summary: str | None = None,
-        reason: str | None = None,
         published_at: int | None = None,
     ) -> None:
         now = int(time.time())
+        # `recommend_category` / `reject_reason` / `reject_note` are never set
+        # at article-creation time — they are written by the state-machine
+        # transitions (`recommender` / `user` actor) — so we omit them from
+        # the INSERT and let SQLite default them to NULL.
         with self._conn:
             self._conn.execute(
                 """
                 INSERT INTO articles
                     (id, canonical_url, source_id, title, fetched_at,
-                     status, summary, reason, published_at,
+                     status, summary, published_at,
                      created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     id,
@@ -234,7 +241,6 @@ class MetadataStore:
                     fetched_at,
                     status,
                     summary,
-                    reason,
                     published_at,
                     now,
                     now,
@@ -305,13 +311,20 @@ class MetadataStore:
         actor: str,
         *,
         summary: str | None = None,
-        reason: str | None = None,
+        recommend_category: str | None = None,
+        reject_reason: str | None = None,
+        reject_note: str | None = None,
     ) -> None:
         """Atomically update status and append history.
 
         Raises StaleStateError if the row's current status no longer matches
         from_status (concurrent transition). History is only appended when the
         UPDATE matched a row.
+
+        `summary`, `recommend_category`, `reject_reason`, and `reject_note`
+        each follow the "set when provided, leave alone when None" idiom — a
+        caller that wants to clear a previously-set value cannot do so through
+        this writer (no caller needs to today).
         """
         now = int(time.time())
         sets = ["status = ?", "updated_at = ?"]
@@ -319,9 +332,15 @@ class MetadataStore:
         if summary is not None:
             sets.append("summary = ?")
             params.append(summary)
-        if reason is not None:
-            sets.append("reason = ?")
-            params.append(reason)
+        if recommend_category is not None:
+            sets.append("recommend_category = ?")
+            params.append(recommend_category)
+        if reject_reason is not None:
+            sets.append("reject_reason = ?")
+            params.append(reject_reason)
+        if reject_note is not None:
+            sets.append("reject_note = ?")
+            params.append(reject_note)
         params.extend([article_id, from_status])
         with self._conn:
             cur = self._conn.execute(

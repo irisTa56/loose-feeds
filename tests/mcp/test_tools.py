@@ -244,7 +244,9 @@ async def test_mark_recommended_transitions_state(
 ) -> None:
     mcp, components = server_and_components
     aid = _seed_pending(components, "https://example.com/m")
-    await mcp.call_tool("mark_recommended", {"id": aid, "summary": "s", "reason": "r"})
+    await mcp.call_tool(
+        "mark_recommended", {"id": aid, "summary": "s", "category": "A-urgent:safety"}
+    )
     art = components.meta.get_article(aid)
     assert art is not None
     assert art.status == "recommended"
@@ -255,7 +257,9 @@ async def test_mark_recommended_rejects_invalid_id(
 ) -> None:
     mcp, _ = server_and_components
     with pytest.raises(ToolError, match="invalid article id"):
-        await mcp.call_tool("mark_recommended", {"id": "not-hex", "summary": "s", "reason": "r"})
+        await mcp.call_tool(
+            "mark_recommended", {"id": "not-hex", "summary": "s", "category": "A-urgent:safety"}
+        )
 
 
 async def test_mark_rejected_transitions_state(
@@ -263,7 +267,7 @@ async def test_mark_rejected_transitions_state(
 ) -> None:
     mcp, components = server_and_components
     aid = _seed_pending(components, "https://example.com/r")
-    await mcp.call_tool("mark_rejected", {"id": aid, "reason": "noise"})
+    await mcp.call_tool("mark_rejected", {"id": aid, "reason": "learn-triage:off-domain"})
     art = components.meta.get_article(aid)
     assert art is not None
     assert art.status == "rejected"
@@ -368,7 +372,7 @@ async def test_mark_recommended_unknown_id_raises(
     with pytest.raises(ToolError, match="not found"):
         await mcp.call_tool(
             "mark_recommended",
-            {"id": "a" * 32, "summary": "s", "reason": "r"},
+            {"id": "a" * 32, "summary": "s", "category": "A-urgent:safety"},
         )
 
 
@@ -382,7 +386,7 @@ async def test_mark_recommended_illegal_transition_raises(
     with pytest.raises(ToolError, match="illegal transition"):
         await mcp.call_tool(
             "mark_recommended",
-            {"id": aid, "summary": "s", "reason": "r"},
+            {"id": aid, "summary": "s", "category": "A-urgent:safety"},
         )
 
 
@@ -391,7 +395,7 @@ async def test_mark_rejected_unknown_id_raises(
 ) -> None:
     mcp, _ = server_and_components
     with pytest.raises(ToolError, match="not found"):
-        await mcp.call_tool("mark_rejected", {"id": "a" * 32, "reason": "r"})
+        await mcp.call_tool("mark_rejected", {"id": "a" * 32, "reason": "learn-triage:off-domain"})
 
 
 async def test_mark_rejected_invalid_id_raises(
@@ -399,7 +403,7 @@ async def test_mark_rejected_invalid_id_raises(
 ) -> None:
     mcp, _ = server_and_components
     with pytest.raises(ToolError, match="invalid article id"):
-        await mcp.call_tool("mark_rejected", {"id": "not-hex", "reason": "r"})
+        await mcp.call_tool("mark_rejected", {"id": "not-hex", "reason": "learn-triage:off-domain"})
 
 
 async def test_mark_rejected_illegal_transition_raises(
@@ -417,7 +421,110 @@ async def test_mark_rejected_illegal_transition_raises(
         id=aid, canonical_url="https://example.com/e", status="recommended"
     )
     with pytest.raises(ToolError, match="illegal transition"):
+        await mcp.call_tool("mark_rejected", {"id": aid, "reason": "learn-triage:off-domain"})
+
+
+async def test_mark_recommended_persists_category(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """TEST-1304: the renamed `category` parameter persists to
+    `articles.recommend_category` (not to `reject_reason`)."""
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/cat")
+    await mcp.call_tool(
+        "mark_recommended",
+        {"id": aid, "summary": "s", "category": "A-urgent:safety"},
+    )
+    art = components.meta.get_article(aid)
+    assert art is not None
+    assert art.recommend_category == "A-urgent:safety"
+    assert art.reject_reason is None
+
+
+async def test_mark_rejected_other_requires_note(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """TASK-1342 / REQ-1305: `reason='other'` without a note (or with a
+    whitespace-only note) surfaces as a tool error from the domain validator.
+    A non-empty note succeeds."""
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/other-1")
+    with pytest.raises(ToolError, match="reject_note"):
+        await mcp.call_tool("mark_rejected", {"id": aid, "reason": "other"})
+
+    aid2 = _seed_pending(components, "https://example.com/other-2")
+    with pytest.raises(ToolError, match="reject_note"):
+        await mcp.call_tool(
+            "mark_rejected",
+            {"id": aid2, "reason": "other", "reason_note": "   "},
+        )
+
+    aid3 = _seed_pending(components, "https://example.com/other-3")
+    await mcp.call_tool(
+        "mark_rejected",
+        {"id": aid3, "reason": "other", "reason_note": "saw a novel failure"},
+    )
+    art = components.meta.get_article(aid3)
+    assert art is not None
+    assert art.status == "rejected"
+    assert art.reject_reason == "other"
+    assert art.reject_note == "saw a novel failure"
+
+
+async def test_mark_rejected_rejects_unknown_reason(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """TASK-1342: an unknown string value is rejected at the FastMCP schema
+    layer (pydantic Literal validation), not inside the tool body."""
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/unk")
+    # Match the `(ValidationError, ToolError)` convention already established
+    # by `test_delete_anchor_tool_schema_rejects_non_int` — FastMCP versions
+    # differ on whether schema errors surface raw or wrapped.
+    with pytest.raises((ValidationError, ToolError)):
         await mcp.call_tool("mark_rejected", {"id": aid, "reason": "noise"})
+
+
+async def test_mark_rejected_rejects_user_value(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1303: `user:not_interested` is a `UserRejectReason`, not a
+    `RecommenderRejectReason` — accepting it over MCP would be actor
+    misattribution at the type level. The disjoint-Literal split MUST cause
+    the schema layer to reject it."""
+    mcp, components = server_and_components
+    aid = _seed_pending(components, "https://example.com/u")
+    with pytest.raises((ValidationError, ToolError)):
+        await mcp.call_tool("mark_rejected", {"id": aid, "reason": "user:not_interested"})
+
+
+async def test_get_user_history_emits_feedback_signals(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """TEST-1306 / REQ-1311: `_history_item` emits the three feedback-signal
+    keys. Per REQ-1311 the other tool projections (`search_articles`,
+    `get_article_content`, `_pending_listing_item`) are NOT widened — those
+    are explicitly out of scope here."""
+    mcp, components = server_and_components
+    aid = "9" * 32
+    components.meta.insert_article(
+        id=aid, canonical_url="https://example.com/feedback", status="pending"
+    )
+    components.meta.transition_status(
+        aid,
+        "pending",
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    result = await mcp.call_tool("get_user_history", {"status": "recommended"})
+    assert result.structured_content is not None
+    items = result.structured_content["result"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["recommend_category"] == "A-urgent:safety"
+    assert item["reject_reason"] is None
+    assert item["reject_note"] is None
 
 
 async def test_get_user_history_returns_only_matching_status(

@@ -12,6 +12,7 @@ from loose_feeds.domain.re_extract import (
     ReExtractEmptyError,
     re_extract,
 )
+from loose_feeds.domain.reject_reason import USER_NOT_INTERESTED
 from loose_feeds.domain.state_machine import Status
 
 router = APIRouter(prefix="/api")
@@ -65,7 +66,13 @@ def record_rejection(
     article_id: str,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict[str, str]:
-    apply_transition(state.components, article_id, "rejected", "user")
+    apply_transition(
+        state.components,
+        article_id,
+        "rejected",
+        "user",
+        reject_reason=USER_NOT_INTERESTED,
+    )
     return {"id": article_id, "to": "rejected"}
 
 

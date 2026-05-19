@@ -13,6 +13,10 @@ from loose_feeds.domain.anchors import delete_anchor as delete_anchor_domain
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
 from loose_feeds.domain.prefilter import prefilter_vector_topk
+from loose_feeds.domain.reject_reason import (
+    RecommenderRejectReason,
+    validate_recommender_reject_reason,
+)
 from loose_feeds.domain.search import search_articles
 from loose_feeds.domain.state_machine import (
     ArticleNotFoundError,
@@ -47,6 +51,9 @@ def _history_item(article: Article) -> dict[str, Any]:
         "title": article.title,
         "status": article.status,
         "summary": article.summary,
+        "recommend_category": article.recommend_category,
+        "reject_reason": article.reject_reason,
+        "reject_note": article.reject_note,
         "fetched_at": article.fetched_at,
         "created_at": article.created_at,
     }
@@ -221,7 +228,9 @@ def _apply_recommender_transition(
     to_state: Status,
     *,
     summary: str | None = None,
-    reason: str | None = None,
+    recommend_category: str | None = None,
+    reject_reason: str | None = None,
+    reject_note: str | None = None,
 ) -> dict[str, str]:
     """MCP analog of `api/transitions.py::apply_transition`.
 
@@ -229,10 +238,25 @@ def _apply_recommender_transition(
     three domain exceptions into `ValueError` so the FastMCP layer surfaces them
     as tool errors. Both `recommender` edges (`pending → recommended | rejected`)
     flow through here, keeping the error-mapping in one place.
+
+    This is the boundary at which the public MCP parameter name `reason`
+    translates to the internal / column name `reject_reason` (REQ-1303): the
+    MCP tool exposes `reason` for natural reading at the call site
+    (`mark_rejected(reason=...)`) while the store / state-machine layer uses
+    `reject_reason` so the column-narrowed semantic is visible internally.
     """
     validate_article_id(id)
     try:
-        transition(components, id, to_state, "recommender", summary=summary, reason=reason)
+        transition(
+            components,
+            id,
+            to_state,
+            "recommender",
+            summary=summary,
+            recommend_category=recommend_category,
+            reject_reason=reject_reason,
+            reject_note=reject_note,
+        )
     except ArticleNotFoundError as exc:
         raise ValueError(f"article {id!r} not found") from exc
     except (IllegalTransitionError, StaleStateError) as exc:
@@ -241,15 +265,28 @@ def _apply_recommender_transition(
 
 
 def mark_recommended_impl(
-    components: Components, id: str, summary: str, reason: str
+    components: Components, id: str, summary: str, category: str
 ) -> dict[str, str]:
     return _apply_recommender_transition(
-        components, id, "recommended", summary=summary, reason=reason
+        components, id, "recommended", summary=summary, recommend_category=category
     )
 
 
-def mark_rejected_impl(components: Components, id: str, reason: str) -> dict[str, str]:
-    return _apply_recommender_transition(components, id, "rejected", reason=reason)
+def mark_rejected_impl(
+    components: Components,
+    id: str,
+    reason: RecommenderRejectReason,
+    reason_note: str | None = None,
+) -> dict[str, str]:
+    # Validate the id first — a bad id is a more fundamental error than a
+    # missing reject_note, so it should surface in that order. Mirrors
+    # `mark_recommended_impl` (id validation happens inside
+    # `_apply_recommender_transition`'s first line).
+    validate_article_id(id)
+    validate_recommender_reject_reason(reason, reason_note)
+    return _apply_recommender_transition(
+        components, id, "rejected", reject_reason=reason, reject_note=reason_note
+    )
 
 
 def search_articles_impl(
@@ -364,12 +401,42 @@ def build_mcp_server(components: Components) -> FastMCP:
         return get_user_history_impl(components, status, limit)
 
     @mcp.tool
-    def mark_recommended(id: str, summary: str, reason: str) -> dict[str, str]:
-        return mark_recommended_impl(components, id, summary, reason)
+    def mark_recommended(id: str, summary: str, category: str) -> dict[str, str]:
+        """Mark an article as recommended.
+
+        `category` is a recommender-prompt-driven free-text tag (e.g.
+        `A-urgent:safety`, `B-high-regular:tooling`, `deep:research`). It is
+        intentionally open — the recommender chooses the vocabulary — and is
+        persisted to `articles.recommend_category`. It is NOT the reject-reason
+        vocabulary; see `mark_rejected` for that.
+        """
+        return mark_recommended_impl(components, id, summary, category)
 
     @mcp.tool
-    def mark_rejected(id: str, reason: str) -> dict[str, str]:
-        return mark_rejected_impl(components, id, reason)
+    def mark_rejected(
+        id: str,
+        reason: RecommenderRejectReason,
+        reason_note: str | None = None,
+    ) -> dict[str, str]:
+        """Mark an article as rejected by the recommender.
+
+        `reason` is a closed vocabulary covering the empirically-observed
+        recommender failure modes:
+
+          - `learn-triage:{off-domain,off-shape,shallow,deep}`
+          - `anchor-fp:{marketing,topical-drift,incidental-match}`
+          - `haiku-fp:overconfident-deep`
+          - `other` — escape hatch for novel failure modes; REQUIRES a
+            non-blank `reason_note` describing what does not fit.
+
+        `reason_note` is optional for the closed values and mandatory when
+        `reason == "other"`. Persisted to `articles.reject_note`.
+
+        This tool is recommender-only — `user:*` reject reasons are written
+        server-side by the HTTP / UI reject path and are rejected here by
+        the FastMCP schema layer.
+        """
+        return mark_rejected_impl(components, id, reason, reason_note)
 
     @mcp.tool(name="search_articles")
     def search_articles_tool(

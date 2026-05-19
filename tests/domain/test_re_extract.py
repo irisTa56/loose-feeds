@@ -141,7 +141,9 @@ async def test_re_extract_replaces_body_and_advances_clock(
     assert row is not None
     assert row.status == "pending"
     assert row.summary is None
-    assert row.reason is None
+    assert row.recommend_category is None
+    assert row.reject_reason is None
+    assert row.reject_note is None
     assert row.fetched_at == result.fetched_at
 
     # LanceDB side: new content present, NOT the placeholder.

@@ -143,7 +143,7 @@ async def submit_url(
     use_browser = _matched_site_requires_browser(url, components)
     if use_browser:
         try:
-            text = await fetch_and_extract_via_browser(
+            extracted = await fetch_and_extract_via_browser(
                 url,
                 components=components,
                 http_timeout_sec=http_timeout_sec,
@@ -152,14 +152,18 @@ async def submit_url(
             raise SubmitError(f"browser fetch failed for {url}") from exc
     else:
         try:
-            text = await fetch_and_extract(url, client=components.http_client)
+            extracted = await fetch_and_extract(url, client=components.http_client)
         except httpx.HTTPError as exc:
             raise SubmitError(f"fetch failed for {url}") from exc
-    if not text.strip():
+    # REQ-1404: emptiness check runs on the body, not the title — a row
+    # with a usable body but no extractable title still inserts (with
+    # `title=None`); an empty body always rejects, even when a title was
+    # available.
+    if not extracted.text.strip():
         raise SubmitError(f"no extractable content at {url}")
 
     try:
-        [vec] = components.embedder.embed([text])
+        [vec] = components.embedder.embed([extracted.text])
     except Exception as exc:  # noqa: BLE001
         raise SubmitError(f"embed failed for {url}") from exc
 
@@ -177,6 +181,7 @@ async def submit_url(
             canonical_url=canon,
             status="pending",
             source_id=source_hint,
+            title=extracted.title,
             fetched_at=fetched_at,
         )
     except sqlite3.IntegrityError:
@@ -194,7 +199,7 @@ async def submit_url(
             return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
         raise
 
-    components.vector.upsert(aid, vec, fetched_at, content=text)
+    components.vector.upsert(aid, vec, fetched_at, content=extracted.text)
     # REQ-403: a user-submitted URL that previously failed during scheduled
     # ingest must escape its prior failure record. Caller-side clear; do not
     # encapsulate inside `insert_article` (the IntegrityError race path would

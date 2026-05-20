@@ -49,7 +49,6 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import feedparser
-import trafilatura
 from selectolax.parser import HTMLParser
 
 from loose_feeds.config.sites import SiteConfig, load_sites
@@ -60,6 +59,7 @@ from loose_feeds.domain.feed_entries import (
     prepare_feed_entries,
 )
 from loose_feeds.domain.url import resolve_link
+from loose_feeds.ingest.extract import ExtractedArticle, extract_from_html
 from loose_feeds.store.sqlite import MetadataStore
 
 if TYPE_CHECKING:
@@ -502,25 +502,18 @@ async def fetch_and_extract_via_browser(
     *,
     components: Components,
     http_timeout_sec: float,
-) -> str:
+) -> ExtractedArticle:
     """Browser-side analog of `ingest/extract.py::fetch_and_extract`.
 
-    Same return contract: extracted body text on success, `""` when the
-    rendered HTML carries no extractable body. `BrowserFetchError` and
-    `UnsafeURLError` propagate to the caller; `trafilatura.extract`
-    raising is treated as "no body extracted" (matches httpx-path
-    REQ-412 semantics so the failure-policy mapping at `_safe_extract`
-    does not have to branch on transport)."""
+    Owns the transport (Playwright `page.goto` → rendered HTML) and
+    delegates the parse to `extract_from_html`, so single-pass /
+    title-reconciliation / empty-body semantics are guaranteed
+    identical to the httpx path. `BrowserFetchError` and
+    `UnsafeURLError` propagate to the caller.
+    """
     bundle = await components.ensure_browser()
     html = await fetch_via_browser(url, bundle=bundle, http_timeout_sec=http_timeout_sec)
-    try:
-        text = trafilatura.extract(html) or ""
-    except Exception as exc:  # noqa: BLE001 — trafilatura raises several subclasses
-        logger.warning("trafilatura extract failed for %s: %s", url, exc)
-        text = ""
-    if not text.strip():
-        return ""
-    return text
+    return extract_from_html(html, url)
 
 
 async def fetch_feed_via_browser(

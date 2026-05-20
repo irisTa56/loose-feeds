@@ -856,3 +856,120 @@ async def test_published_at_uses_utc(
     assert len(pending) == 1
     assert pending[0].published_at == 0
     assert before <= (pending[0].fetched_at or -1) <= after
+
+
+# --- REQ-1403 title precedence + GUD-1401 two-failure-shape distinction ---
+
+
+async def test_pipeline_uses_feed_title_when_present(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-1403: feed-side title wins when non-empty after strip.
+
+    A feed entry that carries `<title>Feed Side Title</title>` MUST
+    persist as `articles.title = "Feed Side Title"` even if the HTML
+    body's `<title>` says something else — feed publishers curate their
+    titles, page-side metadata can be chrome (ALT-1400).
+    """
+    meta, vec = stores
+    feed_xml = _build_rss([("Feed Side Title", "https://example.com/a", "summary")])
+    pages = {
+        "https://example.com/a": HTML_BODY.format(t="Page Side Title", body="body of A"),
+    }
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    [row] = meta.list_by_status("pending")
+    assert row.title == "Feed Side Title"
+
+
+async def test_pipeline_falls_back_to_extracted_title_when_feed_title_none(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-1403: scrape-backed entries have `entry.title=None`, so the
+    extracted title is the only available source — exercise the realistic
+    production driver for the fallback path (TASK-1441).
+    """
+    meta, vec = stores
+    index_html = '<html><body><a href="/blog/alpha">A</a></body></html>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://blog.test/index":
+            return httpx.Response(200, text=index_html, headers={"Content-Type": "text/html"})
+        if url == "https://blog.test/blog/alpha":
+            return httpx.Response(
+                200,
+                text=HTML_BODY.format(t="Extracted Title", body="body of alpha post"),
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    site = SiteConfig(
+        id="blog",
+        name="Blog",
+        index_url="https://blog.test/index",
+        article_url_pattern="^/blog/[^/]+/?$",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    [row] = meta.list_by_status("pending")
+    assert row.title == "Extracted Title"
+
+
+async def test_pipeline_falls_back_to_extracted_title_when_feed_title_blank(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """REQ-1403 defensive: a feed that publishes `<title>   </title>` is
+    atypical but possible; the blank string MUST be treated as None and
+    the extracted title MUST win (TASK-1442).
+    """
+    meta, vec = stores
+    feed_xml = _build_rss([("   ", "https://example.com/a", "summary")])
+    pages = {
+        "https://example.com/a": HTML_BODY.format(t="Extracted Title", body="body of A"),
+    }
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+    async with httpx.AsyncClient(transport=_make_transport(feed_xml, pages)) as client:
+        await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+    [row] = meta.list_by_status("pending")
+    assert row.title == "Extracted Title"
+
+
+async def test_pipeline_distinguishes_extract_failure_from_empty_body(
+    stores: tuple[MetadataStore, LanceVectorStore],
+) -> None:
+    """GUD-1401: `_safe_extract` returns `None` for transport errors
+    (mapped to `"extract"`) and `ExtractedArticle("", None)` for empty
+    body (mapped to `"empty"`). The two shapes MUST stay distinct so a
+    future refactor cannot collapse them and lose the classification.
+    """
+    meta, vec = stores
+    feed_xml = _build_rss(
+        [
+            ("X", "https://example.com/connect-error", "x"),
+            ("Y", "https://example.com/empty-body", "y"),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/feed.xml"):
+            return httpx.Response(200, content=feed_xml.encode("utf-8"), headers={"ETag": "v"})
+        if url == "https://example.com/connect-error":
+            raise httpx.ConnectError("no route")
+        if url == "https://example.com/empty-body":
+            return httpx.Response(
+                200, text="<html><body></body></html>", headers={"Content-Type": "text/html"}
+            )
+        return httpx.Response(404)
+
+    site = SiteConfig(id="ex", name="Example", feed_url="https://example.com/feed.xml")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await run_ingest(meta, vec, FakeEmbedder(), [site], http_client=client)
+
+    assert report.failed == 2
+    extract_fail = meta.get_failure("https://example.com/connect-error")
+    empty_fail = meta.get_failure("https://example.com/empty-body")
+    assert extract_fail is not None and extract_fail[2] == "extract"
+    assert empty_fail is not None and empty_fail[2] == "empty"

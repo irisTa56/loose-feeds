@@ -94,10 +94,12 @@ async def test_submit_url_dispatches_to_browser_for_matched_flagged_site(
     c.sites_toml_path = sites_toml
     seen: dict[str, object] = {}
 
-    async def fake_browser_fetch(url: str, **kwargs: object) -> str:
+    async def fake_browser_fetch(url: str, **kwargs: object):
         seen["url"] = url
         seen.update(kwargs)
-        return "rendered body text long enough for trafilatura passthrough"
+        from loose_feeds.ingest.extract import ExtractedArticle
+
+        return ExtractedArticle("rendered body text long enough for trafilatura passthrough", None)
 
     monkeypatch.setattr(
         "loose_feeds.domain.submit.fetch_and_extract_via_browser",
@@ -151,6 +153,92 @@ async def test_submit_url_inserts_as_pending(ok_components: Components) -> None:
     article = ok_components.meta.get_article(result.article_id)
     assert article is not None
     assert article.status == "pending"
+
+
+# --- REQ-1404 title-on-submit (TASK-1443) ---
+
+
+async def test_submit_url_persists_extracted_title(tmp_path: Path) -> None:
+    """REQ-1404: submit has no feed-side title source, so the extracted
+    title is the only available value and MUST land on the row."""
+    page = (
+        "<!doctype html><html><head><title>Submitted Title</title></head>"
+        "<body><article><p>real article body for submit test of decent length"
+        " with enough words to satisfy trafilatura's boilerplate filter.</p>"
+        "</article></body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=page, headers={"Content-Type": "text/html"})
+
+    c = _build_components(tmp_path, httpx.MockTransport(handler))
+    try:
+        result = await submit_url("https://example.com/x", c)
+        article = c.meta.get_article(result.article_id)
+        assert article is not None
+        assert article.title == "Submitted Title"
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
+
+
+async def test_submit_url_persists_null_when_no_extracted_title(tmp_path: Path) -> None:
+    """A page whose body extracts but whose `<title>` is absent MUST
+    still insert (with `title=None`) — title absence is independent of
+    body presence (REQ-1400)."""
+    page = (
+        "<!doctype html><html><body><article>"
+        "<p>real article body for submit test of decent length with "
+        "enough words to satisfy trafilatura's boilerplate filter.</p>"
+        "</article></body></html>"
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=page, headers={"Content-Type": "text/html"})
+
+    c = _build_components(tmp_path, httpx.MockTransport(handler))
+    try:
+        result = await submit_url("https://example.com/x", c)
+        article = c.meta.get_article(result.article_id)
+        assert article is not None
+        assert article.title is None
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
+
+
+async def test_submit_url_rejects_empty_body_even_with_title(tmp_path: Path) -> None:
+    """REQ-1404: empty body always rejects, even when a title was
+    available. The emptiness check runs on the body, not the title.
+
+    Mocked at the extract boundary because trafilatura.bare_extraction's
+    couple-body-and-title behavior (REQ-1401) makes "empty body + title"
+    impossible at the HTML layer — this test pins the contract at the
+    call site directly."""
+    from loose_feeds.ingest.extract import ExtractedArticle
+
+    async def fake_extract(url: str, **_: object) -> ExtractedArticle:
+        return ExtractedArticle("", "Some Title")
+
+    c = _build_components(tmp_path, _ok_transport())
+    try:
+        import loose_feeds.domain.submit as submit_mod
+
+        original = submit_mod.fetch_and_extract
+        submit_mod.fetch_and_extract = fake_extract  # type: ignore[assignment]
+        try:
+            with pytest.raises(SubmitError, match="no extractable content"):
+                await submit_url("https://example.com/x", c)
+        finally:
+            submit_mod.fetch_and_extract = original  # type: ignore[assignment]
+        # No row inserted.
+        assert c.meta.get_by_canonical_url("https://example.com/x") is None
+    finally:
+        await c.http_client.aclose()
+        c.meta.close()
+        c.vector.close()
 
 
 async def test_submit_url_duplicate_is_noop(ok_components: Components) -> None:

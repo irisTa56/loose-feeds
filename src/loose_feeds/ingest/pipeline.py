@@ -19,7 +19,7 @@ from loose_feeds.ingest.browser import (
     fetch_feed_via_browser,
     fetch_scrape_via_browser,
 )
-from loose_feeds.ingest.extract import fetch_and_extract
+from loose_feeds.ingest.extract import ExtractedArticle, fetch_and_extract
 from loose_feeds.ingest.rss import FeedEntry, fetch_feed
 from loose_feeds.ingest.scrape import fetch_scrape
 from loose_feeds.store.sqlite import MetadataStore
@@ -284,11 +284,11 @@ async def _process_entry(
         ):
             return _Outcome.SKIPPED
 
-    text = await _safe_extract(entry, ctx, site=site)
-    if text is None:
+    extracted = await _safe_extract(entry, ctx, site=site)
+    if extracted is None:
         ctx.meta.record_failure(canon, "extract")
         return _Outcome.FAILED
-    if not text.strip():
+    if not extracted.text.strip():
         # Both extraction and feed metadata were empty. Embedding the canonical
         # URL alone yields a meaningless vector that would pollute similarity
         # search and history centroids, so drop the entry.
@@ -296,7 +296,7 @@ async def _process_entry(
         ctx.meta.record_failure(canon, "empty")
         return _Outcome.FAILED
 
-    vec = _safe_embed(ctx.embedder, text, entry.url)
+    vec = _safe_embed(ctx.embedder, extracted.text, entry.url)
     if vec is None:
         ctx.meta.record_failure(canon, "embed")
         return _Outcome.FAILED
@@ -311,7 +311,7 @@ async def _process_entry(
     # crash between the two writes leaves a SQLite row with no LanceDB row —
     # the same orphan window as before, with the surface moved from "SQLite
     # row with NULL content" to "SQLite row missing in LanceDB".
-    insert_outcome = _safe_insert(ctx.meta, aid, canon, site, entry, fetched_at)
+    insert_outcome = _safe_insert(ctx.meta, aid, canon, site, entry, extracted, fetched_at)
     if insert_outcome is _Outcome.FAILED:
         ctx.meta.record_failure(canon, "insert")
         return insert_outcome
@@ -321,7 +321,7 @@ async def _process_entry(
         ctx.meta.clear_failure(canon)
         return insert_outcome
 
-    if not _safe_vector_upsert(ctx.vector, aid, vec, fetched_at, entry.url, text):
+    if not _safe_vector_upsert(ctx.vector, aid, vec, fetched_at, entry.url, extracted.text):
         ctx.meta.record_failure(canon, "vector")
         return _Outcome.FAILED
     # REQ-403: success path clears any prior failure record (covers a URL
@@ -340,16 +340,21 @@ async def _safe_extract(
     ctx: _Context,
     *,
     site: SiteConfig,
-) -> str | None:
+) -> ExtractedArticle | None:
     """Per-article body extraction with site-level transport dispatch.
 
-    Both branches share the failure shape (REQ-909): an exception
-    returns `None` → caller records `_Outcome.FAILED` with
-    `last_error="extract"`; an empty string propagates unchanged so the
-    caller's `if not text.strip()` arm classifies it as `"empty"`
-    (REQ-412). The broad `except` is the per-entry loop guard — one bad
-    URL must not kill the loop — retained for both transports so the
-    failure boundary is uniform.
+    Tri-valued return (GUD-1401):
+
+    - `None` — transport / unexpected exception → caller records
+      `_Outcome.FAILED` with `last_error="extract"` (REQ-411).
+    - `ExtractedArticle("", None)` — HTTP succeeded but body
+      unextractable → caller classifies as `"empty"` (REQ-412).
+    - `ExtractedArticle(text, title_or_None)` — success.
+
+    The two failure shapes MUST stay distinguishable; collapsing them
+    would lose the existing classification. The broad `except` is the
+    per-entry loop guard — one bad URL must not kill the loop —
+    retained for both transports so the failure boundary is uniform.
     """
     if site.requires_browser:
         if ctx.components is None:
@@ -391,15 +396,23 @@ def _safe_insert(
     canon: str,
     site: SiteConfig,
     entry: FeedEntry,
+    extracted: ExtractedArticle,
     fetched_at: int,
 ) -> _Outcome:
+    # REQ-1403 precedence: feed-side title wins over extracted when
+    # non-empty after strip. Scrape entries are constructed with
+    # `entry.title=None` (CON-1400), so the fallback path is the realistic
+    # production driver. The blank-string branch is the atypical-feed
+    # defensive case (TASK-1442).
+    feed_title = entry.title.strip() if entry.title else ""
+    title_for_insert = feed_title or extracted.title
     try:
         meta.insert_article(
             id=aid,
             canonical_url=canon,
             status="pending",
             source_id=site.id,
-            title=entry.title,
+            title=title_for_insert,
             fetched_at=fetched_at,
             summary=entry.summary,
             published_at=entry.published_at,

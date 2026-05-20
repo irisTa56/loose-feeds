@@ -295,6 +295,27 @@ def list_sites(components: Components) -> list[SiteConfig]:
     return load_sites(path)
 
 
+def site_for_article(components: Components, source_id: str | None) -> SiteConfig | None:
+    """Return the `SiteConfig` whose id matches *source_id*, or `None`.
+
+    Lives here (rather than inside `re_extract.py`) so the lookup sits
+    next to the rest of the `sites.toml` reading machinery and is
+    available to a future second caller (e.g. a `re_embed` plan)
+    without needing a domain-internal cross-import.
+
+    `source_id` is nullable because `submit_url`-origin articles have no
+    matching site row (`source_hint` is a free-form string, not an id).
+    Callers fall back to the httpx path or accept `force_browser=True`
+    for those rows.
+    """
+    if source_id is None or components.sites_toml_path is None:
+        return None
+    for site in load_sites(components.sites_toml_path):
+        if site.id == source_id:
+            return site
+    return None
+
+
 def add_site(entry: SiteEntryInput, components: Components) -> SiteConfig:
     """Append *entry* to `sites.toml`. Raises `SiteAlreadyExistsError` on dup.
 

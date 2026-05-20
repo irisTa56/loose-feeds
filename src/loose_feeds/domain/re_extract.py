@@ -28,15 +28,15 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from loose_feeds.config.sites import load_sites
 from loose_feeds.domain.components import Components
+from loose_feeds.domain.sites import site_for_article
 from loose_feeds.ingest.browser import (
     AllowlistOverride,
     BrowserFetchError,
     UnsafeURLError,
     fetch_and_extract_via_browser,
 )
-from loose_feeds.ingest.extract import fetch_and_extract
+from loose_feeds.ingest.extract import ExtractedArticle, fetch_and_extract
 from loose_feeds.store.sqlite import ArticleNotFoundError as ArticleNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -70,23 +70,6 @@ class ReExtractEmptyError(Exception):
     different status code for "URL fetched fine but trafilatura found
     no body" vs "transport failed".
     """
-
-
-def _site_for_article(components: Components, source_id: str | None):
-    """Return the `SiteConfig` matching *source_id*, or `None`.
-
-    Args:
-        source_id: nullable because `submit_url`-origin articles have no
-            matching site row (`source_hint` is a free-form string,
-            not an id). Re-extract on those uses the httpx path unless
-            the caller forces browser.
-    """
-    if source_id is None or components.sites_toml_path is None:
-        return None
-    for site in load_sites(components.sites_toml_path):
-        if site.id == source_id:
-            return site
-    return None
 
 
 async def re_extract(
@@ -144,7 +127,7 @@ async def re_extract(
     if article is None:
         raise ArticleNotFoundError(article_id)
 
-    site = _site_for_article(components, article.source_id)
+    site = site_for_article(components, article.source_id)
     use_browser = force_browser or (site is not None and site.requires_browser)
 
     if use_browser:
@@ -154,14 +137,20 @@ async def re_extract(
         # transiently via the `AllowlistOverride` machinery — same
         # mechanism `add_site` probe uses, but applied to the article's
         # canonical URL host.
-        text = await _browser_extract_with_allowlist(
+        extracted = await _browser_extract_with_allowlist(
             article.canonical_url,
             components=components,
             site_registered=site is not None,
             http_timeout_sec=http_timeout_sec,
         )
     else:
-        text = await fetch_and_extract(article.canonical_url, client=components.http_client)
+        extracted = await fetch_and_extract(article.canonical_url, client=components.http_client)
+    # CON-1403: re_extract does not touch title — the extracted title is
+    # deliberately discarded. Title refresh would either change the
+    # operator-facing "refresh body, preserve everything else" contract
+    # of `refresh_article_body` or fork a new writer; both are out of
+    # scope for this primitive.
+    text = extracted.text
     if not text.strip():
         raise ReExtractEmptyError(f"re-extract of {article.canonical_url!r} produced no body")
 
@@ -204,7 +193,7 @@ async def _browser_extract_with_allowlist(
     components: Components,
     site_registered: bool,
     http_timeout_sec: float,
-) -> str:
+) -> ExtractedArticle:
     """Wrapper around `fetch_and_extract_via_browser` that widens the
     SSRF allowlist for the article's host when needed.
 

@@ -432,12 +432,12 @@ async def test_fetch_and_extract_via_browser_returns_extracted_body(
     bundle = await components.ensure_browser()
     bundle.allowed_hosts = frozenset({"example.test"})
 
-    text = await fetch_and_extract_via_browser(
+    extracted = await fetch_and_extract_via_browser(
         "https://example.test/article",
         components=components,
         http_timeout_sec=5.0,
     )
-    assert "actual rendered article body" in text
+    assert "actual rendered article body" in extracted.text
 
 
 async def test_fetch_feed_via_browser_records_success_and_returns_entries(

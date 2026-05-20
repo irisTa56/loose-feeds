@@ -4,7 +4,7 @@ Personal recommendation layer for RSS / scraped articles. Loose Feeds:
 
 - ingests articles from RSS and direct scraping;
 - embeds them locally and persists vectors + metadata for an external recommender agent to score via MCP;
-- shows recommended cards in an HTMX UI with two signal buttons (*興味あり* / *興味なし*) that feed back to the recommender as positive / negative signals;
+- shows recommended cards in an HTMX UI with two signal buttons (*Interested* / *Not interested*) that feed back to the recommender as positive / negative signals;
 - accepts user-submitted URLs (HTTP `POST /api/articles` and the MCP `submit_url` tool), inserting them as `pending` so they flow through the same recommender pass.
 
 Downstream readers and agents subscribe to recommended articles via the HTTP / MCP surfaces and own their own read / saved state — Loose Feeds is not a reading queue.

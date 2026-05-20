@@ -44,7 +44,7 @@ The external recommender is intentionally out-of-process: Loose Feeds owns deter
 
 ### 4.1 In scope
 
-- Recommend-card UI showing only `status=recommended`, with two actions: *興味あり* → `interested`, *興味なし* → `rejected`.
+- Recommend-card UI showing only `status=recommended`, with two actions: *Interested* → `interested`, *Not interested* → `rejected`.
 - Direct submission of arbitrary URLs as `pending` from share sheets or agents (HTTP and MCP), queued for the next recommender pass.
 - Site management surface (`/sites` HTMX page, `POST /api/sites/discover`, `/api/sites` CRUD) for auto-discovering feeds from a site URL and persisting them to `sites.toml` without hand-editing. Phase 2's selector inference will extend the same `/sites` page rather than introduce a new surface.
 - Semantic search across all ingested articles regardless of state.
@@ -161,7 +161,7 @@ The HTTP surface serves the card UI (user) and external URL submitters. The reco
 | `/api/anchors/{id}`                   | DELETE | Remove an anchor.                                              |
 | `/anchors`                            | GET    | HTMX anchor-management page (list + add + delete).             |
 
-Card-UI actions are *興味あり* (`POST /api/articles/<id>/interested`) and *興味なし* (`POST /api/articles/<id>/rejected`); both delegate to the same state-machine entry point as the JSON endpoints.
+Card-UI actions are *Interested* (`POST /api/articles/<id>/interested`) and *Not interested* (`POST /api/articles/<id>/rejected`); both delegate to the same state-machine entry point as the JSON endpoints.
 The same URL submitted twice does not create a duplicate row; deduplication uses the canonical URL produced by the tracking-parameter stripping described in §5.1.
 
 ## 6. Non-Functional Requirements

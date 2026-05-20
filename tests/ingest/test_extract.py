@@ -64,7 +64,7 @@ async def test_fetch_and_extract_normalises_ascii_whitespace() -> None:
 
 def test_normalise_title_preserves_full_width_space() -> None:
     """REQ-1402 unit-level: `_normalise_title` MUST NOT collapse U+3000."""
-    raw = "技術ブログ　最新記事"
+    raw = "foo　bar"
     assert _normalise_title(raw) == raw
 
 
@@ -74,12 +74,12 @@ async def test_fetch_and_extract_preserves_full_width_space_in_title() -> None:
     Trafilatura's own `trim()` collapses U+3000 via `str.split()`. We
     work around that by re-reading the raw `<title>` element with
     selectolax and swapping it in when trafilatura's title differs only
-    in whitespace (`_reconcile_title`). Without that helper, Japanese
-    titles like `"技術ブログ　最新記事"` would silently become
-    `"技術ブログ 最新記事"` in production — the exact failure mode
+    in whitespace (`_reconcile_title`). Without that helper, titles
+    whose authored separator is U+3000 (e.g., `"foo　bar"`) would
+    silently become `"foo bar"` in production — the exact failure mode
     REQ-1402 was added to prevent.
     """
-    raw_title = "技術ブログ　最新記事"
+    raw_title = "foo　bar"
     html = (
         f"<!doctype html><html><head><title>{raw_title}</title></head>"
         f"<body><article>{_BODY_TEXT}</article></body></html>"
@@ -178,8 +178,8 @@ def test_reconcile_title_swaps_when_only_whitespace_differs() -> None:
     modulo Unicode whitespace — the U+3000-preservation use case."""
     from loose_feeds.ingest.extract import _reconcile_title
 
-    raw = "技術ブログ　最新記事"
-    traf = "技術ブログ 最新記事"  # trafilatura collapsed U+3000 to ASCII
+    raw = "foo　bar"
+    traf = "foo bar"  # trafilatura collapsed U+3000 to ASCII
     assert _reconcile_title(raw, traf) == raw
 
 

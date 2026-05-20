@@ -14,9 +14,9 @@ logger = logging.getLogger(__name__)
 MAX_TITLE_CHARS = 500
 
 # REQ-1402: ASCII-only whitespace class. Deliberately NOT `\s+` /
-# `str.split()` because both collapse U+3000 (full-width Japanese space)
-# into ASCII space and would silently mutate Japanese-language titles
-# like "技術ブログ　最新記事" — this project ingests Japanese sources.
+# `str.split()` because both collapse U+3000 (full-width space)
+# into ASCII space and would silently mutate titles whose authored
+# separator is U+3000 — this project ingests sources that rely on it.
 _TITLE_WS_RE = re.compile(r"[ \t\n\r\f\v]+")
 
 
@@ -74,9 +74,9 @@ def _reconcile_title(raw_html_title: str | None, traf_title: str | None) -> str 
 
     Trafilatura's title pipeline runs `" ".join(s.split())` which
     silently maps U+3000 (full-width space) and other Unicode
-    whitespace onto ASCII space. For Japanese sources this mutates
-    titles like ``"技術ブログ　最新記事"`` into ``"技術ブログ 最新記事"``
-    (REQ-1402). We re-read ``<title>`` directly via selectolax and
+    whitespace onto ASCII space. For sources whose `<title>` uses
+    U+3000 as the authored separator, this collapses it into ASCII
+    space (REQ-1402). We re-read ``<title>`` directly via selectolax and
     swap it back in iff the two values agree on content modulo
     whitespace — i.e., trafilatura picked ``<title>`` (not og:title /
     JSON-LD) and only the spaces differ. If they disagree on content,

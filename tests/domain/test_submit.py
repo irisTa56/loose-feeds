@@ -426,3 +426,364 @@ async def test_submit_url_concurrent_insert_returns_existing_id(
     assert result.article_id == winner_id
     # Both the dedup-miss and the recovery lookup ran.
     assert calls["n"] == 2
+
+
+# --- REQ-1500/1501 submit-revives-rejected ---------------------------------
+
+
+async def test_submit_url_raises_on_existing_rejected_without_revive(
+    ok_components: Components,
+) -> None:
+    """Default (no `revive_rejected`): a re-submit of a rejected URL
+    MUST raise `SubmitRejectedError` instead of returning a silent
+    no-op (REQ-1500). The error carries the existing article id and
+    prior reject reason so the boundary layers can render a confirm."""
+    from loose_feeds.domain.submit import SubmitRejectedError
+
+    result = await submit_url("https://example.com/x", ok_components)
+    assert result.created is True
+    # Mark rejected via the real state-machine edge.
+    from loose_feeds.domain.state_machine import transition
+
+    transition(
+        ok_components,
+        result.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    with pytest.raises(SubmitRejectedError) as info:
+        await submit_url("https://example.com/x", ok_components)
+    assert info.value.article_id == result.article_id
+    assert info.value.reject_reason == "learn-triage:off-domain"
+    # Status untouched by the failed call.
+    row = ok_components.meta.get_article(result.article_id)
+    assert row is not None and row.status == "rejected"
+
+
+async def test_submit_url_revives_when_opted_in(
+    ok_components: Components,
+) -> None:
+    """`revive_rejected=True` transitions the existing row back to
+    `pending` and returns `revived=True, created=False`. The reject
+    reason / note are cleared by the state-machine writer."""
+    from loose_feeds.domain.state_machine import transition
+
+    first = await submit_url("https://example.com/x", ok_components)
+    transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    result = await submit_url("https://example.com/x", ok_components, revive_rejected=True)
+    assert result.created is False
+    assert result.revived is True
+    assert result.article_id == first.article_id
+    row = ok_components.meta.get_article(first.article_id)
+    assert row is not None
+    assert row.status == "pending"
+    assert row.reject_reason is None
+    # History records the revive edge so the operator can audit.
+    history = ok_components.meta.get_history(first.article_id)
+    assert history[-1]["from_status"] == "rejected"
+    assert history[-1]["to_status"] == "pending"
+    assert history[-1]["actor"] == "user"
+
+
+async def test_submit_url_revive_does_not_refetch_body(
+    ok_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The revive path is a pure state-machine event — no HTTP fetch
+    and no embed call. Pinning this guarantee keeps the cost contract
+    explicit: a stray refactor that adds a body refresh would surface
+    here."""
+    from loose_feeds.domain.state_machine import transition
+
+    first = await submit_url("https://example.com/x", ok_components)
+    transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+
+    # After the rejection: NO fetch path should fire — neither httpx
+    # nor the browser dispatch. Patching only one would leave the
+    # other unpinned (a future refactor that swaps the dispatch
+    # site could silently regress one path). Both are pinned with
+    # an AssertionError that fires on any invocation.
+    import loose_feeds.domain.submit as submit_mod
+
+    async def fail_fetch(url: str, **_: object):
+        raise AssertionError(f"revive path must not fetch {url!r}")
+
+    async def fail_browser_fetch(url: str, **_: object):
+        raise AssertionError(f"revive path must not browser-fetch {url!r}")
+
+    monkeypatch.setattr(submit_mod, "fetch_and_extract", fail_fetch)
+    monkeypatch.setattr(submit_mod, "fetch_and_extract_via_browser", fail_browser_fetch)
+    result = await submit_url("https://example.com/x", ok_components, revive_rejected=True)
+    assert result.revived is True
+
+
+async def test_submit_url_noop_on_pending_recommended_interested(
+    ok_components: Components,
+) -> None:
+    """`revive_rejected` MUST NOT affect non-rejected statuses; the
+    re-submit stays a no-op so the user's prior decision is preserved.
+    Pinning all three terminal non-rejected statuses."""
+    from loose_feeds.domain.state_machine import transition
+
+    # pending → noop
+    first = await submit_url("https://example.com/x", ok_components)
+    again = await submit_url("https://example.com/x", ok_components, revive_rejected=True)
+    assert again.created is False and again.revived is False
+    # pending → recommended → still noop
+    transition(
+        ok_components,
+        first.article_id,
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    again2 = await submit_url("https://example.com/x", ok_components, revive_rejected=True)
+    assert again2.revived is False
+    row = ok_components.meta.get_article(first.article_id)
+    assert row is not None and row.status == "recommended"
+    # recommended → interested → still noop
+    transition(ok_components, first.article_id, "interested", "user")
+    again3 = await submit_url("https://example.com/x", ok_components, revive_rejected=True)
+    assert again3.revived is False
+    row = ok_components.meta.get_article(first.article_id)
+    assert row is not None and row.status == "interested"
+
+
+# --- Revive boundary contract: race + excluded-precedence -----------------
+
+
+def _make_state_machine_raiser(exc):
+    """Return a stub that injects *exc* in place of `state_machine.transition`.
+
+    Tests for `_attempt_revive`'s exception-handler branches need the
+    state machine to raise on demand. Setting the DB row's status
+    independently lets each test control what the post-exception
+    re-read observes — that combination is exactly the boundary
+    contract `_attempt_revive` is responsible for.
+    """
+
+    def _stub(*_args, **_kwargs):
+        raise exc
+
+    return _stub
+
+
+async def test_attempt_revive_idempotent_when_concurrent_winner_left_row_pending(
+    ok_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent revive race: `state_machine.transition` raised
+    `IllegalTransitionError` because another caller already revived
+    the row to `pending`. `_attempt_revive` catches it, observes
+    status="pending" on re-read, returns idempotent success
+    (`revived=False`) instead of leaking the exception."""
+    from loose_feeds.domain import submit as submit_mod
+    from loose_feeds.domain.state_machine import IllegalTransitionError
+    from loose_feeds.domain.state_machine import transition as real_transition
+    from loose_feeds.domain.submit import _attempt_revive
+
+    first = await submit_url("https://example.com/x", ok_components)
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    real_transition(ok_components, first.article_id, "pending", "user")
+    monkeypatch.setattr(
+        submit_mod,
+        "transition",
+        _make_state_machine_raiser(IllegalTransitionError("pending", "pending", "user")),
+    )
+    result = _attempt_revive(ok_components, first.article_id, "https://example.com/x")
+    assert result.revived is False
+    assert result.created is False
+
+
+async def test_attempt_revive_idempotent_on_stale_state_error(
+    ok_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`StaleStateError` (writer-level race: status changed between
+    `state_machine`'s read and `transition_status`'s guarded UPDATE)
+    MUST funnel through the same idempotency check as
+    `IllegalTransitionError`. Symmetry pin so a future refactor that
+    handles one but not the other is caught here."""
+    from loose_feeds.domain import submit as submit_mod
+    from loose_feeds.domain.state_machine import transition as real_transition
+    from loose_feeds.domain.submit import _attempt_revive
+    from loose_feeds.store.sqlite import StaleStateError
+
+    first = await submit_url("https://example.com/x", ok_components)
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    real_transition(ok_components, first.article_id, "pending", "user")
+    monkeypatch.setattr(
+        submit_mod,
+        "transition",
+        _make_state_machine_raiser(StaleStateError("simulated writer-level race")),
+    )
+    result = _attempt_revive(ok_components, first.article_id, "https://example.com/x")
+    assert result.revived is False
+
+
+async def test_attempt_revive_raises_submit_rejected_when_re_read_shows_rejected(
+    ok_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Triple race: state machine raised AND the post-race re-read
+    shows the row in `rejected` again (winner revived → recommender
+    re-rejected). `_attempt_revive` MUST raise `SubmitRejectedError`
+    with the *current* reject_reason so the boundary serves the same
+    clean 409 shape as a fresh revive refusal."""
+    from loose_feeds.domain import submit as submit_mod
+    from loose_feeds.domain.state_machine import IllegalTransitionError
+    from loose_feeds.domain.state_machine import transition as real_transition
+    from loose_feeds.domain.submit import SubmitRejectedError, _attempt_revive
+
+    first = await submit_url("https://example.com/x", ok_components)
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    real_transition(ok_components, first.article_id, "pending", "user")
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-shape",
+    )
+    monkeypatch.setattr(
+        submit_mod,
+        "transition",
+        _make_state_machine_raiser(IllegalTransitionError("rejected", "pending", "user")),
+    )
+    with pytest.raises(SubmitRejectedError) as info:
+        _attempt_revive(ok_components, first.article_id, "https://example.com/x")
+    assert info.value.reject_reason == "learn-triage:off-shape"
+
+
+async def test_attempt_revive_raises_submit_error_when_row_moved_past_pending(
+    ok_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-race row in `recommended` (winner revived → recommender
+    recommended): revive intent is no longer applicable.
+    `_attempt_revive` raises a generic `SubmitError` (not
+    `SubmitRejectedError`) so the boundary surfaces a non-revivable
+    error class to the caller."""
+    from loose_feeds.domain import submit as submit_mod
+    from loose_feeds.domain.state_machine import IllegalTransitionError
+    from loose_feeds.domain.state_machine import transition as real_transition
+    from loose_feeds.domain.submit import SubmitRejectedError, _attempt_revive
+
+    first = await submit_url("https://example.com/x", ok_components)
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    real_transition(ok_components, first.article_id, "pending", "user")
+    real_transition(
+        ok_components,
+        first.article_id,
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    monkeypatch.setattr(
+        submit_mod,
+        "transition",
+        _make_state_machine_raiser(IllegalTransitionError("recommended", "pending", "user")),
+    )
+    with pytest.raises(SubmitError) as info:
+        _attempt_revive(ok_components, first.article_id, "https://example.com/x")
+    assert not isinstance(info.value, SubmitRejectedError)
+    assert "recommended" in str(info.value)
+
+
+async def test_attempt_revive_raises_submit_error_when_row_deleted(
+    ok_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the row was concurrently deleted (revived → delete_pending),
+    `_attempt_revive` raises a generic `SubmitError` mentioning the
+    deletion. Without this, a stale article_id could leak through and
+    produce a confusing trace at the boundary."""
+    from loose_feeds.domain import submit as submit_mod
+    from loose_feeds.domain.state_machine import IllegalTransitionError
+    from loose_feeds.domain.state_machine import transition as real_transition
+    from loose_feeds.domain.submit import _attempt_revive
+
+    first = await submit_url("https://example.com/x", ok_components)
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    # Simulate winner revived then operator deleted the pending row.
+    real_transition(ok_components, first.article_id, "pending", "user")
+    ok_components.meta.delete_pending_article(first.article_id, "operator decision")
+    monkeypatch.setattr(
+        submit_mod,
+        "transition",
+        _make_state_machine_raiser(IllegalTransitionError("pending", "pending", "user")),
+    )
+    with pytest.raises(SubmitError) as info:
+        _attempt_revive(ok_components, first.article_id, "https://example.com/x")
+    assert "concurrently deleted" in str(info.value)
+
+
+async def test_submit_url_excluded_supersedes_rejected_revive(
+    ok_components: Components,
+) -> None:
+    """`excluded > rejected` precedence: if a URL is both in
+    `excluded_urls` AND has an article row with `status='rejected'`
+    (reachable via operator excluding a rejected URL through the
+    failures UI), `submit_url` MUST raise `SubmitExcludedError` —
+    even with `revive_rejected=True`.
+
+    Rationale: `excluded_urls` represents the operator's "never touch
+    this URL" decision and is treated as stronger than revive intent.
+    To revive an excluded-and-rejected URL the operator must unexclude
+    first. Pinning this so a future refactor that re-orders the
+    precedence has to update this test deliberately."""
+    from loose_feeds.domain.state_machine import transition as real_transition
+
+    first = await submit_url("https://example.com/x", ok_components)
+    real_transition(
+        ok_components,
+        first.article_id,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    # Exclude the rejected URL (mirrors operator action via failures UI).
+    ok_components.meta.add_exclusion("https://example.com/x", "operator decision")
+
+    with pytest.raises(SubmitExcludedError):
+        await submit_url("https://example.com/x", ok_components, revive_rejected=True)
+    row = ok_components.meta.get_article(first.article_id)
+    assert row is not None
+    assert row.status == "rejected"  # Untouched by the rejected branch.

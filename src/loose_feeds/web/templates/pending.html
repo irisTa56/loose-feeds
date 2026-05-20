@@ -69,6 +69,20 @@
     {% if submit_error %}
       <div class="flash flash-error" role="alert">{{ submit_error }}</div>
     {% endif %}
+    {% if submit_revive_url %}
+      <div class="flash flash-error" role="alert">
+        <p>
+          This URL is already in the library as <strong>rejected</strong>
+          {% if submit_revive_reason %}(<code>{{ submit_revive_reason }}</code>){% endif %}.
+          Revive it back to <code>pending</code> so the recommender re-evaluates it?
+        </p>
+        <form method="post" action="/ui/pending/submit">
+          <input type="hidden" name="url" value="{{ submit_revive_url }}">
+          <input type="hidden" name="revive_rejected" value="true">
+          <button type="submit">Revive</button>
+        </form>
+      </div>
+    {% endif %}
     <form class="submit-row" method="post" action="/ui/pending/submit">
       <label for="submit-url" class="sr-only">URL to submit</label>
       <input

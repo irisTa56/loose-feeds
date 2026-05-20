@@ -67,6 +67,7 @@ from loose_feeds.domain.submit import (
     SubmitError,
     SubmitExcludedError,
     SubmitInvalidURLError,
+    SubmitRejectedError,
     submit_url,
 )
 from loose_feeds.store.sqlite import Anchor, Article
@@ -143,6 +144,8 @@ def pending_page(
     group_sort: PendingGroupSort = "registered_asc",
     submit_ok: str | None = None,
     submit_error: str | None = None,
+    submit_revive_url: str | None = None,
+    submit_revive_reason: str | None = None,
 ) -> HTMLResponse:
     """Operator-facing list of pending articles, grouped by source site (REQ-001/002/003).
 
@@ -204,6 +207,8 @@ def pending_page(
             "total_count": len(rows),
             "submit_ok": submit_ok,
             "submit_error": submit_error,
+            "submit_revive_url": submit_revive_url,
+            "submit_revive_reason": submit_revive_reason,
         },
     )
 
@@ -212,6 +217,7 @@ def pending_page(
 async def ui_pending_submit(
     state: Annotated[AppState, Depends(get_state)],
     url: Annotated[str, Form()],
+    revive_rejected: Annotated[bool, Form()] = False,
 ) -> RedirectResponse:
     """UI surface for `submit_url` (PAT-002). Mirrors `POST /api/articles`
     for operators working from /pending without a JSON client. Errors
@@ -219,29 +225,67 @@ async def ui_pending_submit(
     (303 to convert POST -> GET) so a refresh after the redirect does
     not re-submit.
 
-    The three `SubmitError` subclasses are mapped to distinct flash
-    prefixes that line up with the JSON route's status-code split (422 /
-    409 / 502) so an operator reading the message knows whether the
-    fix is on their side (invalid input, excluded URL) or on the
-    network / target site (fetch / embed failure)."""
+    The four `SubmitError` subclasses are mapped to distinct flash
+    surfaces that line up with the JSON route's status-code split
+    (422 / 409 / 409-revive / 502) so an operator reading the page
+    knows whether the fix is on their side (invalid input, excluded
+    URL, revive opt-in) or on the network / target site (fetch / embed
+    failure).
+
+    `revive_rejected=true` opt-in is the second click of the
+    revive-confirm two-step: a fresh submit of a rejected URL surfaces
+    `SubmitRejectedError` and routes through `_submit_redirect(revive=...)`
+    to render a confirm form; the operator confirms; that confirm form
+    posts back here with `revive_rejected=on`.
+    """
     try:
         result = await submit_url(
             url,
             state.components,
             source_hint="ui",
             http_timeout_sec=state.settings.http_timeout_sec,
+            revive_rejected=revive_rejected,
         )
     except SubmitInvalidURLError as exc:
         return _submit_redirect(error=f"Invalid URL: {exc}")
     except SubmitExcludedError as exc:
         return _submit_redirect(error=f"URL is excluded: {exc}")
+    except SubmitRejectedError as exc:
+        # Surface a confirm prompt rather than a flat error so the
+        # operator can revive in one click. The URL is carried back so
+        # the confirm form has it pre-filled — flashing only the error
+        # would force the operator to re-paste.
+        return _submit_redirect(revive_url=url, revive_reason=exc.reject_reason or "")
     except SubmitError as exc:
         return _submit_redirect(error=f"Submit failed: {exc}")
-    msg = "Submitted." if result.created else "Already in library."
+    if result.revived:
+        msg = "Revived back to pending."
+    elif result.created:
+        msg = "Submitted."
+    else:
+        msg = "Already in library."
     return _submit_redirect(ok=msg)
 
 
-def _submit_redirect(*, ok: str | None = None, error: str | None = None) -> RedirectResponse:
+def _submit_redirect(
+    *,
+    ok: str | None = None,
+    error: str | None = None,
+    revive_url: str | None = None,
+    revive_reason: str | None = None,
+) -> RedirectResponse:
+    """Build the post-submit 303 with one of three flash surfaces.
+
+    Exactly one of (`ok`, `error`, `revive_url`) is expected; the
+    revive case carries both `revive_url` and `revive_reason` so the
+    template can render the confirm form without a second round-trip.
+    """
+    if revive_url is not None:
+        params = (
+            f"submit_revive_url={_quote_flash(revive_url)}"
+            f"&submit_revive_reason={_quote_flash(revive_reason or '')}"
+        )
+        return RedirectResponse(url=f"/pending?{params}", status_code=303)
     key, value = ("submit_ok", ok) if ok is not None else ("submit_error", error or "")
     return RedirectResponse(url=f"/pending?{key}={_quote_flash(value)}", status_code=303)
 

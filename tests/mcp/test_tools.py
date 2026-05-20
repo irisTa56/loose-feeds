@@ -337,6 +337,56 @@ async def test_submit_url_creates_pending(
     assert art.status == "pending"
 
 
+async def test_submit_url_rejected_without_revive_raises(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1500: re-submitting a rejected URL via MCP MUST raise
+    rather than silently no-op. The agent has to opt in explicitly
+    with `revive_rejected=True` after seeing the error."""
+    from loose_feeds.domain.state_machine import transition
+
+    mcp, components = server_and_components
+    first = await mcp.call_tool("submit_url", {"url": "https://example.com/r"})
+    aid = first.structured_content["id"]  # type: ignore[index]
+    transition(
+        components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    with pytest.raises(ToolError, match="revive_rejected=True"):
+        await mcp.call_tool("submit_url", {"url": "https://example.com/r"})
+
+
+async def test_submit_url_revives_when_opted_in(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1501: with `revive_rejected=True`, the MCP tool transitions
+    the row back to `pending` and returns `revived=True`."""
+    from loose_feeds.domain.state_machine import transition
+
+    mcp, components = server_and_components
+    first = await mcp.call_tool("submit_url", {"url": "https://example.com/v"})
+    aid = first.structured_content["id"]  # type: ignore[index]
+    transition(
+        components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    revived = await mcp.call_tool(
+        "submit_url", {"url": "https://example.com/v", "revive_rejected": True}
+    )
+    payload = revived.structured_content
+    assert payload is not None
+    assert payload["revived"] is True
+    assert payload["created"] is False
+    art = components.meta.get_article(aid)
+    assert art is not None and art.status == "pending"
+
+
 async def test_tool_registry_replaces_stack_with_submit(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:

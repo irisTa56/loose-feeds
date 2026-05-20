@@ -314,6 +314,7 @@ class MetadataStore:
         recommend_category: str | None = None,
         reject_reason: str | None = None,
         reject_note: str | None = None,
+        clear_reject_signals: bool = False,
     ) -> None:
         """Atomically update status and append history.
 
@@ -322,10 +323,20 @@ class MetadataStore:
         UPDATE matched a row.
 
         `summary`, `recommend_category`, `reject_reason`, and `reject_note`
-        each follow the "set when provided, leave alone when None" idiom — a
-        caller that wants to clear a previously-set value cannot do so through
-        this writer (no caller needs to today).
+        each follow the "set when provided, leave alone when None" idiom.
+        `clear_reject_signals=True` overrides that idiom for `reject_reason`
+        / `reject_note`: both columns are set to NULL in the UPDATE. Used by
+        `state_machine.transition` on the `rejected → pending` revive edge
+        so the row leaves the rejected state without a stale reject reason
+        clinging to it. Mutually exclusive with `reject_reason` /
+        `reject_note` arguments — passing both would be incoherent (set then
+        clear in the same statement) and raises `ValueError`.
         """
+        if clear_reject_signals and (reject_reason is not None or reject_note is not None):
+            raise ValueError(
+                "clear_reject_signals=True is mutually exclusive with "
+                "reject_reason / reject_note arguments"
+            )
         now = int(time.time())
         sets = ["status = ?", "updated_at = ?"]
         params: list[Any] = [to_status, now]
@@ -341,6 +352,9 @@ class MetadataStore:
         if reject_note is not None:
             sets.append("reject_note = ?")
             params.append(reject_note)
+        if clear_reject_signals:
+            sets.append("reject_reason = NULL")
+            sets.append("reject_note = NULL")
         params.extend([article_id, from_status])
         with self._conn:
             cur = self._conn.execute(

@@ -15,6 +15,13 @@ ALLOWED_TRANSITIONS: dict[tuple[str, str], str] = {
     ("pending", "rejected"): "recommender",
     ("recommended", "interested"): "user",
     ("recommended", "rejected"): "user",
+    # User-explicit revive: a previously-rejected URL re-submitted via
+    # `submit_url` with `revive_rejected=True` returns to `pending`
+    # so the recommender re-evaluates it with whatever signals are
+    # now available (e.g., a backfilled title). Driven by `user` because
+    # the operator's explicit re-submit is the source of intent; the
+    # recommender never produces this edge on its own.
+    ("rejected", "pending"): "user",
 }
 
 
@@ -54,6 +61,14 @@ def transition(
         raise IllegalTransitionError(article.status, to_state, actor)
 
     from_status = article.status
+    # `rejected → pending` (the revive edge) MUST clear the prior
+    # `reject_reason` / `reject_note` columns: the rejection they
+    # describe has been undone, and leaving them populated would mislead
+    # any UI / API reader who sees `status="pending"` alongside a stale
+    # reject reason. `recommend_category` is preserved — if the row had
+    # previously been recommended (the `recommended → rejected` by user
+    # path), that recommendation signal stays meaningful after revive.
+    clear_reject_signals = from_status == "rejected" and to_state == "pending"
     store.transition_status(
         article_id,
         from_status,
@@ -63,6 +78,7 @@ def transition(
         recommend_category=recommend_category,
         reject_reason=reject_reason,
         reject_note=reject_note,
+        clear_reject_signals=clear_reject_signals,
     )
     # PAT-702: any transition that adds to or removes from the `interested`
     # cohort must invalidate the cached centroid. The "remove" arm has no

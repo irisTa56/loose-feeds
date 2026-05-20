@@ -510,3 +510,64 @@ def test_add_anchor_serialization_at_boundary(store: MetadataStore) -> None:
         store.add_anchor(
             text="t2", embedding=b"\x00" * 64, embedding_dim=16, created_at=2, max_anchors=2
         )
+
+
+# --- REQ-1502 transition_status clear_reject_signals -----------------------
+
+
+def test_transition_status_clear_reject_signals_nulls_columns(
+    store: MetadataStore,
+) -> None:
+    """`clear_reject_signals=True` writes NULL to `reject_reason` and
+    `reject_note`, overriding the "set when provided" idiom that the
+    other column args follow. Used by the revive edge."""
+    aid = "r" * 32
+    store.insert_article(id=aid, canonical_url="https://t/r", status="rejected")
+    # Pre-populate reject signals.
+    store.transition_status(
+        aid,
+        "rejected",
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+        reject_note="stale",
+    )
+    # Confirm precondition.
+    row = store.get_article(aid)
+    assert row is not None and row.reject_reason == "learn-triage:off-domain"
+    # Clear and transition.
+    store.transition_status(aid, "rejected", "pending", "user", clear_reject_signals=True)
+    row = store.get_article(aid)
+    assert row is not None
+    assert row.status == "pending"
+    assert row.reject_reason is None
+    assert row.reject_note is None
+
+
+def test_transition_status_clear_reject_signals_with_explicit_args_raises(
+    store: MetadataStore,
+) -> None:
+    """Passing both `clear_reject_signals=True` and an explicit
+    `reject_reason` / `reject_note` is incoherent (set-then-clear in
+    one statement). The writer must refuse rather than silently apply
+    one of the two."""
+    aid = "s" * 32
+    store.insert_article(id=aid, canonical_url="https://t/s", status="rejected")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        store.transition_status(
+            aid,
+            "rejected",
+            "pending",
+            "user",
+            reject_reason="anything",
+            clear_reject_signals=True,
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        store.transition_status(
+            aid,
+            "rejected",
+            "pending",
+            "user",
+            reject_note="anything",
+            clear_reject_signals=True,
+        )

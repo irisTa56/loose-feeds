@@ -415,3 +415,61 @@ async def test_re_extract_route_empty_body_returns_422(app_state: AppState, tmp_
         assert resp.status_code == 422
     finally:
         await empty_client.aclose()
+
+
+# --- REQ-1500/1501 submit-revives-rejected (HTTP) --------------------------
+
+
+async def test_submit_returns_409_on_rejected_without_revive(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """A re-submit of a `rejected` URL without `revive_rejected=True`
+    surfaces as 409 with structured fields (article_id + reject_reason)
+    so the client can render a confirm prompt."""
+    from loose_feeds.domain.state_machine import transition
+
+    url = "https://example.com/rejected-article"
+    r = await client.post("/api/articles", json={"url": url})
+    assert r.status_code == 200
+    aid = r.json()["id"]
+    transition(
+        app_state.components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    r2 = await client.post("/api/articles", json={"url": url})
+    assert r2.status_code == 409, r2.text
+    body = r2.json()
+    # Flat top-level fields matching `ArticleSubmitRejectedResponse` —
+    # NOT nested under `detail`. The client uses these without
+    # unwrapping.
+    assert body["article_id"] == aid
+    assert body["reject_reason"] == "learn-triage:off-domain"
+    assert isinstance(body["detail"], str)
+    assert "revive_rejected=True" in body["detail"]
+
+
+async def test_submit_revives_when_opted_in(client: httpx.AsyncClient, app_state: AppState) -> None:
+    """`revive_rejected=true` flips the row back to `pending` and
+    returns 200 with `revived=True, created=False`."""
+    from loose_feeds.domain.state_machine import transition
+
+    url = "https://example.com/revive-me"
+    r = await client.post("/api/articles", json={"url": url})
+    aid = r.json()["id"]
+    transition(
+        app_state.components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    r2 = await client.post("/api/articles", json={"url": url, "revive_rejected": True})
+    assert r2.status_code == 200, r2.text
+    body = r2.json()
+    assert body["created"] is False
+    assert body["revived"] is True
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None and art.status == "pending"

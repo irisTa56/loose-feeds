@@ -8,6 +8,10 @@ import httpx
 
 from loose_feeds.config.sites import load_sites
 from loose_feeds.domain.components import Components
+from loose_feeds.domain.state_machine import (
+    IllegalTransitionError,
+    transition,
+)
 from loose_feeds.domain.url import canonicalize
 from loose_feeds.ingest.browser import (
     BrowserFetchError,
@@ -15,6 +19,7 @@ from loose_feeds.ingest.browser import (
 )
 from loose_feeds.ingest.extract import fetch_and_extract
 from loose_feeds.ingest.pipeline import article_id_for
+from loose_feeds.store.sqlite import StaleStateError
 
 logger = logging.getLogger(__name__)
 
@@ -24,10 +29,42 @@ class SubmitResult:
     article_id: str
     canonical_url: str
     created: bool
+    # True iff this call transitioned a previously-`rejected` row back to
+    # `pending` via the `revive_rejected=True` opt-in. Distinct from
+    # `created` (which means a *new* row was inserted): a revive returns
+    # `created=False, revived=True`, a no-op against pending /
+    # recommended / interested returns `created=False, revived=False`,
+    # and a fresh insert returns `created=True, revived=False`.
+    revived: bool = False
 
 
 class SubmitError(Exception):
     """Raised when content cannot be fetched / embedded for submission."""
+
+
+class SubmitRejectedError(SubmitError):
+    """Raised when an existing row for the same canonical URL is `rejected`
+    and the caller did not opt into revival.
+
+    The submit-as-revive contract: a user pasting a URL is the strongest
+    available signal of "this is on-domain" (PAT-002 untrusted-paste
+    semantics intersect with explicit user intent here). Silently
+    swallowing a re-submit of a rejected URL would discard that signal;
+    refusing with a distinct error gives the caller a chance to opt in
+    via `revive_rejected=True`.
+
+    The exception carries `article_id` and `reject_reason` so the
+    boundary layers (HTTP 409 body, HTMX confirm prompt) can render the
+    prior rejection context without a second round-trip.
+    """
+
+    def __init__(self, article_id: str, reject_reason: str | None) -> None:
+        super().__init__(
+            f"article {article_id!r} exists with status='rejected' "
+            f"(reject_reason={reject_reason!r}); pass revive_rejected=True to revive"
+        )
+        self.article_id = article_id
+        self.reject_reason = reject_reason
 
 
 class SubmitExcludedError(SubmitError):
@@ -63,6 +100,72 @@ def _validate_url_shape(url: str) -> None:
         raise SubmitInvalidURLError(f"invalid URL (scheme must be http or https): {url}")
     if not parts.hostname:
         raise SubmitInvalidURLError(f"invalid URL (missing host): {url}")
+
+
+def _attempt_revive(components: Components, article_id: str, canonical_url: str) -> SubmitResult:
+    """Drive the `rejected → pending` revive edge with race-tolerant semantics.
+
+    The race surface is "two callers both observe `status="rejected"` and
+    each call `state_machine.transition(..., "pending", "user")`":
+
+    - First call wins, transitions the row to `pending`.
+    - Second call's `transition()` re-reads the row at the now-current
+      status and either:
+      - finds `pending` → raises `IllegalTransitionError(pending, pending, user)`
+        because there is no `pending → pending` edge;
+      - finds something else (recommender re-rejected, user marked
+        recommended → rejected concurrently, etc.) → raises
+        `IllegalTransitionError(<other>, pending, user)`.
+    - `StaleStateError` is the writer-level analogue when the row
+      changes between `state_machine.transition`'s read and
+      `transition_status`'s guarded UPDATE.
+
+    User intent on revive is "I want this row to be in `pending`". If a
+    concurrent winner already produced that state, the user's intent is
+    satisfied — return idempotent success (`revived=False` because the
+    edge was not driven by this call). If the row landed in any other
+    status, the user's intent is no longer reachable from here and the
+    boundary should surface that as a 409-class error; we raise
+    `SubmitRejectedError` if the row is rejected again, otherwise a
+    generic `SubmitError`.
+    """
+    try:
+        transition(components, article_id, "pending", "user")
+    except (IllegalTransitionError, StaleStateError) as exc:
+        # Re-read; the meaning of "what happened" depends on the row's
+        # current status, not on which exception class fired.
+        now = components.meta.get_article(article_id)
+        if now is None:
+            # Article concurrently deleted (only `delete_pending_article`
+            # does this and it requires `status="pending"` — possible if
+            # another caller revived then deleted). Raise generic; the
+            # row is gone.
+            raise SubmitError(f"article {article_id!r} concurrently deleted during revive") from exc
+        if now.status == "pending":
+            return SubmitResult(
+                article_id=article_id,
+                canonical_url=canonical_url,
+                created=False,
+                revived=False,
+            )
+        if now.status == "rejected":
+            # Race outcome: someone revived then the recommender re-rejected.
+            # Surface as the same boundary signal as a fresh revive refusal
+            # so the caller can decide whether to retry with `revive_rejected`.
+            raise SubmitRejectedError(article_id, now.reject_reason) from exc
+        # `recommended` / `interested`: row moved past `pending` between
+        # our read and write. The user's revive intent is structurally
+        # stale at this point.
+        raise SubmitError(
+            f"article {article_id!r} concurrently transitioned to {now.status!r}; "
+            "revive intent no longer applicable"
+        ) from exc
+    return SubmitResult(
+        article_id=article_id,
+        canonical_url=canonical_url,
+        created=False,
+        revived=True,
+    )
 
 
 def _matched_site_requires_browser(url: str, components: Components) -> bool:
@@ -108,17 +211,40 @@ async def submit_url(
     *,
     source_hint: str | None = None,
     http_timeout_sec: float = 30.0,
+    revive_rejected: bool = False,
 ) -> SubmitResult:
     """Synchronously fetch, embed, and persist a URL with status="pending"
     so user-submitted URLs flow through the same recommender pass as
     RSS-ingested ones (PAT-002). Re-submitting a known URL is a no-op that
-    returns the existing article id.
+    returns the existing article id — *except* when the existing row is
+    `rejected`, in which case the call either raises `SubmitRejectedError`
+    (default) or transitions the row back to `pending` via the
+    state-machine revive edge if the caller passed `revive_rejected=True`.
+
+    `revive_rejected` is opt-in by design: a user pasting a URL is a strong
+    "on-domain" signal, but the implementing caller MUST explicitly consent
+    to undoing a prior rejection — silent revival would mask the user's
+    intent at the boundary layer and make accidental URL pastes destructive.
 
     `http_timeout_sec` is only consulted on the browser-dispatch branch
     (TASK-917). The httpx branch reads the timeout from `components.http_client`
     which is configured by the caller; defaulting to 30.0 matches the
     `AppSettings.http_timeout_sec` default so a caller that forgets to
     thread it does not silently shorten the browser-side budget.
+
+    **Submit boundary contract**: every failure mode raises a
+    `SubmitError` subclass (or its `SubmitInvalidURLError` /
+    `SubmitExcludedError` / `SubmitRejectedError` siblings). State-machine
+    races on the revive edge are caught here rather than allowed to leak
+    out as `IllegalTransitionError` / `StaleStateError` — the boundary
+    layers (HTTP / MCP / HTMX) all map `SubmitError` family to their
+    structured errors, so leaking a state-machine exception would turn
+    a concurrent revive into an HTTP 500 instead of a clean idempotent
+    success or a structured 409. The `excluded > rejected` precedence
+    on already-existing rows is deliberate: `excluded_urls` is the
+    operator's "never touch this URL" decision and overrides revive
+    intent. To revive an excluded-and-rejected URL the operator must
+    unexclude first.
     """
     _validate_url_shape(url)
     canon = canonicalize(url)
@@ -126,6 +252,11 @@ async def submit_url(
         # REQ-410: refuse before any HTTP / embed work so an excluded URL
         # cannot sneak in via the submit path. Distinct from `SubmitError`
         # so the boundary layers can map this to a different status.
+        # Note: excluded supersedes rejected — if a row is both excluded
+        # and has an article in `rejected` (operator excluded after
+        # rejection via the failures UI), this branch fires and the
+        # caller cannot reach the revive path. Pinned by
+        # `test_submit_url_excluded_supersedes_rejected_revive`.
         raise SubmitExcludedError(f"URL is excluded: {url}")
     existing = components.meta.get_by_canonical_url(canon)
     if existing is not None:
@@ -133,6 +264,16 @@ async def submit_url(
         # via some other path (different feed, manual submit) should not
         # leave a `failed_entries` row alive indefinitely.
         components.meta.clear_failure(canon)
+        if existing.status == "rejected":
+            # Revive edge or refuse. No body re-fetch / re-embed needed —
+            # the existing row already has its body in LanceDB; revival
+            # is purely a state-machine event.
+            if not revive_rejected:
+                raise SubmitRejectedError(existing.id, existing.reject_reason)
+            return _attempt_revive(components, existing.id, canon)
+        # `pending` / `recommended` / `interested`: re-submit is a no-op
+        # — the user's prior decision is preserved, and overwriting it
+        # silently would be more surprising than the silent noop.
         return SubmitResult(article_id=existing.id, canonical_url=canon, created=False)
 
     # REQ-910: dispatch on the matched site's `requires_browser` flag.

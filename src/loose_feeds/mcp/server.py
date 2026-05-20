@@ -352,16 +352,31 @@ def delete_anchor_impl(components: Components, anchor_id: int) -> dict[str, int]
 
 
 async def submit_url_impl(
-    components: Components, url: str, source_hint: str | None = None
+    components: Components,
+    url: str,
+    source_hint: str | None = None,
+    revive_rejected: bool = False,
 ) -> dict[str, Any]:
     try:
-        result = await submit_url_domain(url, components, source_hint=source_hint)
+        result = await submit_url_domain(
+            url,
+            components,
+            source_hint=source_hint,
+            revive_rejected=revive_rejected,
+        )
     except SubmitError as exc:
+        # All `SubmitError` subclasses (including `SubmitRejectedError`)
+        # map to `ValueError` at the MCP boundary, matching the existing
+        # convention. The agent inspects the message to decide whether
+        # to retry with `revive_rejected=True`; structured fields are
+        # not needed at this layer because the tool author is the agent
+        # itself.
         raise ValueError(str(exc)) from exc
     return {
         "id": result.article_id,
         "canonical_url": result.canonical_url,
         "created": result.created,
+        "revived": result.revived,
     }
 
 
@@ -447,8 +462,23 @@ def build_mcp_server(components: Components) -> FastMCP:
         return search_articles_impl(components, query, status_filter, k)
 
     @mcp.tool(name="submit_url")
-    async def submit_url_tool(url: str, source_hint: str | None = None) -> dict[str, Any]:
-        return await submit_url_impl(components, url, source_hint)
+    async def submit_url_tool(
+        url: str,
+        source_hint: str | None = None,
+        revive_rejected: bool = False,
+    ) -> dict[str, Any]:
+        """Submit a URL into the recommender pipeline as `pending`.
+
+        Re-submitting a known URL is a no-op for `pending` /
+        `recommended` / `interested` rows. For `rejected` rows the
+        call raises unless `revive_rejected=True` is passed — the
+        explicit opt-in prevents a stray re-submit from silently
+        un-doing the prior rejection. Use `revive_rejected=True` only
+        when the agent has genuine new evidence that the previous
+        rejection was wrong (e.g., the title was missing at the time
+        and now is present).
+        """
+        return await submit_url_impl(components, url, source_hint, revive_rejected)
 
     @mcp.tool
     def list_anchors() -> list[dict[str, Any]]:

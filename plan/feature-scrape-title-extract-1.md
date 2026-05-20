@@ -11,7 +11,8 @@ tags: ['feature', 'ingest', 'extract', 'recovery']
 
 ![Status: Completed](https://img.shields.io/badge/status-Completed-brightgreen)
 
-> **Post-completion note (2026-05-20).** The recovery script
+> **Post-completion note (2026-05-20, revised).** Two scope events
+> happened during execution. (a) The recovery script
 > (`scripts/backfill_titles_v1.py`), the run report
 > (`plan/recovery/feature-scrape-title-extract-1-20260520.md`), the
 > domain primitive (`src/loose_feeds/domain/backfill_titles.py`), its
@@ -24,6 +25,26 @@ tags: ['feature', 'ingest', 'extract', 'recovery']
 > `d5f9dbd6…` confirmed non-NULL after the run. The TASK rows below
 > retain their `✓` marks as the historical record; the referenced files
 > no longer exist in HEAD.
+>
+> (b) After Phase 6 finished, the user surfaced a residual gap: the
+> motivating incident `d5f9dbd6…` had its title backfilled but was
+> still `status='rejected'`, and the state machine's 4-edge table had
+> no path back to `pending` — so the recommender could not re-evaluate
+> it under the now-available title. `submit_url` was silently no-op'ing
+> on existing rejected rows, swallowing the user's strongest "on-domain"
+> signal. The plan was extended with **Phase 8** (REQ-1500 family,
+> task rows TASK-1500…TASK-1508): a fifth state-machine edge
+> `rejected → pending` by `user`, surfaced via `submit_url(revive_rejected=True)`
+> with explicit opt-in (default raises `SubmitRejectedError`). With
+> Phase 8 in place, fully closing the motivating incident no longer
+> requires ad-hoc SQL — once the user re-submits `d5f9dbd6…`'s URL via
+> the normal submit surface (HTMX / `POST /api/articles` / MCP), the
+> row flips to `pending`. The Phase 8 TASK-1508 smoke was executed
+> against the production SQLite via a direct call to `submit_url`'s
+> domain function (the user's running loose-feeds server still has
+> pre-Phase-8 code, so the HTTP / HTMX / MCP surfaces could not be
+> exercised end-to-end without restart); the unit tests at each
+> boundary layer carry the surface-level guarantees.
 >
 > Two design notes from execution that diverge from the plan as written:
 >
@@ -136,6 +157,74 @@ This plan changes `fetch_and_extract` to return body and title together via a si
 |------|-------------|-----------|------|
 | TASK-1460 | In [CLAUDE.md](../CLAUDE.md), edit the "Sites are either feed-backed or scrape-backed" bullet: drop `title=None` from the always-None list so it reads "scrape entries always have `summary=None` and `published_at=None`". Then under the existing `fetch_and_extract` bullet (the one citing REQ-411 / REQ-412), append a new sentence stating: `fetch_and_extract` now returns `ExtractedArticle(text, title)`; feed-side title wins when non-empty (REQ-1403); scrape and submit paths use the extracted title as a fallback; `re_extract` deliberately does not touch title (CON-1403); a `title IS NULL` backfill primitive lives in `domain/backfill_titles.py` but has no HTTP / MCP surface — recovery is a one-shot script (REQ-1407). | ✓ | 2026-05-20 |
 | TASK-1461 | Run `mise run pre-commit`. CON-004 (from [plan/feature-mvp-1.md](feature-mvp-1.md)) requires it to pass. Update the `status:` front-matter from `Planned` → `Completed`, fill the per-task Completed columns, and verify the recovery report from TASK-1452 is in place. | ✓ | 2026-05-20 |
+
+### Implementation Phase 8 — Submit-revives-rejected (scope extension)
+
+> Added after Phase 6 surfaced a residual gap: the motivating incident
+> `d5f9dbd6…` had its title backfilled but was left in `status='rejected'`
+> with no path back to `pending`, because the recommender's prior
+> judgement (made before the title was available) is structurally
+> trapped — the state machine's original 4-edge table had no edge from
+> `rejected` to any other state. The user identified that `submit_url`
+> silently no-op'd on existing rejected rows, swallowing the strongest
+> possible "this is on-domain" signal a user can give. Phase 8 fixes
+> that and supersedes the Phase 6-era closure of the motivating
+> incident: `d5f9dbd6…` is now restored via the new submit-revive flow
+> (once the user re-submits the URL via the running server, or — as
+> in TASK-1508's smoke — via a direct domain-function call against
+> the production SQLite) rather than via ad-hoc SQL.
+
+- GOAL-1500: A user re-submitting a rejected URL via any submit
+  surface (HTTP, MCP, HTMX) either gets an explicit error or — with
+  opt-in — flips the row back to `pending` so the recommender
+  re-evaluates it with currently-available signals.
+- **REQ-1500**: The state-machine allow-table MUST gain a fifth edge:
+  `rejected → pending` by actor `user`. The recommender MUST NOT
+  produce this edge — only an explicit user re-submit drives it. This
+  preserves the recommender's no-loop property (it can never undo its
+  own rejection without external input).
+- **REQ-1501**: The revive edge MUST clear `reject_reason` and
+  `reject_note` (set both to NULL in the same UPDATE that flips
+  `status`). `recommend_category` MUST be preserved — if the row had
+  previously been recommended, that signal stays meaningful through
+  the revive. Implemented via a new `clear_reject_signals: bool`
+  parameter on `MetadataStore.transition_status`, mutually exclusive
+  with explicit `reject_reason` / `reject_note` arguments (passing
+  both raises `ValueError`).
+- **REQ-1502**: `submit_url` MUST detect `existing.status == "rejected"`
+  and branch on a new `revive_rejected: bool = False` keyword argument.
+  Default (False) raises `SubmitRejectedError(article_id, reject_reason)`
+  — a new `SubmitError` subclass. `revive_rejected=True` routes through
+  `state_machine.transition(..., to_state="pending", actor="user")`
+  and returns `SubmitResult(created=False, revived=True)`. No body
+  refetch, no re-embed — the existing body in LanceDB is unchanged
+  and the revive is a pure state-machine event.
+- **REQ-1503**: Boundary mappings. HTTP `POST /api/articles` returns
+  409 on `SubmitRejectedError` with a structured body (`detail`,
+  `article_id`, `reject_reason`) — distinct from the existing
+  `SubmitExcludedError` 409 because the client needs the structured
+  fields to render a one-click confirm. MCP wraps in `ValueError(str(exc))`
+  (the existing convention) — the message text contains
+  "revive_rejected=True" so an agent reading the failure can decide
+  whether to opt in. HTMX surface re-renders `/pending` with a
+  confirm form pre-filled with the URL and prior reject reason.
+- **CON-1500**: Other terminal-status no-ops (`pending` / `recommended`
+  / `interested`) MUST stay no-ops regardless of `revive_rejected`.
+  The opt-in only affects the rejected branch; using it as a generic
+  "re-pending" override would silently invalidate the user's interest
+  signal on already-interested rows.
+
+| Task | Description | Completed | Date |
+|------|-------------|-----------|------|
+| TASK-1500 | Add `("rejected", "pending"): "user"` to `ALLOWED_TRANSITIONS` in [src/loose_feeds/domain/state_machine.py](../src/loose_feeds/domain/state_machine.py). In `transition`, compute `clear_reject_signals = (from_status == "rejected" and to_state == "pending")` and forward it to `transition_status`. | ✓ | 2026-05-20 |
+| TASK-1501 | Add `clear_reject_signals: bool = False` parameter to `MetadataStore.transition_status` ([src/loose_feeds/store/sqlite.py](../src/loose_feeds/store/sqlite.py)). When True, append `reject_reason = NULL, reject_note = NULL` to the SET clause. Raise `ValueError` if passed together with explicit `reject_reason` / `reject_note` (incoherent set-then-clear). | ✓ | 2026-05-20 |
+| TASK-1502 | Add `SubmitRejectedError(SubmitError)` and `revived: bool = False` field on `SubmitResult` in [src/loose_feeds/domain/submit.py](../src/loose_feeds/domain/submit.py). `submit_url` gains `revive_rejected: bool = False` parameter; on `existing.status == "rejected"`, either raises `SubmitRejectedError` or calls `state_machine.transition(..., to_state="pending", actor="user")` and returns `revived=True`. Non-rejected existing rows continue to no-op regardless of `revive_rejected`. | ✓ | 2026-05-20 |
+| TASK-1503 | HTTP route [src/loose_feeds/api/routes_submit.py](../src/loose_feeds/api/routes_submit.py): accept `revive_rejected: bool = False` in request body; map `SubmitRejectedError` to 409 with structured detail (`detail` / `article_id` / `reject_reason`). | ✓ | 2026-05-20 |
+| TASK-1504 | MCP `submit_url` tool ([src/loose_feeds/mcp/server.py](../src/loose_feeds/mcp/server.py)): add `revive_rejected: bool = False` parameter to the tool signature and to `submit_url_impl`. `SubmitRejectedError` continues to flow through the existing `SubmitError → ValueError` mapping (its message names the opt-in). Return payload gains `revived` field. | ✓ | 2026-05-20 |
+| TASK-1505 | HTMX route [src/loose_feeds/web/routes.py](../src/loose_feeds/web/routes.py): accept optional `revive_rejected` form field; on `SubmitRejectedError`, 303-redirect to `/pending?submit_revive_url=...&submit_revive_reason=...`. Update [src/loose_feeds/web/templates/pending.html](../src/loose_feeds/web/templates/pending.html) to render a confirm form (pre-filled URL, hidden `revive_rejected=true`) when those query params are present. Successful revive flashes `submit_ok=Revived back to pending.`. | ✓ | 2026-05-20 |
+| TASK-1506 | Tests at every layer: state-machine edge / actor-rejected / column-clearing semantics + writer mutual-exclusion guard + submit error vs. revive branches + non-rejected no-op preserved + HTTP 409 shape + HTMX confirm-then-revive round-trip + MCP error message names the opt-in. | ✓ | 2026-05-20 |
+| TASK-1507 | Update [CLAUDE.md](../CLAUDE.md): the "Single state-machine entry point" bullet describes five edges (not four), names the revive edge as the only column-clearing transition, and explains why `recommend_category` is preserved. The "`submit_url` is shared" bullet adds the rejected-revive contract. | ✓ | 2026-05-20 |
+| TASK-1508 | Run `mise run pre-commit` once more after Phase 8 lands. Smoke-test the motivating incident via the new flow: confirm `d5f9dbd6…` is currently `rejected`, exercise the new submit-revive path against the production SQLite (via the HTMX form / `POST /api/articles` / MCP if the server is running Phase 8 code, otherwise via a direct `submit_url(...)` call against a freshly-built `Components` against the production data dir), confirm it transitions to `pending` and the next recommender pass re-evaluates it. The current smoke was executed via the direct domain-function path because the user's running server still has pre-Phase-8 code; the HTTP / HTMX / MCP surfaces are pinned by their boundary tests. | ✓ | 2026-05-20 |
 
 ## 3. Alternatives
 

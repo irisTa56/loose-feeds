@@ -235,3 +235,170 @@ def test_non_interested_transitions_do_not_invalidate_centroid(
         assert calls["n"] == 1  # still cached — neither edge touched `interested`
     finally:
         pre_mod._compute_centroid_payload = real  # type: ignore[attr-defined]
+
+
+# --- REQ-1500 family: rejected → pending revive edge ----------------------
+
+
+def test_rejected_to_pending_by_user(components: Components, store: MetadataStore) -> None:
+    """REQ-1500: the user-driven revive edge restores a rejected row
+    back to `pending` so the recommender re-evaluates it."""
+    # Seed via real edges: pending → rejected by recommender with a
+    # reason, then revive. This avoids the self-edge writer pattern
+    # that would bypass `ALLOWED_TRANSITIONS` and leave a junk history
+    # row.
+    aid = _seed(store, "pending")
+    transition(
+        components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+        reject_note="stale note",
+    )
+    transition(components, aid, "pending", "user")
+    row = store.get_article(aid)
+    assert row is not None
+    assert row.status == "pending"
+    assert row.reject_reason is None
+    assert row.reject_note is None
+    # History records both edges in order: pending→rejected, rejected→pending.
+    history = store.get_history(aid)
+    assert len(history) == 2
+    assert (history[0]["from_status"], history[0]["to_status"]) == ("pending", "rejected")
+    assert (history[1]["from_status"], history[1]["to_status"]) == ("rejected", "pending")
+    assert history[1]["actor"] == "user"
+
+
+def test_rejected_to_pending_preserves_recommend_category(
+    components: Components, store: MetadataStore
+) -> None:
+    """When the prior path was `pending → recommended → rejected (by user)`,
+    `recommend_category` carries information the recommender produced
+    and is preserved across the revive — only the reject signals are
+    cleared (REQ-1501).
+
+    Seeded via the real edge sequence (pending → recommended →
+    rejected) so the test exercises the production flow and asserts
+    that `clear_reject_signals` does not also nuke `recommend_category`.
+    """
+    aid = _seed(store, "pending")
+    transition(
+        components,
+        aid,
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    transition(
+        components,
+        aid,
+        "rejected",
+        "user",
+        reject_reason="user:not_interested",
+    )
+    transition(components, aid, "pending", "user")
+    row = store.get_article(aid)
+    assert row is not None
+    assert row.recommend_category == "A-urgent:safety"
+    assert row.reject_reason is None
+
+
+def test_rejected_to_pending_rejects_recommender_actor(
+    components: Components, store: MetadataStore
+) -> None:
+    """The revive edge is `user`-only by design (REQ-1500). The
+    recommender pushing rejected → pending on its own would defeat
+    the no-loop property of the state machine."""
+    aid = _seed(store, "pending")
+    transition(components, aid, "rejected", "recommender")
+    with pytest.raises(IllegalTransitionError):
+        transition(components, aid, "pending", "recommender")
+
+
+def test_pending_to_rejected_does_not_clear_recommend_category(
+    components: Components, store: MetadataStore
+) -> None:
+    """Negative pin: `clear_reject_signals` MUST only fire on the
+    rejected → pending edge, never on other transitions.
+
+    Seeded via the real `pending → recommended` edge to set
+    `recommend_category` (rather than a self-edge writer bypass).
+    Then `recommended → rejected` by user — the standard path
+    that produces a `recommend_category + reject_reason` row.
+    """
+    aid = _seed(store, "pending")
+    transition(
+        components,
+        aid,
+        "recommended",
+        "recommender",
+        recommend_category="A-urgent:safety",
+    )
+    transition(
+        components,
+        aid,
+        "rejected",
+        "user",
+        reject_reason="user:not_interested",
+    )
+    row = store.get_article(aid)
+    assert row is not None
+    assert row.recommend_category == "A-urgent:safety"
+    assert row.reject_reason == "user:not_interested"
+
+
+def test_only_revive_edge_passes_clear_reject_signals_to_writer(
+    components: Components, store: MetadataStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pins CLAUDE.md's "the revive edge is the only transition that
+    clears columns" claim by spying on `transition_status` and
+    asserting `clear_reject_signals=True` is passed ONLY on
+    `rejected → pending` and never on any of the other 4 edges.
+
+    Without this guard, a future refactor that adds a clear semantic
+    to an unrelated edge (e.g., "also clear reject_reason on
+    interested → ...") would silently invalidate the documentation
+    claim and risk losing operator-visible state on edges they did
+    not expect to be destructive.
+    """
+    seen: list[tuple[str, str, str, bool]] = []
+    real_transition_status = store.transition_status
+
+    def spy(
+        article_id,
+        from_status,
+        to_status,
+        actor,
+        *,
+        clear_reject_signals=False,
+        **kwargs,
+    ):
+        seen.append((from_status, to_status, actor, clear_reject_signals))
+        return real_transition_status(
+            article_id,
+            from_status,
+            to_status,
+            actor,
+            clear_reject_signals=clear_reject_signals,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(store, "transition_status", spy)
+    # Drive every allowed edge once.
+    a1 = _seed(store, "pending", aid="a" * 32)
+    transition(components, a1, "recommended", "recommender", recommend_category="A-urgent:safety")
+    a2 = _seed(store, "pending", aid="b" * 32)
+    transition(components, a2, "rejected", "recommender", reject_reason="learn-triage:off-domain")
+    a3 = _seed(store, "pending", aid="c" * 32)
+    transition(components, a3, "recommended", "recommender")
+    transition(components, a3, "interested", "user")
+    a4 = _seed(store, "pending", aid="d" * 32)
+    transition(components, a4, "recommended", "recommender")
+    transition(components, a4, "rejected", "user", reject_reason="user:not_interested")
+    a5 = _seed(store, "pending", aid="e" * 32)
+    transition(components, a5, "rejected", "recommender", reject_reason="learn-triage:off-domain")
+    transition(components, a5, "pending", "user")
+
+    edges_with_clear = [(frm, to, actor) for (frm, to, actor, clear) in seen if clear]
+    assert edges_with_clear == [("rejected", "pending", "user")]

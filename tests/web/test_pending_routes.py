@@ -538,3 +538,68 @@ async def test_pending_page_renders_flash_messages(
     resp_err = await client.get("/pending?submit_error=fetch+failed")
     assert "flash-error" in resp_err.text
     assert "fetch failed" in resp_err.text
+
+
+# --- REQ-1500/1501 submit revive UI flow ----------------------------------
+
+
+@pytest.mark.parametrize("transport_handler", [_ok_handler], indirect=True)
+async def test_pending_submit_rejected_url_renders_revive_confirm(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """A re-submit of a rejected URL via the HTMX form MUST surface a
+    confirm prompt (not a flat error flash). The redirect carries the
+    URL and prior reject reason so the rendered /pending page can
+    present a one-click 'Revive' button."""
+    from loose_feeds.domain.state_machine import transition
+
+    url = "https://example.test/post-revive"
+    r1 = await client.post("/ui/pending/submit", data={"url": url}, follow_redirects=False)
+    assert r1.status_code == 303
+    aid = app_state.components.meta.get_by_canonical_url(url).id  # type: ignore[union-attr]
+    transition(
+        app_state.components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    r2 = await client.post("/ui/pending/submit", data={"url": url}, follow_redirects=False)
+    assert r2.status_code == 303
+    loc = r2.headers["location"]
+    assert "submit_revive_url=" in loc
+    assert "submit_revive_reason=" in loc
+    # The follow-up GET renders the confirm form.
+    follow = await client.get(loc)
+    assert "Revive" in follow.text
+    assert "learn-triage:off-domain" in follow.text
+    assert 'name="revive_rejected"' in follow.text
+
+
+@pytest.mark.parametrize("transport_handler", [_ok_handler], indirect=True)
+async def test_pending_submit_revive_confirm_flips_back_to_pending(
+    client: httpx.AsyncClient, app_state: AppState
+) -> None:
+    """Submitting the confirm form (`revive_rejected=true`) transitions
+    the rejected row back to `pending` and flashes the revive success."""
+    from loose_feeds.domain.state_machine import transition
+
+    url = "https://example.test/post-confirm"
+    await client.post("/ui/pending/submit", data={"url": url}, follow_redirects=False)
+    aid = app_state.components.meta.get_by_canonical_url(url).id  # type: ignore[union-attr]
+    transition(
+        app_state.components,
+        aid,
+        "rejected",
+        "recommender",
+        reject_reason="learn-triage:off-domain",
+    )
+    r2 = await client.post(
+        "/ui/pending/submit",
+        data={"url": url, "revive_rejected": "true"},
+        follow_redirects=False,
+    )
+    assert r2.status_code == 303
+    assert "submit_ok=Revived%20back%20to%20pending." in r2.headers["location"]
+    art = app_state.components.meta.get_article(aid)
+    assert art is not None and art.status == "pending"

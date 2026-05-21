@@ -1,6 +1,7 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from loose_feeds.domain.anchors import (
     AnchorExistsError,
@@ -389,21 +390,33 @@ def build_mcp_server(components: Components) -> FastMCP:
     """
     mcp: FastMCP = FastMCP("loose-feeds")
 
+    # REQ-1400 / PAT-1400: closure uses `Annotated[list[str], Field(...)]`
+    # as a keyword-only parameter so the wire schema is a flat array (no
+    # `anyOf`, no `null`); the module-level impl keeps `list[str] | None`
+    # for direct Python callers. `Field(...)` lives inside `Annotated` (not
+    # as a positional default) so B008 does not fire, and `*,` lets the
+    # parameter omit a Python-level default without violating the
+    # "non-default after default" rule. FastMCP / pydantic reads the
+    # `Field(default_factory=list)` metadata and treats the parameter as
+    # optional at the wire boundary.
     @mcp.tool
     def list_pending_articles(
         limit: int = 50,
         since: int | None = None,
         prefilter_strategy: PrefilterStrategy = "none",
-        exclude_ids: list[str] | None = None,
+        *,
+        exclude_ids: Annotated[list[str], Field(default_factory=list)],
     ) -> dict[str, Any]:
         """List pending articles for recommender triage.
 
         `exclude_ids` lets the recommender carry "ids already seen this pass"
-        across calls so the pool can be iterated without duplicates. Cap is
-        `MAX_EXCLUDE_IDS = 1000` (raw length); per-element ids must be
-        valid 32-char hex (PAT-004). Termination convention: an item count
-        strictly less than `limit` means the pool for this exclusion set is
-        drained — there is no `has_more` / `next_cursor` key.
+        across calls so the pool can be iterated without duplicates. The wire
+        schema is a plain JSON array (not a nullable union); the parameter
+        defaults to an empty list (no exclusion). Cap is `MAX_EXCLUDE_IDS =
+        1000` (raw length); per-element ids must be valid 32-char hex
+        (PAT-004). Termination convention: an item count strictly less than
+        `limit` means the pool for this exclusion set is drained — there is
+        no `has_more` / `next_cursor` key.
         """
         return list_pending_articles_impl(components, limit, since, prefilter_strategy, exclude_ids)
 

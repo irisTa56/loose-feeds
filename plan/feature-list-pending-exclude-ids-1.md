@@ -152,3 +152,7 @@ This plan adds a client-supplied `exclude_ids` parameter so the recommender can 
 - [plan/feature-prefilter-anchor-1.md](feature-prefilter-anchor-1.md) — REQ-705 / REQ-807 anchor recall safety net. REQ-1202 narrows the exemption: anchor layer is exempt from `limit` (size), not from `exclude_ids` (identity).
 - [plan/feature-anchor-mcp-tools-1.md](feature-anchor-mcp-tools-1.md) — `MAX_ANCHORS = 100` for the anchor surface. Listed for comparison only; `MAX_EXCLUDE_IDS` is a per-call ephemeral cap whereas `MAX_ANCHORS` caps a persistent stored resource, so the two are not direct precedents for each other (the misframing was caught in review).
 - [plan/feature-mvp-1.md](feature-mvp-1.md) — CON-004 completion criterion; GUD-001 feature-boundary split that keeps `exclude_ids` plumbing in `domain` / `mcp` only.
+
+## Post-completion note
+
+The wire schema for `exclude_ids` was refined to a flat array in [plan/fix-list-pending-exclude-ids-flat-schema-1.md](fix-list-pending-exclude-ids-flat-schema-1.md) to fix `anyOf` incompatibility with Claude Desktop / Cowork (non-`anyOf`-aware clients were coercing the list into a JSON string at the wire boundary, which then tripped pydantic's `list_type` validator server-side). The change is closure-only — `list_pending_articles_impl`'s `list[str] | None` signature is preserved — so the inherited REQ-1200..REQ-1208 contract (cap, per-element validation, set-dedupe, anchor-layer identity-exclusion, item-count termination) is preserved by construction.

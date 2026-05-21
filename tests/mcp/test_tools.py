@@ -961,6 +961,87 @@ def test_list_pending_articles_termination_signal_with_pool_variation(
     assert aid_hex(9999) in accumulated
 
 
+async def test_list_pending_articles_exclude_ids_schema_is_flat_array(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1400: the wire schema for `exclude_ids` is a flat array — no
+    `anyOf`, no `null`. Clients that do not walk `anyOf` (e.g. Claude
+    Desktop, the Cowork harness) require this shape to recognise the
+    parameter as an array."""
+    mcp, _ = server_and_components
+    tool = await mcp.get_tool("list_pending_articles")
+    schema = tool.parameters["properties"]["exclude_ids"]
+    assert "anyOf" not in schema
+    assert schema["type"] == "array"
+    assert schema["items"]["type"] == "string"
+
+
+@pytest.mark.parametrize("prefilter_strategy", ["none", "vector_topk"])
+async def test_list_pending_articles_omit_and_empty_exclude_ids_equivalent(
+    server_and_components: tuple[FastMCP, Components],
+    prefilter_strategy: str,
+) -> None:
+    """REQ-1404: omitting `exclude_ids` and passing `[]` produce the same
+    structured payload across every dispatched `prefilter_strategy`. The
+    `hybrid` strategy is intentionally not parametrised because the runtime
+    guard rejects it before the equivalence point.
+
+    `vector_topk` seeds `HISTORY_THRESHOLD` `interested` rows so the call
+    reaches the centroid + anchor codepath (`vector_topk_single_centroid`)
+    rather than silently falling back to `vector_topk_fallback_history` —
+    the centroid path is where `exclude_ids` plumbing is most invasive
+    (PAT-803) and the equivalence has to hold there too.
+    """
+    from loose_feeds.domain.prefilter import HISTORY_THRESHOLD
+
+    mcp, components = server_and_components
+    dim = FakeEmbedder.dim
+    if prefilter_strategy == "vector_topk":
+        for i in range(HISTORY_THRESHOLD):
+            aid = aid_hex(i)
+            components.meta.insert_article(
+                id=aid, canonical_url=f"https://t/{aid}", status="interested"
+            )
+            components.vector.upsert(
+                aid,
+                axis_unit_vector(i, axis=0, dim=dim, perturb=0.01 + i * 0.001),
+                1,
+                content=None,
+            )
+    for i in range(3):
+        pid = _seed_pending_at(components, 500 + i, created_at=10 + i)
+        if prefilter_strategy == "vector_topk":
+            components.vector.upsert(
+                pid, axis_unit_vector(500 + i, axis=0, dim=dim), 1, content=None
+            )
+    omit = await mcp.call_tool("list_pending_articles", {"prefilter_strategy": prefilter_strategy})
+    empty = await mcp.call_tool(
+        "list_pending_articles",
+        {"prefilter_strategy": prefilter_strategy, "exclude_ids": []},
+    )
+    assert omit.structured_content == empty.structured_content
+    if prefilter_strategy == "vector_topk":
+        # Guard against the test silently regressing to the fallback path —
+        # the original bug was that the equivalence was only verified at
+        # `vector_topk_fallback_history`, leaving the centroid + anchor plumbing
+        # untested.
+        assert omit.structured_content is not None
+        assert omit.structured_content["strategy_applied"] != "vector_topk_fallback_history"
+
+
+def test_list_pending_articles_impl_empty_list_equivalent_to_none(
+    components: Components,
+) -> None:
+    """REQ-1401: the impl collapses `exclude_ids=[]` and `exclude_ids=None`
+    to the same code path. Locks the property so a future refactor that
+    adds an `is None` branch must mirror the `[]` path."""
+    for i in range(3):
+        _seed_pending_at(components, i, created_at=10 + i)
+    none_result = list_pending_articles_impl(components, exclude_ids=None)
+    empty_result = list_pending_articles_impl(components, exclude_ids=[])
+    assert none_result == empty_result
+
+
 async def test_delete_anchor_tool_schema_rejects_non_int(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:

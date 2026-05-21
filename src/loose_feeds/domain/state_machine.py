@@ -69,11 +69,12 @@ def transition(
     # previously been recommended (the `recommended → rejected` by user
     # path), that recommendation signal stays meaningful after revive.
     clear_reject_signals = from_status == "rejected" and to_state == "pending"
+    # actor is enforced at the state-machine edge via ALLOWED_TRANSITIONS;
+    # not persisted to a parallel log (REQ-1507).
     store.transition_status(
         article_id,
         from_status,
         to_state,
-        actor,
         summary=summary,
         recommend_category=recommend_category,
         reject_reason=reject_reason,

@@ -10,8 +10,9 @@ sequentially on a single connection, which is structurally equivalent to
 the post-serialization outcome of either real interleaving.
 
 Both orderings must leave the row in a coherent state — never a
-half-deleted row, never history rows without their article, never an
-excluded URL when the article was transitioned to `recommended`.
+half-deleted row, never an excluded URL when the article was
+transitioned to `recommended`. The `articles_audit` log captures every
+write regardless of which side wins.
 """
 
 from collections.abc import Iterator
@@ -49,7 +50,7 @@ def test_delete_wins_then_transition_loses(store: MetadataStore) -> None:
     store.delete_pending_article(aid, "reason")
 
     with pytest.raises(StaleStateError):
-        store.transition_status(aid, "pending", "recommended", "recommender")
+        store.transition_status(aid, "pending", "recommended")
 
     assert store.get_article(aid) is None
     assert store.is_excluded(canon) is True
@@ -65,9 +66,12 @@ def test_transition_wins_then_delete_loses(store: MetadataStore) -> None:
     canon = "https://x.test/b"
     store.insert_article(id=aid, canonical_url=canon, status="pending")
 
-    store.transition_status(aid, "pending", "recommended", "recommender", summary="s")
-    pre_history = store.get_history(aid)
-    assert len(pre_history) == 1
+    store.transition_status(aid, "pending", "recommended", summary="s")
+    pre_audit = store.conn.execute(
+        "SELECT COUNT(*) AS n FROM articles_audit WHERE article_id = ?", (aid,)
+    ).fetchone()["n"]
+    # INSERT + UPDATE for the transition.
+    assert pre_audit == 2
 
     with pytest.raises(WrongStatusForDeleteError) as exc_info:
         store.delete_pending_article(aid, "reason")
@@ -75,5 +79,8 @@ def test_transition_wins_then_delete_loses(store: MetadataStore) -> None:
 
     article = store.get_article(aid)
     assert article is not None and article.status == "recommended"
-    assert store.get_history(aid) == pre_history
+    post_audit = store.conn.execute(
+        "SELECT COUNT(*) AS n FROM articles_audit WHERE article_id = ?", (aid,)
+    ).fetchone()["n"]
+    assert post_audit == pre_audit
     assert store.is_excluded(canon) is False

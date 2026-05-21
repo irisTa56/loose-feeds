@@ -564,7 +564,6 @@ async def test_get_user_history_emits_feedback_signals(
         aid,
         "pending",
         "recommended",
-        "recommender",
         recommend_category="A-urgent:safety",
     )
     result = await mcp.call_tool("get_user_history", {"status": "recommended"})

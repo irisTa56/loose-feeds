@@ -116,7 +116,15 @@ def test_fresh_data_dir_reaches_baseline(tmp_path: Path) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
         ).fetchall()
         names = {r[0] for r in rows}
-        assert {"articles", "history", "feeds", "failed_entries", "excluded_urls"} <= names
+        assert {
+            "articles",
+            "articles_audit",
+            "feeds",
+            "failed_entries",
+            "excluded_urls",
+        } <= names
+        # v6 dropped `history`.
+        assert "history" not in names
     finally:
         conn.close()
     db = lancedb.connect(str(tmp_path / LANCE_DIRNAME))

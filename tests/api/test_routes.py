@@ -152,7 +152,6 @@ async def test_rejected_preserves_recommend_category(
         aid,
         "pending",
         "recommended",
-        "recommender",
         recommend_category="A-urgent:safety",
     )
     resp = await client.post(f"/api/articles/{aid}/rejected")

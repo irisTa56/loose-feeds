@@ -128,7 +128,6 @@ async def test_ui_reject_writes_user_not_interested(
         aid,
         "pending",
         "recommended",
-        "recommender",
         recommend_category="A-urgent:safety",
     )
     resp = await client.post(f"/ui/articles/{aid}/rejected")

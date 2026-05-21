@@ -37,6 +37,20 @@ def _migrate_to_v4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / SQLITE_FILENAME
 
 
+def _migrate_through_v5_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Apply migrations 1..5 only, stopping short of v6 (which drops `history`).
+
+    Tests that exercise v5's `history`-reading internals re-invoked directly
+    cannot tolerate v6 having dropped the table. Stopping at v5 keeps those
+    tests focused on v5 semantics.
+    """
+    full = list(migrations_mod.MIGRATIONS)
+    through_v5 = [m for m in full if m.version <= 5]
+    monkeypatch.setattr(migrations_mod, "MIGRATIONS", through_v5)
+    run_migrations(tmp_path, dim=DIM)
+    return tmp_path / SQLITE_FILENAME
+
+
 def _insert_article(
     conn: sqlite3.Connection,
     *,
@@ -181,11 +195,13 @@ def test_v5_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Re-running migrations after v5 lands produces no further work, and a
-    direct re-invocation of `_apply_v5_sqlite` writes zero rows and logs no
-    warnings."""
+    """A direct re-invocation of `_apply_v5_sqlite` writes zero rows and logs no
+    warnings. Scoped to v5 only because v6 drops the `history` table that
+    `_apply_v5_sqlite` reads via its rule subqueries.
+    """
+    # Apply v1..v5 (stop before v6 so `history` is still present for the
+    # direct `_apply_v5_sqlite` re-invocation below).
     sqlite_path = _migrate_to_v4(tmp_path, monkeypatch)
-
     pre = sqlite3.connect(str(sqlite_path))
     try:
         _insert_article(
@@ -207,6 +223,8 @@ def test_v5_is_idempotent(
     finally:
         pre.close()
 
+    through_v5 = [m for m in migrations_mod.MIGRATIONS if m.version <= 5]
+    monkeypatch.setattr(migrations_mod, "MIGRATIONS", through_v5)
     run_migrations(tmp_path, dim=DIM)
     assert run_migrations(tmp_path, dim=DIM) == []
 

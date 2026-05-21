@@ -49,6 +49,14 @@ def _seed(store: MetadataStore, status: str, aid: str = "a" * 32) -> str:
     return aid
 
 
+def _audit_ops(store: MetadataStore, article_id: str) -> list[str]:
+    rows = store.conn.execute(
+        "SELECT op FROM articles_audit WHERE article_id = ? ORDER BY id ASC",
+        (article_id,),
+    ).fetchall()
+    return [r["op"] for r in rows]
+
+
 def test_pending_to_recommended(components: Components, store: MetadataStore) -> None:
     aid = _seed(store, "pending")
     transition(
@@ -60,11 +68,8 @@ def test_pending_to_recommended(components: Components, store: MetadataStore) ->
         recommend_category="A-urgent:safety",
     )
     assert store.get_article(aid).status == "recommended"  # type: ignore[union-attr]
-    history = store.get_history(aid)
-    assert len(history) == 1
-    assert history[0]["from_status"] == "pending"
-    assert history[0]["to_status"] == "recommended"
-    assert history[0]["actor"] == "recommender"
+    # INSERT (seed) + UPDATE (transition).
+    assert _audit_ops(store, aid) == ["INSERT", "UPDATE"]
 
 
 def test_pending_to_rejected(components: Components, store: MetadataStore) -> None:
@@ -120,7 +125,9 @@ def test_user_actor_rejected_on_recommender_edges(
         transition(components, aid, "recommended", "user")
     with pytest.raises(IllegalTransitionError):
         transition(components, aid, "rejected", "user")
-    assert store.get_history(aid) == []
+    # Forbidden transitions raised before any UPDATE landed: only the
+    # seed INSERT audit row exists.
+    assert _audit_ops(store, aid) == ["INSERT"]
 
 
 def test_recommender_actor_rejected_on_user_edges(
@@ -262,12 +269,21 @@ def test_rejected_to_pending_by_user(components: Components, store: MetadataStor
     assert row.status == "pending"
     assert row.reject_reason is None
     assert row.reject_note is None
-    # History records both edges in order: pending→rejected, rejected→pending.
-    history = store.get_history(aid)
-    assert len(history) == 2
-    assert (history[0]["from_status"], history[0]["to_status"]) == ("pending", "rejected")
-    assert (history[1]["from_status"], history[1]["to_status"]) == ("rejected", "pending")
-    assert history[1]["actor"] == "user"
+    # `articles_audit` records both edges in order: INSERT (seed) +
+    # two UPDATEs for the two transitions.
+    import json
+
+    rows = store.conn.execute(
+        "SELECT op, old_row, new_row FROM articles_audit WHERE article_id = ? ORDER BY id ASC",
+        (aid,),
+    ).fetchall()
+    assert [r["op"] for r in rows] == ["INSERT", "UPDATE", "UPDATE"]
+    first_old = json.loads(rows[1]["old_row"])
+    first_new = json.loads(rows[1]["new_row"])
+    assert (first_old["status"], first_new["status"]) == ("pending", "rejected")
+    second_old = json.loads(rows[2]["old_row"])
+    second_new = json.loads(rows[2]["new_row"])
+    assert (second_old["status"], second_new["status"]) == ("rejected", "pending")
 
 
 def test_rejected_to_pending_preserves_recommend_category(
@@ -362,24 +378,22 @@ def test_only_revive_edge_passes_clear_reject_signals_to_writer(
     claim and risk losing operator-visible state on edges they did
     not expect to be destructive.
     """
-    seen: list[tuple[str, str, str, bool]] = []
+    seen: list[tuple[str, str, bool]] = []
     real_transition_status = store.transition_status
 
     def spy(
         article_id,
         from_status,
         to_status,
-        actor,
         *,
         clear_reject_signals=False,
         **kwargs,
     ):
-        seen.append((from_status, to_status, actor, clear_reject_signals))
+        seen.append((from_status, to_status, clear_reject_signals))
         return real_transition_status(
             article_id,
             from_status,
             to_status,
-            actor,
             clear_reject_signals=clear_reject_signals,
             **kwargs,
         )
@@ -400,5 +414,5 @@ def test_only_revive_edge_passes_clear_reject_signals_to_writer(
     transition(components, a5, "rejected", "recommender", reject_reason="learn-triage:off-domain")
     transition(components, a5, "pending", "user")
 
-    edges_with_clear = [(frm, to, actor) for (frm, to, actor, clear) in seen if clear]
-    assert edges_with_clear == [("rejected", "pending", "user")]
+    edges_with_clear = [(frm, to) for (frm, to, clear) in seen if clear]
+    assert edges_with_clear == [("rejected", "pending")]

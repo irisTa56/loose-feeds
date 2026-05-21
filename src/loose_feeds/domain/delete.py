@@ -58,8 +58,8 @@ def delete_pending_article(components: Components, article_id: str) -> None:
 
     1. One atomic SQLite transaction inside
        `MetadataStore.delete_pending_article` does the status check, the
-       `excluded_urls` upsert, the `failed_entries` cleanup, the `history`
-       delete, and the `articles` delete. Raises `ArticleNotFoundError` /
+       `excluded_urls` upsert, the `failed_entries` cleanup, and the
+       `articles` delete. Raises `ArticleNotFoundError` /
        `WrongStatusForDeleteError` before any destructive write — both with
        the exclusion insert rolled back.
     2. LanceDB row delete. If this raises, the SQLite delete already

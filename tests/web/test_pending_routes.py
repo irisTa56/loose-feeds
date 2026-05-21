@@ -344,7 +344,7 @@ async def test_ui_pending_delete_non_pending_surfaces_stale_fragment(
     status verbatim so the operator understands why the action failed."""
     aid = "d" * 32
     _seed_article(app_state, aid=aid, url="https://x.test/d", source_id=None, fetched_at=1000)
-    app_state.components.meta.transition_status(aid, "pending", "recommended", "recommender")
+    app_state.components.meta.transition_status(aid, "pending", "recommended")
 
     resp = await client.post(f"/ui/pending/{aid}/delete")
     assert resp.status_code == 409

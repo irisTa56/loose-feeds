@@ -485,11 +485,24 @@ async def test_submit_url_revives_when_opted_in(
     assert row is not None
     assert row.status == "pending"
     assert row.reject_reason is None
-    # History records the revive edge so the operator can audit.
-    history = ok_components.meta.get_history(first.article_id)
-    assert history[-1]["from_status"] == "rejected"
-    assert history[-1]["to_status"] == "pending"
-    assert history[-1]["actor"] == "user"
+    # `articles_audit` records the revive edge so the operator can audit.
+    import json
+
+    rows = ok_components.meta.conn.execute(
+        "SELECT op, old_row, new_row FROM articles_audit WHERE article_id = ? ORDER BY id ASC",
+        (first.article_id,),
+    ).fetchall()
+    last = rows[-1]
+    assert last["op"] == "UPDATE"
+    old = json.loads(last["old_row"])
+    new = json.loads(last["new_row"])
+    assert old["status"] == "rejected"
+    assert new["status"] == "pending"
+    # The revive edge clears reject signals — REQ-1506's signature for
+    # the user-driven revive (state-pair plus both reject columns
+    # nulled).
+    assert new["reject_reason"] is None
+    assert new["reject_note"] is None
 
 
 async def test_submit_url_revive_does_not_refetch_body(

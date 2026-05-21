@@ -2,9 +2,9 @@
 
 Re-runs fetch + extract + embed against an already-ingested article id
 and upserts the result into LanceDB and the body-clock columns of
-SQLite. Status, summary, reason, history, and `published_at` are
-preserved by construction (the SQLite writer targets only
-`fetched_at` / `updated_at`).
+SQLite. Status, summary, `reject_reason`, `reject_note`,
+`recommend_category`, and `published_at` are preserved by construction
+(the SQLite writer targets only `fetched_at` / `updated_at`).
 
 Use case shape: an operator notices an article's body is wrong (an
 extractor regression, a paginated article whose first page is empty, a

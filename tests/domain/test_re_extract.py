@@ -135,8 +135,9 @@ async def test_re_extract_replaces_body_and_advances_clock(
     assert result.fetched_at > initial
     assert result.content_length > 0
 
-    # SQLite side: status unchanged, fetched_at advanced, no history row
-    # (re-extract is NOT a state-machine event).
+    # SQLite side: status unchanged, fetched_at advanced. The
+    # `articles_audit` UPDATE trigger captures the body-clock write but
+    # re-extract is NOT a state-machine event.
     row = components.meta.get_article(_TEST_ARTICLE_ID)
     assert row is not None
     assert row.status == "pending"

@@ -52,42 +52,47 @@ def test_canonical_url_unique(store: MetadataStore) -> None:
         store.insert_article(id="d" * 32, canonical_url="https://dup.test/", status="pending")
 
 
-def test_insert_does_not_append_history(store: MetadataStore) -> None:
+def _audit_count(store: MetadataStore, article_id: str) -> int:
+    cur = store.conn.execute(
+        "SELECT COUNT(*) AS n FROM articles_audit WHERE article_id = ?",
+        (article_id,),
+    )
+    row = cur.fetchone()
+    return int(row["n"]) if row else 0
+
+
+def test_insert_produces_audit_insert_row(store: MetadataStore) -> None:
     aid = "e" * 32
     store.insert_article(id=aid, canonical_url="https://h.test/", status="pending")
-    assert store.get_history(aid) == []
+    assert _audit_count(store, aid) == 1
 
 
-def test_transition_appends_history(store: MetadataStore) -> None:
+def test_transition_produces_audit_update_row(store: MetadataStore) -> None:
     aid = "e" * 32
     store.insert_article(id=aid, canonical_url="https://h.test/", status="pending")
     store.transition_status(
         aid,
         "pending",
         "recommended",
-        "recommender",
         summary="s",
         recommend_category="A-urgent:safety",
     )
     got = store.get_article(aid)
     assert got is not None and got.status == "recommended"
     assert got.summary == "s"
-    history = store.get_history(aid)
-    assert len(history) == 1
-    assert history[0]["from_status"] == "pending"
-    assert history[0]["to_status"] == "recommended"
-    assert history[0]["actor"] == "recommender"
+    # INSERT + UPDATE
+    assert _audit_count(store, aid) == 2
 
 
 def test_transition_stale_state_raises(store: MetadataStore) -> None:
     aid = "g" * 32
     store.insert_article(id=aid, canonical_url="https://s.test/", status="pending")
-    store.transition_status(aid, "pending", "recommended", "recommender")
+    store.transition_status(aid, "pending", "recommended")
     # Second call sees status="recommended", from_status="pending" no longer matches.
     with pytest.raises(StaleStateError):
-        store.transition_status(aid, "pending", "recommended", "recommender")
-    # No spurious history row appended.
-    assert len(store.get_history(aid)) == 1
+        store.transition_status(aid, "pending", "recommended")
+    # No spurious UPDATE audit row appended after the StaleStateError.
+    assert _audit_count(store, aid) == 2
 
 
 def test_list_by_status_orders_by_created_at(store: MetadataStore) -> None:
@@ -528,7 +533,6 @@ def test_transition_status_clear_reject_signals_nulls_columns(
         aid,
         "rejected",
         "rejected",
-        "recommender",
         reject_reason="learn-triage:off-domain",
         reject_note="stale",
     )
@@ -536,7 +540,7 @@ def test_transition_status_clear_reject_signals_nulls_columns(
     row = store.get_article(aid)
     assert row is not None and row.reject_reason == "learn-triage:off-domain"
     # Clear and transition.
-    store.transition_status(aid, "rejected", "pending", "user", clear_reject_signals=True)
+    store.transition_status(aid, "rejected", "pending", clear_reject_signals=True)
     row = store.get_article(aid)
     assert row is not None
     assert row.status == "pending"
@@ -558,7 +562,6 @@ def test_transition_status_clear_reject_signals_with_explicit_args_raises(
             aid,
             "rejected",
             "pending",
-            "user",
             reject_reason="anything",
             clear_reject_signals=True,
         )
@@ -567,7 +570,6 @@ def test_transition_status_clear_reject_signals_with_explicit_args_raises(
             aid,
             "rejected",
             "pending",
-            "user",
             reject_note="anything",
             clear_reject_signals=True,
         )

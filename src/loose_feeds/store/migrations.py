@@ -46,6 +46,17 @@ see that plan's `## 8. Deviations` for the rationale.
   IMMEDIATE` serializes the txn, and the re-read of `user_version`
   inside the txn makes the loser a no-op rather than a duplicate apply
   with stale `pending`.
+
+## Audit triggers and migrations
+
+Any `apply_sqlite` callback that adds, drops, or renames columns on
+`articles` MUST call `install_articles_audit_triggers(conn)` as its
+final step (PAT-1501). The helper re-derives the three audit triggers
+from the current `PRAGMA table_info(articles)` so they reference the
+post-migration column set. Migrations that do not touch `articles`
+(e.g., `feeds`-only) do not need to call it. v6 itself does not add,
+drop, or rename `articles` columns — it installs the triggers for the
+first time as the audit mechanism's bootstrap.
 """
 
 from __future__ import annotations
@@ -358,6 +369,78 @@ def _apply_v5_sqlite(conn: sqlite3.Connection) -> None:
         )
 
 
+# --- v6: trigger-driven `articles_audit`; drop legacy `history` ---
+
+
+_V6_AUDIT_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS articles_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    article_id TEXT NOT NULL,
+    op TEXT NOT NULL CHECK (op IN ('INSERT','UPDATE','DELETE')),
+    at INTEGER NOT NULL,
+    old_row TEXT,
+    new_row TEXT
+)
+"""
+
+
+def _apply_v6_sqlite(conn: sqlite3.Connection) -> None:
+    """Install trigger-driven `articles_audit` and drop the legacy `history` table.
+
+    REQ-1500 / REQ-1501 / REQ-1503 / REQ-1504 / REQ-1508. DO NOT EDIT
+    after landing.
+
+    Order is load-bearing:
+
+    1. Create `articles_audit` (the trigger target).
+    2. Create supporting indices.
+    3. Re-derive triggers from the current `articles` column list.
+    4. Baseline-snapshot existing `articles` rows into `articles_audit`
+       so the audit table starts non-empty and reflects current state
+       (REQ-1504). The baseline INSERT writes to `articles_audit`, not
+       to `articles`, so it does NOT re-fire the triggers regardless of
+       install order. `WHERE NOT EXISTS (SELECT 1 FROM articles_audit)`
+       guards against double-baselining on direct re-entry (the runner's
+       `user_version` recheck guards the public entry point, so this
+       branch is reachable only via direct `_apply_v6_sqlite` calls).
+       Each baseline row's `at` is the pre-existing `articles.created_at`
+       so forensic queries against the pre-cutover dataset retain
+       per-row ingest timing (rather than collapsing every baseline row
+       onto the migration-time wall-clock second).
+    5. Drop `history`. Last so any earlier failure aborts the v6
+       transaction with `history` intact.
+
+    The local import of `audit` avoids a module-load cycle through
+    `state_machine` -> `components` -> `store`.
+    """
+    from loose_feeds.store.audit import (
+        articles_column_list,
+        install_articles_audit_triggers,
+    )
+
+    conn.execute(_V6_AUDIT_TABLE_DDL)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_articles_audit_article ON articles_audit(article_id)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_audit_at ON articles_audit(at)")
+
+    install_articles_audit_triggers(conn)
+
+    columns = articles_column_list(conn)
+    if columns:
+        new_args = ", ".join(f"'{col}', {col}" for col in columns)
+        conn.execute(
+            f"""
+            INSERT INTO articles_audit (article_id, op, at, old_row, new_row)
+            SELECT id, 'INSERT', created_at, NULL, json_object({new_args})
+            FROM articles
+            WHERE NOT EXISTS (SELECT 1 FROM articles_audit)
+            """
+        )
+
+    conn.execute("DROP TABLE IF EXISTS history")
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -399,6 +482,12 @@ MIGRATIONS: list[Migration] = [
         version=5,
         description="split articles.reason into recommend_category / reject_reason / reject_note",
         apply_sqlite=_apply_v5_sqlite,
+        apply_lance=None,
+    ),
+    Migration(
+        version=6,
+        description="install articles_audit (triggers + baseline snapshot); drop history table",
+        apply_sqlite=_apply_v6_sqlite,
         apply_lance=None,
     ),
 ]

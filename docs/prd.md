@@ -64,7 +64,7 @@ The external recommender is intentionally out-of-process: Loose Feeds owns deter
 ### 5.1 Ingest job
 
 Async job inside the server, on a fixed interval and via `POST /api/jobs/ingest`.
-Steps: fetch new entries → extract main content → embed → persist to LanceDB (vector + extracted body) + SQLite (relational metadata only) with `status=pending`. Article body text lives in LanceDB alongside its vector; SQLite holds relational metadata, status, history, and summaries only.
+Steps: fetch new entries → extract main content → embed → persist to LanceDB (vector + extracted body) + SQLite (relational metadata only) with `status=pending`. Article body text lives in LanceDB alongside its vector; SQLite holds relational metadata, status, feedback signals, summaries, and an `articles_audit` write log only.
 Summaries are *not* generated here; the recommender produces them later in the same LLM turn as the recommend / reject decision.
 
 **Discovery layers.** `discover_site` walks the following fallbacks in order, attempting layer N only when layer N-1 produced zero validated candidates:
@@ -167,7 +167,7 @@ The same URL submitted twice does not create a duplicate row; deduplication uses
 ## 6. Non-Functional Requirements
 
 - **Runtime**: macOS (Apple Silicon), launchd-resident; not assumed to be 24/7.
-- **Storage**: a few GB locally — LanceDB for vectors, SQLite for metadata, state, history, and recommender-written summaries / reasons.
+- **Storage**: a few GB locally — LanceDB for vectors, SQLite for metadata, state, write audit, and recommender-written summaries / feedback signals.
 - **Access control**: private network only (e.g. Tailscale Personal); not publicly exposed.
 - **LLM providers**: OpenAI is excluded.
   - Embeddings: the `Embedder` interface is satisfied by a single backend, [Voyage AI `voyage-3`](https://docs.voyageai.com/docs/embeddings) (1024-dim native, 32k input context). The local `sentence-transformers` path was removed because the in-process model footprint on a 16 GB MacBook Air interfered with desktop use.

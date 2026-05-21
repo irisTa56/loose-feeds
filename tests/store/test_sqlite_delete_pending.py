@@ -2,10 +2,11 @@
 
 Covers the SQL primitive's contract: pending happy path, missing id,
 wrong-status branches, plus the cross-table invariants (excluded_urls
-upsert, failed_entries cleanup, history delete). The "no exclusion on
-status-mismatch raise" cases pin the atomicity of the single transaction —
-if the exclusion insert were not in the same transaction as the SELECT
-status check, a `status='recommended'` URL would silently get excluded.
+upsert, failed_entries cleanup, articles_audit DELETE trigger). The
+"no exclusion on status-mismatch raise" cases pin the atomicity of the
+single transaction — if the exclusion insert were not in the same
+transaction as the SELECT status check, a `status='recommended'` URL
+would silently get excluded.
 """
 
 from collections.abc import Iterator
@@ -32,15 +33,25 @@ def store(tmp_path: Path) -> Iterator[MetadataStore]:
         s.close()
 
 
-def test_delete_pending_removes_row_history_and_records_exclusion(store: MetadataStore) -> None:
+def _audit_ops(store: MetadataStore, article_id: str) -> list[str]:
+    rows = store.conn.execute(
+        "SELECT op FROM articles_audit WHERE article_id = ? ORDER BY id ASC",
+        (article_id,),
+    ).fetchall()
+    return [r["op"] for r in rows]
+
+
+def test_delete_pending_removes_row_and_records_exclusion(store: MetadataStore) -> None:
     aid = "a" * 32
     store.insert_article(id=aid, canonical_url="https://x.test/a", status="pending")
-    assert store.get_history(aid) == []
+    # INSERT trigger fired once.
+    assert _audit_ops(store, aid) == ["INSERT"]
 
     store.delete_pending_article(aid, "reason-x")
 
     assert store.get_article(aid) is None
-    assert store.get_history(aid) == []
+    # DELETE trigger appended an audit row capturing the removed state.
+    assert _audit_ops(store, aid) == ["INSERT", "DELETE"]
     assert store.is_excluded("https://x.test/a") is True
     exclusions = store.list_exclusions()
     assert len(exclusions) == 1
@@ -70,13 +81,14 @@ def test_delete_pending_missing_id_raises_and_creates_no_exclusion(store: Metada
 
 def test_delete_pending_wrong_status_raises_and_rolls_back(store: MetadataStore) -> None:
     """Atomicity: a `status='recommended'` row must NOT get its URL excluded
-    or its history wiped just because the operator tried to delete it.
+    just because the operator tried to delete it.
     """
     aid = "d" * 32
     canon = "https://x.test/d"
     store.insert_article(id=aid, canonical_url=canon, status="pending")
-    store.transition_status(aid, "pending", "recommended", "recommender", summary="s")
-    assert len(store.get_history(aid)) == 1
+    store.transition_status(aid, "pending", "recommended", summary="s")
+    # INSERT + UPDATE for the transition.
+    assert _audit_ops(store, aid) == ["INSERT", "UPDATE"]
 
     with pytest.raises(WrongStatusForDeleteError) as exc_info:
         store.delete_pending_article(aid, "r")
@@ -86,7 +98,8 @@ def test_delete_pending_wrong_status_raises_and_rolls_back(store: MetadataStore)
     got = store.get_article(aid)
     assert got is not None
     assert got.status == "recommended"
-    assert len(store.get_history(aid)) == 1
+    # No DELETE audit row recorded — the SELECT-status guard raised first.
+    assert _audit_ops(store, aid) == ["INSERT", "UPDATE"]
     assert store.is_excluded(canon) is False
     assert store.list_exclusions() == []
 
@@ -95,10 +108,10 @@ def test_delete_pending_interested_status_raises_and_rolls_back(store: MetadataS
     aid = "e" * 32
     canon = "https://x.test/e"
     store.insert_article(id=aid, canonical_url=canon, status="pending")
-    store.transition_status(aid, "pending", "recommended", "recommender")
-    store.transition_status(aid, "recommended", "interested", "user")
-    history_before = store.get_history(aid)
-    assert len(history_before) == 2
+    store.transition_status(aid, "pending", "recommended")
+    store.transition_status(aid, "recommended", "interested")
+    ops_before = _audit_ops(store, aid)
+    assert ops_before == ["INSERT", "UPDATE", "UPDATE"]
 
     with pytest.raises(WrongStatusForDeleteError):
         store.delete_pending_article(aid, "r")
@@ -106,5 +119,5 @@ def test_delete_pending_interested_status_raises_and_rolls_back(store: MetadataS
     got = store.get_article(aid)
     assert got is not None
     assert got.status == "interested"
-    assert store.get_history(aid) == history_before
+    assert _audit_ops(store, aid) == ops_before
     assert store.is_excluded(canon) is False

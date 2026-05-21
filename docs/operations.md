@@ -11,7 +11,7 @@ Default `data_dir` is `~/Library/Application Support/loose-feeds`, override with
 | Path | Purpose |
 | --- | --- |
 | `<data_dir>/sites.toml` | Feed list (operator-edited). Override path with `LOOSE_FEEDS_SITES_TOML_PATH`. |
-| `<data_dir>/loose-feeds.db` | SQLite metadata: articles, history, feed ETag / Last-Modified state. |
+| `<data_dir>/loose-feeds.db` | SQLite metadata: articles, articles_audit (write log), feed ETag / Last-Modified state. |
 | `<data_dir>/vectors.lance` | LanceDB directory holding embedding vectors. |
 
 Both stores are created on first launch via [`src/loose_feeds/store/migrations.py`](../src/loose_feeds/store/migrations.py), which is also the authoritative location for forward-only schema changes (see [`plan/feature-schema-migration-infra-1.md`](../plan/feature-schema-migration-infra-1.md)).
@@ -236,7 +236,7 @@ So the system **self-heals** on the first ingest tick after the upgrade — the 
 
 ### Re-extracting an article
 
-`POST /api/articles/{id}/re-extract` re-runs fetch + extract + embed against an existing article and overwrites the body + vector in place. The article's `status`, `summary`, `reason`, and history are preserved by construction.
+`POST /api/articles/{id}/re-extract` re-runs fetch + extract + embed against an existing article and overwrites the body + vector in place. The article's `status`, `summary`, `reject_reason`, and feedback signals are preserved by construction; the `refresh_article_body` write itself is captured in `articles_audit` via the UPDATE trigger.
 
 Use it to back-apply quality improvements (a new flag, an extractor fix) to existing rows without losing user decisions. The pending UI surfaces a Re-extract button per row.
 

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from loose_feeds.store.audit import install_articles_audit_triggers
+
 # Failure kinds recorded by the ingest pipeline at each of the five
 # `_Outcome.FAILED`-return sites. Exported so callers (pipeline) and the
 # store agree on the value set without relying on string conventions.
@@ -177,6 +179,10 @@ class MetadataStore:
     `path.parent` before constructing this store. The store assumes the DB
     file is already at `BASELINE_VERSION` (or later) and does not bootstrap
     schema itself.
+
+    Audit triggers (PAT-1500) are installed on every store instantiation;
+    if `articles` is absent (caller forgot migrations), the install is a
+    no-op and the next post-migration store will heal it.
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -199,6 +205,11 @@ class MetadataStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
+        # Re-derive `articles_audit` triggers on every store instantiation
+        # (PAT-1501). Belt-and-suspenders for future migrations that add
+        # columns and forget to call the helper; no-op when `articles` is
+        # absent (REQ-1502), so safe against pre-migration test fixtures.
+        install_articles_audit_triggers(self._conn)
 
     def close(self) -> None:
         self._conn.close()
@@ -308,7 +319,6 @@ class MetadataStore:
         article_id: str,
         from_status: str,
         to_status: str,
-        actor: str,
         *,
         summary: str | None = None,
         recommend_category: str | None = None,
@@ -316,11 +326,12 @@ class MetadataStore:
         reject_note: str | None = None,
         clear_reject_signals: bool = False,
     ) -> None:
-        """Atomically update status and append history.
+        """Atomically update article status with optimistic concurrency.
 
         Raises StaleStateError if the row's current status no longer matches
-        from_status (concurrent transition). History is only appended when the
-        UPDATE matched a row.
+        from_status (concurrent transition). The UPDATE is captured by the
+        `articles_audit` trigger (PAT-1500); actor / intent is recoverable
+        from the resulting diff per the forensic recipe in `store/audit.py`.
 
         `summary`, `recommend_category`, `reject_reason`, and `reject_note`
         each follow the "set when provided, leave alone when None" idiom.
@@ -365,29 +376,23 @@ class MetadataStore:
                 raise StaleStateError(
                     f"article {article_id!r} not in expected status {from_status!r}"
                 )
-            self._conn.execute(
-                """
-                INSERT INTO history (article_id, from_status, to_status, actor, at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (article_id, from_status, to_status, actor, now),
-            )
 
     def refresh_article_body(self, article_id: str, fetched_at: int) -> None:
         """Update `fetched_at` and `updated_at` only — used by `re_extract`.
 
-        REQ-924 + PAT-001: this writer is deliberately named distinctly from
-        `transition_status`, the state-machine writer. The four allowed
-        state-machine edges all mutate `status`; a body refresh from
-        `domain/re_extract.py::re_extract` deliberately does NOT change
-        status (or summary, reason, history, published_at). Routing it
-        through `transition_status` would either smuggle a status="..."
-        parameter we never want to vary or violate the "all `updated_at`
-        mutations route through the state machine" invariant.
+        REQ-924 + PAT-902: this writer is deliberately named distinctly
+        from `transition_status`, the state-machine writer. The five
+        allowed state-machine edges all mutate `status`; a body refresh
+        from `domain/re_extract.py::re_extract` deliberately does NOT
+        change status (or summary, feedback signals, published_at).
+        Routing it through `transition_status` would smuggle a
+        status="..." parameter we never want to vary.
 
         A separate verb keeps that boundary explicit. Future readers
         scanning for status-changing writes can grep `transition_status`
-        and trust that re-extract is not hiding under it.
+        and trust that re-extract is not hiding under it. The UPDATE
+        itself is captured by the `articles_audit` trigger (PAT-1500)
+        so the body-clock write is observable, not invisible.
 
         Raises:
             ArticleNotFoundError: row with `article_id` does not exist.
@@ -405,7 +410,9 @@ class MetadataStore:
 
         Inside one transaction: verify the row is `pending`, insert an
         `excluded_urls` row, clear any colocated `failed_entries` row, then
-        delete history and article rows.
+        delete the article row. The article DELETE fires the
+        `articles_audit` DELETE trigger (PAT-1500), so the forensic trail
+        survives the row removal.
 
         Order is load-bearing — see `plan/feature-pending-delete-ui-1.md`
         TASK-001 and RISK-101. The exclusion insert and the article delete
@@ -453,21 +460,9 @@ class MetadataStore:
                 (canonical_url,),
             )
             self._conn.execute(
-                "DELETE FROM history WHERE article_id = ?",
-                (article_id,),
-            )
-            self._conn.execute(
                 "DELETE FROM articles WHERE id = ?",
                 (article_id,),
             )
-
-    def get_history(self, article_id: str) -> list[dict[str, Any]]:
-        cur = self._conn.execute(
-            "SELECT from_status, to_status, actor, at FROM history "
-            "WHERE article_id = ? ORDER BY id ASC",
-            (article_id,),
-        )
-        return [dict(r) for r in cur.fetchall()]
 
     def get_feed_state(self, site_id: str) -> FeedState | None:
         cur = self._conn.execute("SELECT * FROM feeds WHERE site_id = ?", (site_id,))

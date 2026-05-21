@@ -97,7 +97,7 @@ def test_delete_pending_wrong_status_does_not_touch_vector(components: Component
     aid = "d" * 32
     url = "https://x.test/d"
     _seed_pending(components, aid=aid, url=url, content="body")
-    components.meta.transition_status(aid, "pending", "recommended", "recommender")
+    components.meta.transition_status(aid, "pending", "recommended")
 
     calls: list[str] = []
     real_delete = components.vector.delete

@@ -11,7 +11,6 @@ from pydantic import ValidationError
 from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import article_id_for
 from loose_feeds.mcp.server import (
-    MAX_EXCLUDE_IDS,
     build_mcp_server,
     create_anchor_impl,
     delete_anchor_impl,
@@ -810,7 +809,7 @@ async def test_search_articles_still_emits_summary(
 
 
 # ---------------------------------------------------------------------------
-# exclude_ids — REQ-1200 / REQ-1203 / REQ-1204 / REQ-1205 / REQ-1208
+# cursor — REQ-1600 / REQ-1601 / REQ-1604 / REQ-1605 / REQ-1606 / REQ-1608
 # ---------------------------------------------------------------------------
 
 
@@ -829,216 +828,359 @@ def _seed_pending_at(components: Components, n: int, created_at: int) -> str:
     return aid
 
 
-def test_list_pending_articles_excludes_ids_in_none_strategy(
+def _drain_pass(
     components: Components,
-) -> None:
-    ids = [_seed_pending_at(components, i, created_at=10 + i) for i in range(8)]
-    r1 = list_pending_articles_impl(components, limit=3, prefilter_strategy="none")
-    seen = {it["id"] for it in r1["items"]}
-    assert len(seen) == 3
-    r2 = list_pending_articles_impl(
-        components,
-        limit=3,
-        prefilter_strategy="none",
-        exclude_ids=list(seen),
-    )
-    returned2 = {it["id"] for it in r2["items"]}
-    assert returned2 & seen == set()
-    assert len(r2["items"]) == 3
-
-    # Drain the pool to surface the REQ-1204 termination signal.
-    accumulated = set(seen) | returned2
-    r3 = list_pending_articles_impl(
-        components,
-        limit=3,
-        prefilter_strategy="none",
-        exclude_ids=list(accumulated),
-    )
-    accumulated |= {it["id"] for it in r3["items"]}
-    r4 = list_pending_articles_impl(
-        components,
-        limit=3,
-        prefilter_strategy="none",
-        exclude_ids=list(accumulated),
-    )
-    # Pool of 8 drained over four calls — last call yields < limit (the
-    # termination signal). The exact prior-call sizes are not pinned because
-    # this loop is the documented termination contract, not a fixed-cadence
-    # protocol.
-    assert len(r4["items"]) < 3
-    # No id appears twice across the whole iteration.
-    assert len({it["id"] for it in r1["items"]}) + len({it["id"] for it in r2["items"]}) + len(
-        {it["id"] for it in r3["items"]}
-    ) + len({it["id"] for it in r4["items"]}) == len(ids)
-
-
-def test_list_pending_articles_rejects_oversized_exclude_ids(
-    components: Components,
-) -> None:
-    too_many = [aid_hex(i) for i in range(MAX_EXCLUDE_IDS + 1)]
-    with pytest.raises(ValueError, match=f"MAX_EXCLUDE_IDS={MAX_EXCLUDE_IDS}"):
-        list_pending_articles_impl(components, exclude_ids=too_many)
-
-
-def test_list_pending_articles_rejects_malformed_exclude_ids(
-    components: Components,
-) -> None:
-    with pytest.raises(ValueError, match="invalid article id"):
-        list_pending_articles_impl(components, exclude_ids=["not-a-valid-id"])
-
-
-def test_list_pending_articles_accepts_duplicate_exclude_ids_under_cap(
-    components: Components,
-) -> None:
-    """REQ-1208: dedupe by set semantics — the cap is on raw length, not unique count."""
-    target = _seed_pending_at(components, 1, created_at=10)
-    _seed_pending_at(components, 2, created_at=20)
-    duped = [target] * (MAX_EXCLUDE_IDS - 1)
-    r_dup = list_pending_articles_impl(
-        components,
-        prefilter_strategy="none",
-        exclude_ids=duped,
-    )
-    r_one = list_pending_articles_impl(
-        components,
-        prefilter_strategy="none",
-        exclude_ids=[target],
-    )
-    ids_dup = {it["id"] for it in r_dup["items"]}
-    ids_one = {it["id"] for it in r_one["items"]}
-    assert target not in ids_dup
-    assert ids_dup == ids_one
-
-
-def test_list_pending_articles_termination_signal_with_pool_variation(
-    components: Components,
-) -> None:
-    """REQ-1204 termination under mid-iteration pool mutation."""
-    ids = [_seed_pending_at(components, i, created_at=10 + i) for i in range(30)]
-    accumulated: set[str] = set()
-    iterations = 0
-    while True:
-        iterations += 1
-        assert iterations < 100  # safety
+    *,
+    limit: int,
+    prefilter_strategy: str,
+) -> tuple[list[set[str]], list[str]]:
+    """Iterate `list_pending_articles_impl` to drain. Returns per-page id
+    sets and the per-page emitted `cursor` values."""
+    page_ids: list[set[str]] = []
+    cursors: list[str] = []
+    cursor = ""
+    for _ in range(200):  # safety
         r = list_pending_articles_impl(
-            components,
-            limit=10,
-            prefilter_strategy="none",
-            exclude_ids=list(accumulated),
+            components, limit=limit, prefilter_strategy=prefilter_strategy, cursor=cursor
         )
-        batch = {it["id"] for it in r["items"]}
-        # No duplicates across iterations.
-        assert batch & accumulated == set()
-        accumulated |= batch
-        if len(r["items"]) < 10:
-            if iterations == 1:
-                # No termination signal yet — mutate pool and continue.
-                mutated_id = ids[0]
-                components.meta.conn.execute(
-                    "UPDATE articles SET status='interested' WHERE id = ?",
-                    (mutated_id,),
-                )
-                components.meta.conn.commit()
-                accumulated.discard(mutated_id)
-                _seed_pending_at(components, 9999, created_at=10_000)
-                continue
-            break
-        # Between iterations 1 and 2, transition one excluded id to interested
-        # (which should NOT cause it to re-appear because it is in accumulated
-        # and its status is no longer pending) and ingest a new pending row.
-        if iterations == 1:
-            mutated_id = next(iter(accumulated))
-            components.meta.conn.execute(
-                "UPDATE articles SET status='interested' WHERE id = ?",
-                (mutated_id,),
-            )
-            components.meta.conn.commit()
-            new_id = _seed_pending_at(components, 9999, created_at=10_000)
-            assert new_id not in accumulated
-    # Final iteration's `len(items) < limit` is the only termination signal.
-    # New pending row was reachable (it sits in accumulated by now).
-    assert aid_hex(9999) in accumulated
-
-
-async def test_list_pending_articles_exclude_ids_schema_is_flat_array(
-    server_and_components: tuple[FastMCP, Components],
-) -> None:
-    """REQ-1400: the wire schema for `exclude_ids` is a flat array — no
-    `anyOf`, no `null`. Clients that do not walk `anyOf` (e.g. Claude
-    Desktop, the Cowork harness) require this shape to recognise the
-    parameter as an array."""
-    mcp, _ = server_and_components
-    tool = await mcp.get_tool("list_pending_articles")
-    schema = tool.parameters["properties"]["exclude_ids"]
-    assert "anyOf" not in schema
-    assert schema["type"] == "array"
-    assert schema["items"]["type"] == "string"
+        page_ids.append({it["id"] for it in r["items"]})
+        cursors.append(r["cursor"])
+        if r["cursor"] == "":
+            return page_ids, cursors
+        cursor = r["cursor"]
+    raise AssertionError("drain did not terminate within safety budget")
 
 
 @pytest.mark.parametrize("prefilter_strategy", ["none", "vector_topk"])
-async def test_list_pending_articles_omit_and_empty_exclude_ids_equivalent(
-    server_and_components: tuple[FastMCP, Components],
-    prefilter_strategy: str,
+def test_list_pending_articles_cursor_full_pass_no_duplicates(
+    components: Components, prefilter_strategy: str
 ) -> None:
-    """REQ-1404: omitting `exclude_ids` and passing `[]` produce the same
-    structured payload across every dispatched `prefilter_strategy`. The
-    `hybrid` strategy is intentionally not parametrised because the runtime
-    guard rejects it before the equivalence point.
-
-    `vector_topk` seeds `HISTORY_THRESHOLD` `interested` rows so the call
-    reaches the centroid + anchor codepath (`vector_topk_single_centroid`)
-    rather than silently falling back to `vector_topk_fallback_history` —
-    the centroid path is where `exclude_ids` plumbing is most invasive
-    (PAT-803) and the equivalence has to hold there too.
-    """
-    from loose_feeds.domain.prefilter import HISTORY_THRESHOLD
-
-    mcp, components = server_and_components
-    dim = FakeEmbedder.dim
-    if prefilter_strategy == "vector_topk":
-        for i in range(HISTORY_THRESHOLD):
-            aid = aid_hex(i)
-            components.meta.insert_article(
-                id=aid, canonical_url=f"https://t/{aid}", status="interested"
-            )
-            components.vector.upsert(
-                aid,
-                axis_unit_vector(i, axis=0, dim=dim, perturb=0.01 + i * 0.001),
-                1,
-                content=None,
-            )
-    for i in range(3):
-        pid = _seed_pending_at(components, 500 + i, created_at=10 + i)
-        if prefilter_strategy == "vector_topk":
-            components.vector.upsert(
-                pid, axis_unit_vector(500 + i, axis=0, dim=dim), 1, content=None
-            )
-    omit = await mcp.call_tool("list_pending_articles", {"prefilter_strategy": prefilter_strategy})
-    empty = await mcp.call_tool(
-        "list_pending_articles",
-        {"prefilter_strategy": prefilter_strategy, "exclude_ids": []},
-    )
-    assert omit.structured_content == empty.structured_content
-    if prefilter_strategy == "vector_topk":
-        # Guard against the test silently regressing to the fallback path —
-        # the original bug was that the equivalence was only verified at
-        # `vector_topk_fallback_history`, leaving the centroid + anchor plumbing
-        # untested.
-        assert omit.structured_content is not None
-        assert omit.structured_content["strategy_applied"] != "vector_topk_fallback_history"
+    """REQ-1600 / REQ-1608: cursor iteration drains the pool without
+    duplicates and terminates with `cursor == ""`."""
+    n = 130
+    seeded = {_seed_pending_at(components, i, created_at=10 + i) for i in range(n)}
+    page_ids, cursors = _drain_pass(components, limit=50, prefilter_strategy=prefilter_strategy)
+    union: set[str] = set()
+    total = 0
+    for batch in page_ids:
+        assert batch & union == set()  # no duplicates across pages
+        union |= batch
+        total += len(batch)
+    assert total == len(union)
+    assert union == seeded
+    assert cursors[-1] == ""
+    # All earlier pages returned a non-empty cursor.
+    for c in cursors[:-1]:
+        assert c != ""
 
 
-def test_list_pending_articles_impl_empty_list_equivalent_to_none(
+def test_list_pending_articles_cursor_handles_mid_pass_mutation(
     components: Components,
 ) -> None:
-    """REQ-1401: the impl collapses `exclude_ids=[]` and `exclude_ids=None`
-    to the same code path. Locks the property so a future refactor that
-    adds an `is None` branch must mirror the `[]` path."""
+    """REQ-1605 bullets 1 and 2: mid-pass status transition and new ingest."""
+    ids = [_seed_pending_at(components, i, created_at=10 + i) for i in range(8)]
+    r1 = list_pending_articles_impl(components, limit=3, prefilter_strategy="none")
+    page1 = {it["id"] for it in r1["items"]}
+    pass_cursor = r1["cursor"]
+    assert pass_cursor != ""
+
+    # Transition one returned id to `interested` (out of pending).
+    transitioned = next(iter(page1))
+    components.meta.conn.execute(
+        "UPDATE articles SET status='interested' WHERE id = ?", (transitioned,)
+    )
+    components.meta.conn.commit()
+
+    # Ingest a new pending row.
+    new_id = _seed_pending_at(components, 9999, created_at=10_000)
+
+    # Track per-page batches so we can verify the transitioned id appears in
+    # exactly one page (page 1) — the prior assertion `seen == set(ids) -
+    # {x} | {new} | {x}` reduced to `set(ids) | {new}`, which trivially
+    # holds because `transitioned ∈ page1`. Counting per-page surfacing is
+    # the load-bearing check for REQ-1605 bullet 1.
+    page_batches: list[set[str]] = [page1]
+    cursor = pass_cursor
+    while cursor != "":
+        r = list_pending_articles_impl(
+            components, limit=3, prefilter_strategy="none", cursor=cursor
+        )
+        batch = {it["id"] for it in r["items"]}
+        page_batches.append(batch)
+        cursor = r["cursor"]
+
+    # Transitioned id appears exactly once (page 1 only) — never re-surfaces.
+    transition_pages = [i for i, b in enumerate(page_batches) if transitioned in b]
+    assert transition_pages == [0], (
+        f"transitioned id surfaced on pages {transition_pages}; expected only [0]"
+    )
+    # New pending row was reachable in the same pass.
+    union: set[str] = set()
+    for b in page_batches:
+        union |= b
+    assert new_id in union
+    # Every original id surfaced exactly once across the pass.
+    counts: dict[str, int] = {}
+    for b in page_batches:
+        for x in b:
+            counts[x] = counts.get(x, 0) + 1
+    assert max(counts.values()) == 1, f"some id surfaced twice: {counts}"
+    assert set(ids) <= union
+
+
+def test_list_pending_articles_cursor_handles_phase_change(
+    components: Components,
+) -> None:
+    """REQ-1605 bullet 3: phase flip mid-pass — cursor stays valid, no
+    duplicate ids across the flip, and post-flip pending items still
+    surface."""
+    from loose_feeds.domain.prefilter import HISTORY_THRESHOLD
+
+    dim = FakeEmbedder.dim
+
+    # Seed HISTORY_THRESHOLD - 1 interested rows (just below threshold).
+    interested_ids: list[str] = []
+    for i in range(HISTORY_THRESHOLD - 1):
+        aid = aid_hex(i)
+        components.meta.insert_article(
+            id=aid, canonical_url=f"https://t/{aid}", status="interested"
+        )
+        components.vector.upsert(
+            aid, axis_unit_vector(i, axis=0, dim=dim, perturb=0.01 + i * 0.001), 1, content=None
+        )
+        interested_ids.append(aid)
+
+    # Seed pending rows with vectors.
+    pending: list[str] = []
+    for i in range(20):
+        pid = _seed_pending_at(components, 500 + i, created_at=10 + i)
+        components.vector.upsert(pid, axis_unit_vector(500 + i, axis=0, dim=dim), 1, content=None)
+        pending.append(pid)
+
+    r1 = list_pending_articles_impl(
+        components, limit=5, prefilter_strategy="vector_topk", cursor=""
+    )
+    assert r1["strategy_applied"] == "vector_topk_fallback_history"
+    cursor = r1["cursor"]
+    assert cursor != ""
+    seen = {it["id"] for it in r1["items"]}
+
+    # Push one pending item to `interested` to cross HISTORY_THRESHOLD.
+    promote = pending[-1]
+    components.meta.conn.execute("UPDATE articles SET status='interested' WHERE id = ?", (promote,))
+    components.meta.conn.commit()
+    # Refresh centroid + add vector on the new interested axis (already
+    # there from earlier upsert). Invalidate centroid cache.
+    components.invalidate_centroid_cache()
+
+    # Continue draining under the new mode.
+    saw_post_flip_mode = False
+    while cursor != "":
+        r = list_pending_articles_impl(
+            components, limit=5, prefilter_strategy="vector_topk", cursor=cursor
+        )
+        batch = {it["id"] for it in r["items"]}
+        assert batch & seen == set()  # no duplicates across the flip
+        seen |= batch
+        if r["strategy_applied"] != "vector_topk_fallback_history":
+            saw_post_flip_mode = True
+        cursor = r["cursor"]
+
+    assert saw_post_flip_mode, "post-flip mode never surfaced in strategy_applied"
+    # Recall preservation: every pending row not promoted to interested
+    # surfaced at some point in the pass.
+    remaining_pending = set(pending) - {promote}
+    assert remaining_pending <= seen
+
+
+def test_list_pending_articles_cursor_unknown_raises_with_recovery_hint(
+    components: Components,
+) -> None:
+    """REQ-1606: well-formed but unregistered cursor → server-restart hint."""
+    _seed_pending_at(components, 1, created_at=10)
+    with pytest.raises(ValueError, match="server restarted"):
+        list_pending_articles_impl(components, cursor="deadbeef" * 4)
+
+
+@pytest.mark.parametrize(
+    "bad_cursor",
+    [
+        " ",
+        "x" * 32,  # 32 chars, non-hex
+        "a" * 16,  # hex but wrong length
+        "A" * 32,  # uppercase
+        "x" * 100,  # too long
+        "abcdef01" * 4 + " ",  # trailing whitespace
+    ],
+)
+def test_list_pending_articles_cursor_malformed_raises(
+    components: Components, bad_cursor: str
+) -> None:
+    """REQ-1606: shape pre-check rejects anything that is not exactly
+    32 lowercase hex chars."""
+    with pytest.raises(ValueError, match="cursor: malformed"):
+        list_pending_articles_impl(components, cursor=bad_cursor)
+
+
+def test_list_pending_articles_two_concurrent_passes_are_independent(
+    components: Components,
+) -> None:
+    """Two passes minted via separate `cursor=""` calls have disjoint
+    seen-sets; an item returned in pass A may still be returned in pass B."""
+    for i in range(4):
+        _seed_pending_at(components, i, created_at=10 + i)
+    a1 = list_pending_articles_impl(components, limit=2, prefilter_strategy="none", cursor="")
+    b1 = list_pending_articles_impl(components, limit=2, prefilter_strategy="none", cursor="")
+    a_ids = {it["id"] for it in a1["items"]}
+    b_ids = {it["id"] for it in b1["items"]}
+    # Both passes saw the same first-N rows.
+    assert a_ids == b_ids
+    # Cursors are distinct.
+    assert a1["cursor"] != b1["cursor"]
+    # Continue pass A; pass B's seen-set is untouched.
+    a2 = list_pending_articles_impl(
+        components, limit=2, prefilter_strategy="none", cursor=a1["cursor"]
+    )
+    a2_ids = {it["id"] for it in a2["items"]}
+    assert a2_ids & a_ids == set()
+    # Pass B can still re-return pass A's continuation rows because B's
+    # seen-set is independent.
+    b2 = list_pending_articles_impl(
+        components, limit=2, prefilter_strategy="none", cursor=b1["cursor"]
+    )
+    b2_ids = {it["id"] for it in b2["items"]}
+    assert b2_ids == a2_ids
+
+
+def test_list_pending_articles_zero_item_response_still_advances_pass(
+    components: Components,
+) -> None:
+    """REQ-1604: an empty-pool first call returns `cursor == ""` (drained)
+    and the registered pass survives the no-op extend."""
+    r = list_pending_articles_impl(components, prefilter_strategy="none", cursor="")
+    assert r["items"] == []
+    assert r["cursor"] == ""
+
+
+def test_list_pending_articles_mid_pass_drain_emits_empty_cursor_only_on_zero(
+    components: Components,
+) -> None:
+    """REQ-1608: the drain signal is `len(items) == 0`, NOT `len < limit`.
+
+    Construction: pool of 7 rows, `limit=5`. Page 1 returns 5, page 2 returns
+    2 (< limit but > 0 — must NOT emit `""`), page 3 returns 0 (drained,
+    emits `""`).
+    """
+    for i in range(7):
+        _seed_pending_at(components, i, created_at=10 + i)
+
+    page_ids, cursors = _drain_pass(components, limit=5, prefilter_strategy="none")
+    # Three pages: 5 + 2 + 0.
+    assert [len(p) for p in page_ids] == [5, 2, 0]
+    # Only the last page (the empty one) emits "".
+    assert cursors[-1] == ""
+    for c in cursors[:-1]:
+        assert c != ""
+    # The mid-pass page is the load-bearing case: < limit but > 0 must keep
+    # the cursor alive (the diff vs. the prior `< limit` rule).
+    assert 0 < len(page_ids[1]) < 5
+    assert cursors[1] != ""
+
+
+async def test_list_pending_articles_cursor_schema_is_flat_string(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1601: rendered FastMCP schema for `cursor` is a flat string with
+    `""` default — no `anyOf`, no `null`. The flat-string check is
+    asymmetric — `type` may be a list-of-types in some pydantic shapes
+    (`["string", "null"]`), so we assert both absence of `anyOf` AND that
+    `type` is the scalar string `"string"`, not a list containing it."""
+    mcp, _ = server_and_components
+    tool = await mcp.get_tool("list_pending_articles")
+    schema = tool.parameters["properties"]["cursor"]
+    assert "anyOf" not in schema
+    assert schema["type"] == "string"
+    assert not isinstance(schema["type"], list)
+    assert "null" not in repr(schema), f"schema leaked null: {schema!r}"
+    assert schema["default"] == ""
+
+
+def test_list_pending_articles_cursor_rejects_mid_pass_since_change(
+    components: Components,
+) -> None:
+    """`since` change mid-pass breaks the REQ-1608 drain proof — the
+    `none`-branch proof depends on the pool being the same `list_by_status`
+    window across calls. The registry pins `since` and refuses a continuation
+    call with a different value."""
+    _seed_pending_at(components, 1, created_at=10)
+    r1 = list_pending_articles_impl(components, limit=1, prefilter_strategy="none", since=5)
+    cursor = r1["cursor"]
+    assert cursor != ""
+    with pytest.raises(ValueError, match="since"):
+        list_pending_articles_impl(
+            components, limit=1, prefilter_strategy="none", since=100, cursor=cursor
+        )
+
+
+def test_list_pending_articles_cursor_rejects_mid_pass_strategy_change(
+    components: Components,
+) -> None:
+    """`prefilter_strategy` change mid-pass mixes incomparable candidate
+    pools — the seen-set built under `none` is meaningless against the
+    `vector_topk` candidate set. Refuse rather than silently degrade."""
+    _seed_pending_at(components, 1, created_at=10)
+    r1 = list_pending_articles_impl(components, limit=1, prefilter_strategy="none")
+    cursor = r1["cursor"]
+    assert cursor != ""
+    with pytest.raises(ValueError, match="prefilter_strategy"):
+        list_pending_articles_impl(
+            components, limit=1, prefilter_strategy="vector_topk", cursor=cursor
+        )
+
+
+def test_list_pending_articles_drops_pass_entry_on_drain(
+    components: Components,
+) -> None:
+    """RISK-1600: when the impl emits `cursor=""` (drained), the pass entry
+    is removed from the registry so empty-pool calls or end-of-pool calls
+    do not leak entries across the process lifetime."""
+    # Empty pool — first call drains immediately.
+    r = list_pending_articles_impl(components, prefilter_strategy="none")
+    assert r["cursor"] == ""
+    assert components.pass_registry.active_pass_count() == 0
+
+    # Non-empty pool, full drain leaves zero entries.
     for i in range(3):
         _seed_pending_at(components, i, created_at=10 + i)
-    none_result = list_pending_articles_impl(components, exclude_ids=None)
-    empty_result = list_pending_articles_impl(components, exclude_ids=[])
-    assert none_result == empty_result
+    cursor = ""
+    while True:
+        r = list_pending_articles_impl(
+            components, limit=2, prefilter_strategy="none", cursor=cursor
+        )
+        if r["cursor"] == "":
+            break
+        cursor = r["cursor"]
+    assert components.pass_registry.active_pass_count() == 0
+
+
+async def test_list_pending_articles_omit_and_empty_cursor_equivalent(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """Omitting `cursor` and passing `cursor=""` both start a fresh pass.
+    The cursor values themselves will differ (each call mints a new
+    `pass_id`), but the item lists must match."""
+    mcp, components = server_and_components
+    for i in range(3):
+        _seed_pending_at(components, 500 + i, created_at=10 + i)
+    omit = await mcp.call_tool("list_pending_articles", {})
+    empty = await mcp.call_tool("list_pending_articles", {"cursor": ""})
+    assert omit.structured_content is not None
+    assert empty.structured_content is not None
+    # `cursor` field differs (different pass_ids); items match.
+    assert omit.structured_content["items"] == empty.structured_content["items"]
+    assert (
+        omit.structured_content["strategy_applied"] == empty.structured_content["strategy_applied"]
+    )
 
 
 async def test_delete_anchor_tool_schema_rejects_non_int(

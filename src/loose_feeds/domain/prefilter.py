@@ -30,6 +30,7 @@ The `PrefilterApplied` Literal communicates cold-start gradation:
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Literal
 
@@ -644,7 +645,7 @@ def prefilter_vector_topk(
     *,
     limit: int,
     since: int | None,
-    exclude_ids: set[str] | None = None,
+    exclude_ids: AbstractSet[str] | None = None,
 ) -> tuple[list[PrefilterItem], PrefilterApplied]:
     """Single entry point for the `vector_topk` MCP strategy.
 

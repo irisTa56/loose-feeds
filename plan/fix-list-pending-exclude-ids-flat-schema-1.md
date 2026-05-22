@@ -115,3 +115,7 @@ This plan rewrites the closure-level signature in [`src/loose_feeds/mcp/server.p
 - [.claude/rules/plan-task-completion.md](../.claude/rules/plan-task-completion.md) — the `✅` glyph convention enforced on the task tables here and on the cross-linked parent plan.
 - [FastMCP 3.2.4 — `tool` decorator schema generation](https://github.com/jlowin/fastmcp) — source of the `anyOf`-on-`Optional` behaviour being patched around.
 - [pydantic — `Field(default_factory=...)`](https://docs.pydantic.dev/latest/concepts/fields/#default-values) — the API used to produce the flat-array schema.
+
+## Post-completion note
+
+The wire-level `exclude_ids` parameter this plan refined was subsequently removed entirely in [plan/feature-list-pending-cursor-1.md](feature-list-pending-cursor-1.md), replaced by a server-issued opaque `cursor: str`. The PAT-1400 flat-schema rule (closure-only edit, `Annotated[T, Field(default=...)]` keyword-only) is preserved and applied to `cursor` (REQ-1601). The internal `prefilter_vector_topk(exclude_ids=...)` primitive is preserved unchanged. Historical `✅` marks for this plan's tasks stay per `.claude/rules/plan-task-completion.md`.

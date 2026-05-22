@@ -16,6 +16,17 @@ from loose_feeds.config.settings import AppSettings
 
 
 def main() -> None:
+    # CON-1604 enforcement lives in `PassRegistry._check_owner_pid` rather
+    # than here. Earlier drafts of this entrypoint checked env vars
+    # (`WEB_CONCURRENCY` etc.), but `uvicorn.run(app, ...)` with an app
+    # object — the call shape below — ignores `WEB_CONCURRENCY` outright
+    # (uvicorn only consults it when invoked with `--workers` and an
+    # import string). So the env-var check would fire on a configuration
+    # that did not actually multi-worker, and pass through `uvicorn
+    # --workers N --factory` invocations that bypassed `main()`. The
+    # PID-recorded-at-construction check in PassRegistry fires on any
+    # forked child the moment it touches the registry, which is the
+    # correctness boundary we actually care about.
     logging.basicConfig(
         level=logging.INFO,
         # ISO 8601 local time with millisecond precision. `datefmt` strips the

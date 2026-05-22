@@ -1,3 +1,4 @@
+import re
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
@@ -13,6 +14,7 @@ from loose_feeds.domain.anchors import create_anchor as create_anchor_domain
 from loose_feeds.domain.anchors import delete_anchor as delete_anchor_domain
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
+from loose_feeds.domain.pass_registry import PassParameterMismatchError, UnknownPassError
 from loose_feeds.domain.prefilter import prefilter_vector_topk
 from loose_feeds.domain.reject_reason import (
     RecommenderRejectReason,
@@ -98,13 +100,15 @@ def _empty_prefilter_metadata() -> dict[str, Any]:
     }
 
 
-# REQ-1203: hard cap on the raw input length of `exclude_ids` so the wire
-# payload cost is bounded before parsing. Sized for the observed 530-item
-# recommender pass with headroom; at 32 chars/id this bounds the wire payload
-# at ~32 KB. Unlike `MAX_ANCHORS` (persistent global cap on a stored resource),
-# this is an ephemeral per-call input cap — the structural difference matters
-# when either is tuned.
-MAX_EXCLUDE_IDS: int = 1000
+# REQ-1606 / PAT-1600: `cursor` is server-minted (`uuid4().hex`) and must
+# match this shape exactly on subsequent calls. Whitespace, wrong length,
+# uppercase hex, and non-hex characters all fall under "malformed" so a
+# client-side typo cannot reach the registry-miss path that names "server
+# restarted" as the likely cause (REQ-1606 distinguishes the two cases).
+# `\A` / `\Z` are explicit even though the only use site is `fullmatch`,
+# so a refactor to `match` later cannot silently re-admit a "starts-with-
+# 32-hex" prefix.
+_CURSOR_SHAPE_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 
 
 # --- Tool implementations ---------------------------------------------------
@@ -122,7 +126,7 @@ def list_pending_articles_impl(
     limit: int = 50,
     since: int | None = None,
     prefilter_strategy: PrefilterStrategy = "none",
-    exclude_ids: list[str] | None = None,
+    cursor: str = "",
 ) -> dict[str, Any]:
     """Dispatch to the configured prefilter strategy.
 
@@ -132,32 +136,51 @@ def list_pending_articles_impl(
     HISTORY_THRESHOLD (REQ-703 / REQ-709). The recommender uses this to
     detect an unbounded response and adjust prompt budget.
 
-    `exclude_ids` (REQ-1200) is a caller-supplied list of article ids to
-    suppress from the response. Validation order: raw length capped at
-    `MAX_EXCLUDE_IDS` (REQ-1203, `ValueError`), then per-element
-    `validate_article_id` (REQ-1205, propagates unchanged), then `set(...)`
-    dedupe (REQ-1208). Applied uniformly across all `prefilter_strategy`
-    values and across every layer of `vector_topk` including the anchor
-    floor (REQ-1201 / REQ-1202).
-
-    Termination convention (REQ-1204): an item count strictly less than
-    `limit` means the candidate pool — for this client's exclusion set — is
-    drained. The response schema is NOT widened with `has_more` / `exhausted`.
+    `cursor` (REQ-1600) carries the server-side pass identity. `""` mints a
+    fresh pass and registers an empty seen-set; any non-empty value is
+    interpreted as an existing `pass_id` and its accumulated seen-set is
+    threaded into the prefilter's internal `exclude_ids` plumbing (REQ-1603,
+    preserved unchanged). At end of call the returned ids are registered
+    back into the seen-set (REQ-1604 — unconditional, including on empty
+    responses). The response carries a `cursor` field: `pass_id` if items
+    were returned (more may exist), `""` iff `len(items) == 0` (drained,
+    REQ-1608). Unknown `pass_id` → `ValueError("cursor: unknown pass_id
+    (server restarted?)")` so the SKILL retries with `""`. Malformed
+    cursor → `ValueError("cursor: malformed")`.
     """
-    if exclude_ids is not None and len(exclude_ids) > MAX_EXCLUDE_IDS:
-        raise ValueError(f"exclude_ids exceeds MAX_EXCLUDE_IDS={MAX_EXCLUDE_IDS}")
-    if exclude_ids:
-        for eid in exclude_ids:
-            validate_article_id(eid)
-    excluded: set[str] = set(exclude_ids or ())
+    if cursor == "":
+        pass_id = components.pass_registry.start_pass(
+            since=since, prefilter_strategy=prefilter_strategy
+        )
+        excluded: frozenset[str] = components.pass_registry.seen(
+            pass_id, since=since, prefilter_strategy=prefilter_strategy
+        )
+    else:
+        # Shape pre-check before the registry lookup so a client-side typo
+        # surfaces as "malformed" rather than "server restarted" (REQ-1606).
+        if _CURSOR_SHAPE_RE.fullmatch(cursor) is None:
+            raise ValueError("cursor: malformed")
+        pass_id = cursor
+        try:
+            excluded = components.pass_registry.seen(
+                pass_id, since=since, prefilter_strategy=prefilter_strategy
+            )
+        except UnknownPassError as exc:
+            raise ValueError("cursor: unknown pass_id (server restarted?)") from exc
+        except PassParameterMismatchError as exc:
+            # Pinned `since` / `prefilter_strategy` change mid-pass breaks
+            # the REQ-1608 drain proof. Naming the recovery (`cursor=""`)
+            # makes the SKILL's error-handling path identical to the
+            # server-restart case.
+            raise ValueError(f'cursor: {exc} — restart the pass with cursor=""') from exc
 
     strategy_applied: StrategyApplied
     items: list[dict[str, Any]]
     if prefilter_strategy == "none":
         # Overfetch by `len(excluded)` so the filtered prefix still yields
         # `limit` rows whenever the pool is large enough; when the pool is
-        # smaller the post-filter list naturally falls below `limit`
-        # (REQ-1204 termination signal).
+        # smaller the post-filter list naturally falls below `limit` and
+        # the next call's empty response is the drain signal (REQ-1608).
         rows = components.meta.list_by_status("pending", limit=limit + len(excluded), since=since)
         if excluded:
             rows = [a for a in rows if a.id not in excluded]
@@ -186,10 +209,26 @@ def list_pending_articles_impl(
         raise ValueError("prefilter_strategy='hybrid' is not supported until Phase 2")
     else:  # pragma: no cover — Literal narrows this away at the schema layer
         raise ValueError(f"unknown prefilter_strategy={prefilter_strategy!r}")
+
+    # REQ-1604: register returned ids back into the pass's seen-set. The
+    # extend is unconditional — an empty `items` is a legal no-op extend so
+    # the registered pass remains valid through a drained response.
+    components.pass_registry.extend(pass_id, (it["id"] for it in items))
+    # REQ-1608: emit `""` iff drained (len==0), else the pass token. Do
+    # NOT use `len(items) < limit` — mid-pass calls legitimately return
+    # `0 < len < limit` (e.g., exploration budget partially filled).
+    if items:
+        next_cursor = pass_id
+    else:
+        # Drained: drop the pass entry so empty-pool / end-of-pool calls
+        # do not leak entries for the lifetime of the process (RISK-1600).
+        components.pass_registry.drop(pass_id)
+        next_cursor = ""
     return {
         "items": items,
         "current_recommended_count": components.meta.count_by_status("recommended"),
         "strategy_applied": strategy_applied,
+        "cursor": next_cursor,
     }
 
 
@@ -390,35 +429,41 @@ def build_mcp_server(components: Components) -> FastMCP:
     """
     mcp: FastMCP = FastMCP("loose-feeds")
 
-    # REQ-1400 / PAT-1400: closure uses `Annotated[list[str], Field(...)]`
-    # as a keyword-only parameter so the wire schema is a flat array (no
-    # `anyOf`, no `null`); the module-level impl keeps `list[str] | None`
-    # for direct Python callers. `Field(...)` lives inside `Annotated` (not
-    # as a positional default) so B008 does not fire, and `*,` lets the
-    # parameter omit a Python-level default without violating the
-    # "non-default after default" rule. FastMCP / pydantic reads the
-    # `Field(default_factory=list)` metadata and treats the parameter as
-    # optional at the wire boundary.
+    # REQ-1601 / PAT-1400: `cursor` is a flat, non-nullable string with
+    # default `""`. `Annotated[str, Field(default="")]` keeps the wire
+    # schema flat (no `anyOf`, no `null`) for clients that do not walk
+    # `anyOf` (Claude Desktop, Cowork harness). The Python-level default
+    # is intentionally omitted — `Field(default=...)` is what FastMCP /
+    # pydantic reads for the wire schema, mirroring the prior
+    # `exclude_ids: Annotated[list[str], Field(default_factory=list)]`
+    # shape so the closure stays consistent across plan generations.
     @mcp.tool
     def list_pending_articles(
         limit: int = 50,
         since: int | None = None,
         prefilter_strategy: PrefilterStrategy = "none",
         *,
-        exclude_ids: Annotated[list[str], Field(default_factory=list)],
+        cursor: Annotated[str, Field(default="")],
     ) -> dict[str, Any]:
         """List pending articles for recommender triage.
 
-        `exclude_ids` lets the recommender carry "ids already seen this pass"
-        across calls so the pool can be iterated without duplicates. The wire
-        schema is a plain JSON array (not a nullable union); the parameter
-        defaults to an empty list (no exclusion). Cap is `MAX_EXCLUDE_IDS =
-        1000` (raw length); per-element ids must be valid 32-char hex
-        (PAT-004). Termination convention: an item count strictly less than
-        `limit` means the pool for this exclusion set is drained — there is
-        no `has_more` / `next_cursor` key.
+        `cursor` is a server-issued opaque token threading the recommender's
+        per-pass seen-set across pages.
+
+        - Start a pass: pass `cursor=""` (or omit it). The response's
+          `cursor` field carries the server-minted `pass_id`.
+        - Continue: pass that `pass_id` back verbatim each call.
+        - Terminate: when the response's `cursor == ""`, the pool reachable
+          under this strategy + `since` is drained for this pass.
+
+        Unknown cursor (server restart in mid-pass) → `ValueError` whose
+        message names "server restarted"; retry with `cursor=""` to start
+        a fresh pass. Malformed cursor (not exactly 32 lowercase hex) →
+        `ValueError("cursor: malformed")`. The per-pass seen-set lives on
+        the server (`Components.pass_registry`); clients no longer carry
+        an `exclude_ids` array on the wire.
         """
-        return list_pending_articles_impl(components, limit, since, prefilter_strategy, exclude_ids)
+        return list_pending_articles_impl(components, limit, since, prefilter_strategy, cursor)
 
     @mcp.tool
     def get_article_content(id: str) -> dict[str, Any]:

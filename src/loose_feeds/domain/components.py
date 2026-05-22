@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import httpx
 import numpy as np
 
+from loose_feeds.domain.pass_registry import PassRegistry
 from loose_feeds.embed.base import Embedder
 from loose_feeds.store.sqlite import MetadataStore
 from loose_feeds.store.vector import VectorStore
@@ -109,6 +110,10 @@ class Components:
     _anchors: list[tuple[Anchor, list[float]]] | None = field(default=None, init=False, repr=False)
     _centroid_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _anchors_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # REQ-1602: per-pass seen-id registry for the `list_pending_articles`
+    # cursor model. Shares lifetime with the rest of `Components` (CON-1600);
+    # process restart drops it, the recommender retries with `cursor=""`.
+    pass_registry: PassRegistry = field(default_factory=PassRegistry, repr=False)
     # REQ-905: lazy Playwright bundle. `None` until `ensure_browser` is
     # called the first time. Stays `None` for the lifetime of the process
     # if no `requires_browser=True` site ever fires (NFR-901).

@@ -520,6 +520,31 @@ def _apply_v7_sqlite(conn: sqlite3.Connection) -> None:
     install_articles_audit_triggers(conn)
 
 
+# --- v8: rewrite articles_audit UPDATE triggers as per-column diffs ---
+
+
+def _apply_v8_sqlite(conn: sqlite3.Connection) -> None:
+    """Rewrite `articles_audit` UPDATE triggers from full-row snapshots to per-column diffs.
+
+    See `plan/refactor-articles-audit-diff-format-1.md` REQ-200..REQ-203.
+    DO NOT EDIT after landing.
+
+    Idempotent: the helper itself is idempotent (DROP/CREATE), and the
+    v6/v7-shaped triggers are dropped by the same
+    `DROP TRIGGER IF EXISTS articles_audit_*` lines that drop v8-shaped
+    ones — so the transition from snapshot triggers to diff triggers
+    happens atomically within the migration's transaction.
+
+    Pre-v8 `articles_audit` rows are NOT rewritten (REQ-202); they
+    remain on disk in snapshot shape and continue to be queryable under
+    the REQ-100 recipe convention (NULL-safe `IS` / `IS NOT` between
+    `json_extract` results).
+    """
+    from loose_feeds.store.audit import install_articles_audit_triggers
+
+    install_articles_audit_triggers(conn)
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -576,6 +601,12 @@ MIGRATIONS: list[Migration] = [
             "(interpretation_summary / quality / shelf_life_days / interpreted_at)"
         ),
         apply_sqlite=_apply_v7_sqlite,
+        apply_lance=None,
+    ),
+    Migration(
+        version=8,
+        description="rewrite articles_audit UPDATE triggers from full-row snapshots to per-column diffs",
+        apply_sqlite=_apply_v8_sqlite,
         apply_lance=None,
     ),
 ]

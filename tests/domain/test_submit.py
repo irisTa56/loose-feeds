@@ -502,7 +502,9 @@ async def test_submit_url_revives_when_opted_in(
     # the user-driven revive (state-pair plus both reject columns
     # nulled).
     assert new["reject_reason"] is None
-    assert new["reject_note"] is None
+    # Under v8 diff encoding, `reject_note` is absent because it was None
+    # before and after — only `reject_reason` actually changed in this revive.
+    assert new.get("reject_note") is None
 
 
 async def test_submit_url_revive_does_not_refetch_body(

@@ -1,57 +1,168 @@
 """Trigger-driven write audit for the `articles` table (PAT-1500 / PAT-1501).
 
 Every INSERT / UPDATE / DELETE on `articles` fires SQLite triggers that
-write a row to `articles_audit` carrying `old_row` / `new_row` JSON
-snapshots. The audit log is mechanically complete: state-machine
-transitions, migration back-fills, body refreshes, and ad-hoc operator
-SQL all surface here without depending on application discipline (PAT-1500).
+write a row to `articles_audit`. INSERT and DELETE rows carry a
+full-row JSON snapshot (the only sensible encoding: an INSERT is "the
+row appeared, here is its initial value"; a DELETE is "the row is gone,
+here is what was lost"). UPDATE rows carry a **per-column diff** from
+v8 onward — `old_row` / `new_row` each list only the columns whose
+value actually changed in that write. The audit log is mechanically
+complete: state-machine transitions, migration back-fills, body
+refreshes, expiry sweeps, and ad-hoc operator SQL all surface here
+without depending on application discipline (PAT-1500).
 
 Trigger DDL is re-derived from `PRAGMA table_info(articles)` on every
 `install_articles_audit_triggers` call. Any migration that adds, drops,
 or renames a column on `articles` MUST call this helper as the last step
-of its `apply_sqlite` callback (PAT-1501 / GUD-1501). `MetadataStore.__init__`
-also calls it so a missed in-migration call heals on the next process start.
+of its `apply_sqlite` callback (PAT-1501 / GUD-1501).
+`MetadataStore.__init__` also calls it so a missed in-migration call
+heals on the next process start.
 
-# Forensic recipe: state-machine intent from `articles_audit` rows
+# UPDATE diff encoding (v8+)
+
+The UPDATE trigger emits, for each side, a `json_group_object(col,
+value)` aggregated over a `UNION ALL` of one
+`SELECT '<col>' AS col, <PREFIX>.<col> AS value WHERE OLD.<col> IS NOT NEW.<col>`
+clause per column. Two sub-queries are emitted (one with `PREFIX=OLD`,
+one with `NEW`); both share the identical WHERE predicate, so they
+aggregate the same key set on each side. SQLite's `IS NOT` is the
+NULL-safe inequality — using `!=` would silently miss any transition
+involving a NULL value (e.g. setting `interpreted_at` on a previously
+unjudged row would be invisible because `NULL != value` is NULL, not
+TRUE).
+
+When zero columns changed, both inner sub-queries return zero rows and
+`json_group_object` over zero rows returns the empty JSON object
+`'{}'` (a SQLite-specific quirk — most aggregates return NULL on zero
+rows). The trigger wraps each aggregate in `NULLIF(..., '{}')` so the
+empty-object case collapses to SQL NULL. The trigger fires on every
+AFTER UPDATE event regardless (no `WHEN` clause), so a no-op UPDATE —
+e.g. `UPDATE articles SET title = title WHERE id = ?`, or two
+same-second `set_interpretation` calls writing identical values —
+produces a distinguishable audit row: `op='UPDATE' AND old_row IS NULL
+AND new_row IS NULL`. Preserving these rows is non-negotiable: "an
+UPDATE statement was issued and changed nothing observable" is
+forensic information distinct from "no UPDATE statement was issued".
+
+Pre-v8 audit rows (INSERT / UPDATE / DELETE in full-snapshot shape)
+remain on disk in their original shape and are queryable uniformly
+under the recipe convention below.
+
+# Forensic recipe: identifying writers from `articles_audit` rows
+
+## Authoring convention
 
 All recipes below assume `op='UPDATE'`. INSERT rows record ingest
 (`articles.status` defaults to `'pending'` at INSERT time, never a
 state-machine edge). DELETE rows record `delete_pending_article` (the
 only article-row delete path).
 
-- `old_row.status='pending' AND new_row.status='recommended'`
-  -> **recommender recommended** (the recommender path always writes
-  `new_row.recommend_category IS NOT NULL`; state-pair is sufficient
+Predicates use NULL-safe `IS` / `IS NOT` between `json_extract`
+results, NOT `=` / `!=`. The three forms:
+
+- "X changed":   `json_extract(new_row,'$.X') IS NOT json_extract(old_row,'$.X')`
+- "X unchanged": `json_extract(new_row,'$.X') IS json_extract(old_row,'$.X')`
+- "X has value Y after this write": `json_extract(new_row,'$.X') = Y`
+
+This convention makes recipes uniform across pre-v8 snapshot rows
+(where the key is present with the same value when unchanged) and v8+
+diff rows (where the key is absent on both sides when unchanged):
+`'pending' IS 'pending'` and `NULL IS NULL` both evaluate TRUE. A
+recipe written with `=` for "unchanged" would silently return zero
+matches against v8 diff rows because `NULL = NULL` is NULL.
+
+The third form (`= Y` for "value equals literal") is safe only when
+the column is NOT NULL in the `articles` schema (e.g., `status`); for
+nullable columns prefer `IS Y` against the literal so an unchanged-
+and-NULL row (key absent under v8) is handled uniformly with a
+present-with-NULL row (pre-v8 snapshot).
+
+## Recipes
+
+State-machine edges (5 from `refactor-articles-write-audit-1.md`
+REQ-1506 + 1 from `feature-interpretation-shelf-life-expiry-1.md`
+REQ-400 for `pending → expired`):
+
+- `json_extract(old_row,'$.status')='pending' AND json_extract(new_row,'$.status')='recommended'`
+  -> **recommender recommended** (the recommender path always writes a
+  non-NULL `recommend_category`; the state-pair is sufficient
   identification).
-- `old_row.status='pending' AND new_row.status='rejected'`
+
+- `json_extract(old_row,'$.status')='pending' AND json_extract(new_row,'$.status')='rejected'`
   -> **recommender rejected** (the recommender path writes
   `new_row.reject_reason` from the closed `RecommenderRejectReason`
   Literal in `domain/reject_reason.py`: `learn-triage:off-domain`,
-  `learn-triage:off-shape`, `learn-triage:shallow`, `learn-triage:deep`,
-  `anchor-fp:marketing`, `anchor-fp:topical-drift`,
-  `anchor-fp:incidental-match`, `haiku-fp:overconfident-deep`, `other`;
-  state-pair alone identifies the edge, the vocabulary anchors it).
-- `old_row.status='recommended' AND new_row.status='interested'`
-  -> **user interested** (state-pair only; no column-vocabulary
-  signature because the user-interested edge writes only `status` —
-  this is the most informative interest signal for centroid feeding,
-  PAT-702).
-- `old_row.status='recommended' AND new_row.status='rejected'`
+  `learn-triage:off-shape`, `learn-triage:shallow`,
+  `learn-triage:deep`, `anchor-fp:marketing`,
+  `anchor-fp:topical-drift`, `anchor-fp:incidental-match`,
+  `haiku-fp:overconfident-deep`, `other`; state-pair alone identifies
+  the edge, the vocabulary anchors it).
+
+- `json_extract(old_row,'$.status')='recommended' AND json_extract(new_row,'$.status')='interested'`
+  -> **user interested** (state-pair only).
+
+- `json_extract(old_row,'$.status')='recommended' AND json_extract(new_row,'$.status')='rejected'`
   -> **user rejected** (the user path writes
-  `new_row.reject_reason='user:not_interested'` from `UserRejectReason`;
-  state-pair plus the `user:` prefix identifies the edge).
-- `old_row.status='rejected' AND new_row.status='pending'
-   AND new_row.reject_reason IS NULL AND new_row.reject_note IS NULL`
-  -> **user revive** (the revive edge explicitly clears
-  `reject_reason` / `reject_note` per existing state-machine
-  semantics).
-- **Fallback**: an UPDATE row whose state-pair does NOT match any of
-  the above five is by definition a non-`transition` write (migration
-  back-fill, `refresh_article_body` body-clock update, ad hoc operator
-  SQL). `refresh_article_body` is identifiable by
-  `old_row.status == new_row.status AND new_row.fetched_at >
-  old_row.fetched_at AND new_row.updated_at > old_row.updated_at` (no
-  status flip, body-clock advance only).
+  `new_row.reject_reason='user:not_interested'`).
+
+- `json_extract(old_row,'$.status')='rejected' AND json_extract(new_row,'$.status')='pending'
+   AND json_extract(new_row,'$.reject_reason') IS NULL
+   AND json_extract(new_row,'$.reject_note') IS NULL`
+  -> **user revive of rejected** (the revive edge explicitly clears
+  `reject_reason` / `reject_note`). The NULL assertion is a
+  state-machine invariant check — under v8 diff encoding, the columns
+  changed from non-NULL to NULL so the keys are present in `new_row`
+  with JSON null; `json_extract` extracts to SQL NULL either way.
+
+- `json_extract(old_row,'$.status')='pending' AND json_extract(new_row,'$.status')='expired'`
+  -> **expiry sweep** (the only writer of this edge by construction of
+  `ALLOWED_TRANSITIONS`; `actor='expiry'` is the unique permitted
+  actor).
+
+- `json_extract(old_row,'$.status')='expired' AND json_extract(new_row,'$.status')='pending'
+   AND json_extract(new_row,'$.interpretation_summary') IS NULL
+   AND json_extract(new_row,'$.quality') IS NULL
+   AND json_extract(new_row,'$.shelf_life_days') IS NULL
+   AND json_extract(new_row,'$.interpreted_at') IS NULL`
+  -> **user revive of expired** (only `user` is permitted by
+  `ALLOWED_TRANSITIONS` for this edge; `_attempt_revive` is the only
+  caller and always clears the four interpretation columns inside the
+  same UPDATE). The four `IS NULL` clauses are a state-machine
+  invariant check and accept both shapes uniformly: "column changed
+  from non-NULL to NULL" (key present with JSON null) and "column was
+  already NULL" (key absent in v8 diff because the column didn't
+  actually change), since `json_extract` of either yields SQL NULL.
+
+Non-status writers (the column-vocabulary anchors):
+
+- `json_extract(new_row,'$.interpreted_at') IS NOT json_extract(old_row,'$.interpreted_at')
+   AND json_extract(new_row,'$.interpreted_at') IS NOT NULL
+   AND json_extract(new_row,'$.status') IS json_extract(old_row,'$.status')`
+  -> **`set_interpretation`** (status-preserving, `interpreted_at`
+  advances). Under v8 diff encoding the "status unchanged" predicate
+  evaluates `NULL IS NULL = TRUE` (both keys absent); under pre-v8
+  snapshot encoding it evaluates `'pending' IS 'pending' = TRUE`.
+
+- `json_extract(new_row,'$.fetched_at') > json_extract(old_row,'$.fetched_at')
+   AND json_extract(new_row,'$.status') IS json_extract(old_row,'$.status')`
+  -> **`refresh_article_body`** (body-clock advance only; status
+  unchanged; `updated_at` also advances but the predicate is anchored
+  on `fetched_at` because that is the body-clock column that
+  semantically distinguishes this writer). The `>` (not `IS NOT`)
+  enforces forward advance: a manual `UPDATE` that rewinds
+  `fetched_at` is not a `refresh_article_body` write and must not be
+  classified as one. `>` is also implicitly NULL-safe for the absent-
+  key case (v8 diff with `fetched_at` unchanged extracts to NULL, and
+  `NULL > NULL` is NULL → recipe correctly does not match).
+
+Fallback: an UPDATE row matching none of the above is a non-
+`transition`, non-`set_interpretation`, non-`refresh_article_body`
+write. Future writers MUST add their own recipe here when they
+introduce a distinguishable column-set signature. A row with
+`old_row IS NULL AND new_row IS NULL` is a no-op UPDATE statement
+(zero columns changed) — preserved as forensic evidence that the
+writer ran, but not classifiable into any writer because there is no
+diff to identify it from.
 
 The recipe leans on the `Actor` literal and the
 `RecommenderRejectReason` / `UserRejectReason` literals in
@@ -114,9 +225,43 @@ def _json_object_args(columns: list[str], prefix: str) -> str:
     """Build the comma-separated argument list for SQLite `json_object(...)`.
 
     SQLite has no `NEW.*` / `OLD.*` shortcut for `json_object`, so the
-    column list is materialised as `'col', PREFIX.col` pairs.
+    column list is materialised as `'col', PREFIX.col` pairs. Used by
+    the INSERT and DELETE triggers, which carry a full-row snapshot.
     """
     return ", ".join(f"'{col}', {prefix}.{col}" for col in columns)
+
+
+def _diff_union_all(columns: list[str], value_prefix: str) -> str:
+    """Build the `UNION ALL` body for the UPDATE trigger's diff aggregate.
+
+    Returns one
+    ``SELECT '<col>' AS col, <value_prefix>.<col> AS value WHERE OLD.<col> IS NOT NEW.<col>``
+    per column, joined by ``UNION ALL``. The caller wraps it in
+    ``SELECT json_group_object(col, value) FROM (<body>)``.
+
+    Two calls (one with ``value_prefix='OLD'``, one with ``'NEW'``) MUST
+    be made for the UPDATE trigger so the two sub-queries share the
+    identical WHERE predicate and therefore aggregate the same key set.
+
+    `IS NOT` is the NULL-safe inequality. `!=` would evaluate to NULL
+    whenever either side is NULL, silently dropping every column whose
+    value crossed a NULL boundary in this UPDATE.
+
+    Columns whose values are equal under `IS` produce zero rows from
+    their per-column SELECT and so are absent from the aggregate. When
+    every column is equal, the aggregate is over zero rows and
+    `json_group_object` returns the empty JSON object `'{}'` (a
+    SQLite-specific quirk — most aggregates return NULL on zero rows).
+    The caller is responsible for wrapping each aggregate in
+    `NULLIF(..., '{}')` to collapse the empty-object case to SQL NULL,
+    which is the no-op-UPDATE signal documented in the module
+    docstring.
+    """
+    clauses = [
+        f"SELECT '{col}' AS col, {value_prefix}.{col} AS value WHERE OLD.{col} IS NOT NEW.{col}"
+        for col in columns
+    ]
+    return " UNION ALL ".join(clauses)
 
 
 def install_articles_audit_triggers(conn: sqlite3.Connection) -> None:
@@ -138,6 +283,8 @@ def install_articles_audit_triggers(conn: sqlite3.Connection) -> None:
 
     new_args = _json_object_args(columns, "NEW")
     old_args = _json_object_args(columns, "OLD")
+    update_old_diff = _diff_union_all(columns, "OLD")
+    update_new_diff = _diff_union_all(columns, "NEW")
 
     # Execute statements individually rather than via `executescript`:
     # `executescript` issues a COMMIT before running, which would break
@@ -165,7 +312,8 @@ def install_articles_audit_triggers(conn: sqlite3.Connection) -> None:
         BEGIN
             INSERT INTO articles_audit (article_id, op, at, old_row, new_row)
             VALUES (NEW.id, 'UPDATE', strftime('%s','now'),
-                    json_object({old_args}), json_object({new_args}));
+                    NULLIF((SELECT json_group_object(col, value) FROM ({update_old_diff})), '{{}}'),
+                    NULLIF((SELECT json_group_object(col, value) FROM ({update_new_diff})), '{{}}'));
         END
         """,
         f"""

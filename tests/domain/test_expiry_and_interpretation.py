@@ -400,22 +400,24 @@ def test_audit_chain_for_insert_judge_expire_revive(components: Components) -> N
 
     import json
 
-    # Row 1: INSERT, pending.
+    # Row 1: INSERT, pending — full-snapshot shape (REQ-004).
     assert rows[0]["op"] == "INSERT"
     new_row_1 = json.loads(rows[0]["new_row"])
     assert new_row_1["status"] == "pending"
     assert new_row_1["interpreted_at"] is None
 
-    # Row 2: UPDATE — interpretation setter (status unchanged, interpreted_at
-    # advances from NULL to non-NULL — REQ-400 recipe match).
+    # Row 2: UPDATE — interpretation setter (status unchanged → absent in
+    # diff; interpreted_at advances from NULL to non-NULL → present on both
+    # sides). REQ-400 recipe match.
     assert rows[1]["op"] == "UPDATE"
     old_row_2 = json.loads(rows[1]["old_row"])
     new_row_2 = json.loads(rows[1]["new_row"])
-    assert old_row_2["status"] == new_row_2["status"] == "pending"
+    assert "status" not in old_row_2 and "status" not in new_row_2
     assert old_row_2["interpreted_at"] is None
     assert new_row_2["interpreted_at"] is not None
 
-    # Row 3: UPDATE — expiry sweep (pending → expired).
+    # Row 3: UPDATE — expiry sweep (pending → expired); status changed so
+    # both sides carry the status key.
     assert rows[2]["op"] == "UPDATE"
     old_row_3 = json.loads(rows[2]["old_row"])
     new_row_3 = json.loads(rows[2]["new_row"])
@@ -423,7 +425,8 @@ def test_audit_chain_for_insert_judge_expire_revive(components: Components) -> N
     assert new_row_3["status"] == "expired"
 
     # Row 4: UPDATE — user revive of expired (expired → pending, all four
-    # interpretation columns cleared to NULL).
+    # interpretation columns cleared from set values to NULL → present in
+    # diff with new values being None).
     assert rows[3]["op"] == "UPDATE"
     old_row_4 = json.loads(rows[3]["old_row"])
     new_row_4 = json.loads(rows[3]["new_row"])

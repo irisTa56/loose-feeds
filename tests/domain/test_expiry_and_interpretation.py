@@ -470,3 +470,72 @@ async def test_submit_revive_expired_race(components: Components) -> None:
     assert a.article_id == b.article_id == aid
     article = components.meta.get_article(aid)
     assert article is not None and article.status == "pending"
+
+
+# --- TASK-611 Status="expired" round-trip through read surfaces ----------
+
+
+def test_get_user_history_accepts_expired_and_surfaces_interpretation(
+    components: Components,
+) -> None:
+    """REQ-100 / TASK-309: `get_user_history(status="expired")` accepts the
+    widened Literal AND `_history_item` carries the four interpretation
+    fields so the expired-row context is preserved for the read surface."""
+    from loose_feeds.mcp.server import get_user_history_impl
+
+    aid = "a" * 32
+    now = int(time.time())
+    _seed_pending(components, aid, "https://t/a")
+    components.meta.set_interpretation(
+        aid,
+        interpretation_summary="hello",
+        quality="systematic",
+        shelf_life_days=7,
+        interpreted_at=now - 100,
+    )
+    transition(components, aid, "expired", "expiry")
+
+    rows = get_user_history_impl(components, "expired", limit=10)
+    assert len(rows) == 1
+    item = rows[0]
+    assert item["status"] == "expired"
+    assert item["interpretation_summary"] == "hello"
+    assert item["quality"] == "systematic"
+    assert item["shelf_life_days"] == 7
+    assert item["interpreted_at"] == now - 100
+
+
+def test_http_get_articles_accepts_expired_status_query(
+    components: Components, tmp_path: Path
+) -> None:
+    """The HTTP `GET /api/articles?status=expired` route's `Status` Literal
+    must round-trip the widened value. This pins the public-schema widening
+    (REQ-100: Status is a public schema, narrowing it widens HTTP input)."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from loose_feeds.api.routes_articles import router
+    from loose_feeds.api.state import AppState, get_state
+    from loose_feeds.config.settings import AppSettings
+
+    aid = "a" * 32
+    _seed_pending(components, aid, "https://t/a")
+    components.meta.set_interpretation(
+        aid,
+        interpretation_summary="s",
+        quality="concrete",
+        shelf_life_days=0,
+        interpreted_at=int(time.time()) - 100,
+    )
+    transition(components, aid, "expired", "expiry")
+
+    app = FastAPI()
+    app.include_router(router)
+    state = AppState(components=components, settings=AppSettings(_env_file=None))
+    app.dependency_overrides[get_state] = lambda: state
+    with TestClient(app) as client:
+        resp = client.get("/api/articles", params={"status": "expired", "limit": 10})
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert [row["id"] for row in payload] == [aid]
+    assert payload[0]["status"] == "expired"

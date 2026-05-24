@@ -67,6 +67,25 @@ class SubmitRejectedError(SubmitError):
         self.reject_reason = reject_reason
 
 
+class SubmitExpiredError(SubmitError):
+    """Raised when an existing row for the same canonical URL is `expired`
+    and the caller did not opt into revival.
+
+    Symmetric with `SubmitRejectedError` (REQ-300). Carries `article_id`
+    and `expired_at` (sourced from `existing.updated_at`; the precise
+    moment is recoverable from `articles_audit`) so the boundary layers
+    can render the prior expiry context.
+    """
+
+    def __init__(self, article_id: str, expired_at: int | None) -> None:
+        super().__init__(
+            f"article {article_id!r} exists with status='expired' "
+            f"(expired_at={expired_at!r}); pass revive_expired=True to revive"
+        )
+        self.article_id = article_id
+        self.expired_at = expired_at
+
+
 class SubmitExcludedError(SubmitError):
     """Raised when the URL's canonical form is in `excluded_urls` (REQ-410).
 
@@ -126,8 +145,25 @@ def _attempt_revive(components: Components, article_id: str, canonical_url: str)
     edge was not driven by this call). If the row landed in any other
     status, the user's intent is no longer reachable from here and the
     boundary should surface that as a 409-class error; we raise
-    `SubmitRejectedError` if the row is rejected again, otherwise a
-    generic `SubmitError`.
+    `SubmitRejectedError` if the row is rejected again,
+    `SubmitExpiredError` if it landed in `expired` (parallel revive path
+    race), otherwise a generic `SubmitError` for `recommended` /
+    `interested` (`SubmitError` family is the boundary-layer contract;
+    HTTP maps to 502 / MCP to `ValueError`).
+
+    Cross-flag race asymmetry (review C2): the caller's opt-in
+    (`revive_rejected` vs `revive_expired`) is intentionally NOT threaded
+    into the helper. If a `revive_rejected=True` call races into a row
+    that flipped to `expired`, the helper raises `SubmitExpiredError` —
+    asking the caller to re-confirm intent under the new flag — rather
+    than silently treating "user opted into rejected-revival" as also
+    consenting to "expired-revival". The symmetric case (a
+    `revive_expired=True` call racing into `rejected`) raises
+    `SubmitRejectedError` for the same reason. This is fail-safe: the
+    boundary error names the new from-state explicitly so the caller
+    decides whether to retry with the matching flag, instead of having
+    a stale opt-in carry through a state transition the user did not
+    see.
     """
     try:
         transition(components, article_id, "pending", "user")
@@ -153,6 +189,10 @@ def _attempt_revive(components: Components, article_id: str, canonical_url: str)
             # Surface as the same boundary signal as a fresh revive refusal
             # so the caller can decide whether to retry with `revive_rejected`.
             raise SubmitRejectedError(article_id, now.reject_reason) from exc
+        if now.status == "expired":
+            # Race outcome on the parallel expired-revive path: a sweep
+            # re-stamped the row between this revive's read and write.
+            raise SubmitExpiredError(article_id, now.updated_at) from exc
         # `recommended` / `interested`: row moved past `pending` between
         # our read and write. The user's revive intent is structurally
         # stale at this point.
@@ -212,6 +252,7 @@ async def submit_url(
     source_hint: str | None = None,
     http_timeout_sec: float = 30.0,
     revive_rejected: bool = False,
+    revive_expired: bool = False,
 ) -> SubmitResult:
     """Synchronously fetch, embed, and persist a URL with status="pending"
     so user-submitted URLs flow through the same recommender pass as
@@ -270,6 +311,13 @@ async def submit_url(
             # is purely a state-machine event.
             if not revive_rejected:
                 raise SubmitRejectedError(existing.id, existing.reject_reason)
+            return _attempt_revive(components, existing.id, canon)
+        if existing.status == "expired":
+            # Parallel to the rejected branch (REQ-300..REQ-302). The
+            # `expired → pending` state-machine edge clears the four
+            # interpretation columns inside the same UPDATE (REQ-103).
+            if not revive_expired:
+                raise SubmitExpiredError(existing.id, existing.updated_at)
             return _attempt_revive(components, existing.id, canon)
         # `pending` / `recommended` / `interested`: re-submit is a no-op
         # — the user's prior decision is preserved, and overwriting it

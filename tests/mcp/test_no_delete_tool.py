@@ -48,6 +48,7 @@ _EXPECTED_TOOL_NAMES = frozenset(
         "list_anchors",
         "create_anchor",
         "delete_anchor",
+        "set_interpretation",
     }
 )
 

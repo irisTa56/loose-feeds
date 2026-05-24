@@ -353,6 +353,7 @@ def _select_centroid_set(
     limit: int,
     since: int | None,
     exclude_ids: set[str],
+    judged_only: bool = False,
 ) -> tuple[list[tuple[Article, int, float]], int]:
     """Return `(triples, slack)` where each triple is
     `(article, cluster_id, centroid_distance)` and `slack` is unfilled slots.
@@ -417,6 +418,7 @@ def _select_centroid_set(
         components=components,
         since=since,
         exclude_ids=exclude_ids,
+        judged_only=judged_only,
     )
 
     # Redistribute slack (REQ-805 slack handling).
@@ -440,6 +442,7 @@ def _select_centroid_set(
             since=since,
             exclude_ids=exclude_ids | taken_ids,
             seen_ids=taken_ids,
+            judged_only=judged_only,
         )
         triples.extend(more_triples)
         slack = sum(extra_alloc) - sum(more_used)
@@ -456,6 +459,7 @@ def _take_allocated(
     since: int | None,
     exclude_ids: set[str],
     seen_ids: set[str] | None = None,
+    judged_only: bool = False,
 ) -> tuple[list[tuple[Article, int, float]], list[int], set[str]]:
     """Walk each cluster's candidate list up to its allocation.
 
@@ -481,6 +485,8 @@ def _take_allocated(
             article = components.meta.get_article(aid)
             if article is None or article.status != "pending":
                 continue
+            if judged_only and article.interpreted_at is None:
+                continue
             if since is not None and article.created_at < since:
                 continue
             triples.append((article, c, float(dist)))
@@ -500,6 +506,7 @@ def _collect_anchor_floor(
     limit: int,
     since: int | None,
     exclude_ids: set[str],
+    judged_only: bool = False,
 ) -> tuple[list[tuple[Article, list[str]]], dict[str, list[str]]]:
     """Return `(forced, matched_anchors_by_id)`.
 
@@ -550,6 +557,8 @@ def _collect_anchor_floor(
         article = components.meta.get_article(aid)
         if article is None or article.status != "pending":
             continue
+        if judged_only and article.interpreted_at is None:
+            continue
         if since is not None and article.created_at < since:
             continue
         forced.append((article, anchors, best_distance[aid]))
@@ -570,6 +579,7 @@ def _sample_exploration(
     budget: int,
     since: int | None,
     rng: np.random.Generator,
+    judged_only: bool = False,
 ) -> list[Article]:
     """Uniform sample without replacement from `pending - taken_ids`.
 
@@ -580,7 +590,10 @@ def _sample_exploration(
     """
     if budget <= 0:
         return []
-    pool = components.meta.list_by_status("pending", limit=None, since=since)
+    if judged_only:
+        pool = components.meta.list_pending_judged(limit=None, since=since)
+    else:
+        pool = components.meta.list_by_status("pending", limit=None, since=since)
     candidates = [a for a in pool if a.id not in taken_ids]
     if not candidates:
         return []
@@ -646,6 +659,7 @@ def prefilter_vector_topk(
     limit: int,
     since: int | None,
     exclude_ids: AbstractSet[str] | None = None,
+    judged_only: bool = False,
 ) -> tuple[list[PrefilterItem], PrefilterApplied]:
     """Single entry point for the `vector_topk` MCP strategy.
 
@@ -706,7 +720,11 @@ def prefilter_vector_topk(
     # --- fallback_history branch -----------------------------------------
     if payload.mode == "fallback_history":
         forced_pairs, matched_anchors_by_id = _collect_anchor_floor(
-            components, limit=limit, since=since, exclude_ids=client_exclude_ids
+            components,
+            limit=limit,
+            since=since,
+            exclude_ids=client_exclude_ids,
+            judged_only=judged_only,
         )
         forced_ids = {a.id for a, _anchors in forced_pairs}
         # Remaining budget for the ingest-order pool fill. `list_by_status`
@@ -726,11 +744,17 @@ def prefilter_vector_topk(
         # the true pending pool is large enough. When the pool is smaller, the
         # response naturally falls below `limit` — REQ-1204's termination
         # signal.
-        pool = components.meta.list_by_status(
-            "pending",
-            limit=remaining + len(forced_ids) + len(client_exclude_ids),
-            since=since,
-        )
+        if judged_only:
+            pool = components.meta.list_pending_judged(
+                limit=remaining + len(forced_ids) + len(client_exclude_ids),
+                since=since,
+            )
+        else:
+            pool = components.meta.list_by_status(
+                "pending",
+                limit=remaining + len(forced_ids) + len(client_exclude_ids),
+                since=since,
+            )
         rest = [a for a in pool if a.id not in forced_ids and a.id not in client_exclude_ids][
             :remaining
         ]
@@ -764,7 +788,11 @@ def prefilter_vector_topk(
 
     # --- single / clusters branch ----------------------------------------
     forced_pairs, matched_anchors_by_id = _collect_anchor_floor(
-        components, limit=limit, since=since, exclude_ids=client_exclude_ids
+        components,
+        limit=limit,
+        since=since,
+        exclude_ids=client_exclude_ids,
+        judged_only=judged_only,
     )
     forced_ids = {a.id for a, _anchors in forced_pairs}
 
@@ -783,6 +811,7 @@ def prefilter_vector_topk(
         limit=centroid_budget,
         since=since,
         exclude_ids=forced_ids | client_exclude_ids,
+        judged_only=judged_only,
     )
     centroid_ids = {a.id for a, _c, _d in centroid_triples}
 
@@ -793,6 +822,7 @@ def prefilter_vector_topk(
         budget=exploration_budget + slack,
         since=since,
         rng=np.random.default_rng(),
+        judged_only=judged_only,
     )
 
     all_ids = (

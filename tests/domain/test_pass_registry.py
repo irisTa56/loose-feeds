@@ -10,14 +10,25 @@ from loose_feeds.domain.pass_registry import (
 )
 
 
-def _start(registry: PassRegistry, *, since: int | None = None, strategy: str = "none") -> str:
-    return registry.start_pass(since=since, prefilter_strategy=strategy)
+def _start(
+    registry: PassRegistry,
+    *,
+    since: int | None = None,
+    strategy: str = "none",
+    mode: str = "recommendation",
+) -> str:
+    return registry.start_pass(since=since, prefilter_strategy=strategy, mode=mode)
 
 
 def _seen(
-    registry: PassRegistry, pid: str, *, since: int | None = None, strategy: str = "none"
+    registry: PassRegistry,
+    pid: str,
+    *,
+    since: int | None = None,
+    strategy: str = "none",
+    mode: str = "recommendation",
 ) -> frozenset[str]:
-    return registry.seen(pid, since=since, prefilter_strategy=strategy)
+    return registry.seen(pid, since=since, prefilter_strategy=strategy, mode=mode)
 
 
 def test_start_pass_returns_unique_lowercase_hex_ids() -> None:
@@ -84,17 +95,25 @@ def test_unknown_pass_error_is_value_error() -> None:
 def test_seen_with_mismatched_since_raises() -> None:
     """REQ-1608 drain proof requires pinned `since` across pages."""
     registry = PassRegistry()
-    pid = registry.start_pass(since=100, prefilter_strategy="none")
+    pid = registry.start_pass(since=100, prefilter_strategy="none", mode="recommendation")
     with pytest.raises(PassParameterMismatchError, match="since"):
-        registry.seen(pid, since=200, prefilter_strategy="none")
+        registry.seen(pid, since=200, prefilter_strategy="none", mode="recommendation")
 
 
 def test_seen_with_mismatched_strategy_raises() -> None:
     """Switching strategies mid-pass mixes incomparable candidate pools."""
     registry = PassRegistry()
-    pid = registry.start_pass(since=None, prefilter_strategy="none")
+    pid = registry.start_pass(since=None, prefilter_strategy="none", mode="recommendation")
     with pytest.raises(PassParameterMismatchError, match="prefilter_strategy"):
-        registry.seen(pid, since=None, prefilter_strategy="vector_topk")
+        registry.seen(pid, since=None, prefilter_strategy="vector_topk", mode="recommendation")
+
+
+def test_seen_with_mismatched_mode_raises() -> None:
+    """REQ-203: `mode` is pinned per pass alongside `since` / strategy."""
+    registry = PassRegistry()
+    pid = registry.start_pass(since=None, prefilter_strategy="none", mode="recommendation")
+    with pytest.raises(PassParameterMismatchError, match="mode"):
+        registry.seen(pid, since=None, prefilter_strategy="none", mode="interpretation")
 
 
 def test_drop_removes_entry_and_subsequent_seen_raises_unknown() -> None:
@@ -128,8 +147,12 @@ def test_fork_detection_raises_runtime_error_on_pid_change() -> None:
     # one stamped at construction.
     with patch("loose_feeds.domain.pass_registry.os.getpid", return_value=registry._owner_pid + 1):
         for op in (
-            lambda: registry.start_pass(since=None, prefilter_strategy="none"),
-            lambda: registry.seen(pid, since=None, prefilter_strategy="none"),
+            lambda: registry.start_pass(
+                since=None, prefilter_strategy="none", mode="recommendation"
+            ),
+            lambda: registry.seen(
+                pid, since=None, prefilter_strategy="none", mode="recommendation"
+            ),
             lambda: registry.extend(pid, ["a" * 32]),
             lambda: registry.drop(pid),
         ):
@@ -157,7 +180,7 @@ def test_concurrent_extend_does_not_raise_or_drop_ids() -> None:
         for i in range(start, start + 200):
             registry.extend(pid, [f"{i:032x}"])
             # Read concurrently with other writers via the snapshot path.
-            snap = registry.seen(pid, since=None, prefilter_strategy="none")
+            snap = registry.seen(pid, since=None, prefilter_strategy="none", mode="recommendation")
             assert f"{i:032x}" in snap
 
     threads = [threading.Thread(target=worker, args=(t * 1000,)) for t in range(8)]
@@ -165,5 +188,5 @@ def test_concurrent_extend_does_not_raise_or_drop_ids() -> None:
         t.start()
     for t in threads:
         t.join()
-    snap = registry.seen(pid, since=None, prefilter_strategy="none")
+    snap = registry.seen(pid, since=None, prefilter_strategy="none", mode="recommendation")
     assert len(snap) == 8 * 200

@@ -70,6 +70,10 @@ class PassParameterMismatchError(ValueError):
 
 @dataclass
 class _PassEntry:
+    # `mode` has no default — callers MUST pass it explicitly so a buggy
+    # caller-side default cannot spuriously match against the impl-side
+    # `"recommendation"` default (REQ-203).
+    mode: str
     seen: set[str] = field(default_factory=set)
     since: int | None = None
     prefilter_strategy: str = ""
@@ -98,12 +102,14 @@ class PassRegistry:
                 "pagination)."
             )
 
-    def start_pass(self, *, since: int | None, prefilter_strategy: str) -> str:
-        """Mint a fresh `pass_id` pinned to the call's `since` / strategy."""
+    def start_pass(self, *, since: int | None, prefilter_strategy: str, mode: str) -> str:
+        """Mint a fresh `pass_id` pinned to the call's `since` / strategy / mode."""
         with self._lock:
             self._check_owner_pid()
             pass_id = uuid.uuid4().hex
-            self._entries[pass_id] = _PassEntry(since=since, prefilter_strategy=prefilter_strategy)
+            self._entries[pass_id] = _PassEntry(
+                mode=mode, since=since, prefilter_strategy=prefilter_strategy
+            )
             return pass_id
 
     def seen(
@@ -112,6 +118,7 @@ class PassRegistry:
         *,
         since: int | None,
         prefilter_strategy: str,
+        mode: str,
     ) -> frozenset[str]:
         """Return a snapshot of the seen-set after verifying pinned params.
 
@@ -133,6 +140,10 @@ class PassRegistry:
                 raise PassParameterMismatchError(
                     f"cursor pinned `prefilter_strategy`="
                     f"{entry.prefilter_strategy!r}, got {prefilter_strategy!r}"
+                )
+            if entry.mode != mode:
+                raise PassParameterMismatchError(
+                    f"cursor pinned `mode`={entry.mode!r}, got {mode!r}"
                 )
             return frozenset(entry.seen)
 

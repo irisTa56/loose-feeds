@@ -7,8 +7,8 @@ from loose_feeds.domain.components import Components
 # it from `domain.state_machine` keep working without churn.
 from loose_feeds.store.sqlite import ArticleNotFoundError as ArticleNotFoundError
 
-Status = Literal["pending", "recommended", "rejected", "interested"]
-Actor = Literal["recommender", "user"]
+Status = Literal["pending", "recommended", "rejected", "interested", "expired"]
+Actor = Literal["recommender", "user", "expiry"]
 
 ALLOWED_TRANSITIONS: dict[tuple[str, str], str] = {
     ("pending", "recommended"): "recommender",
@@ -22,6 +22,16 @@ ALLOWED_TRANSITIONS: dict[tuple[str, str], str] = {
     # the operator's explicit re-submit is the source of intent; the
     # recommender never produces this edge on its own.
     ("rejected", "pending"): "user",
+    # Periodic expiry sweep — the sole writer of this edge by construction
+    # of the allow-table (REQ-105). The sweep job in
+    # `scheduler/expiry.py` is the only caller; the uniqueness is what
+    # makes the forensic recipe in `store/audit.py` identify the writer
+    # from the state-pair alone.
+    ("pending", "expired"): "expiry",
+    # User revive of expired (REQ-300): symmetric with `rejected → pending`.
+    # The transition clears the four interpretation columns so re-judgement
+    # starts from scratch under current policy (REQ-103).
+    ("expired", "pending"): "user",
 }
 
 
@@ -69,6 +79,10 @@ def transition(
     # previously been recommended (the `recommended → rejected` by user
     # path), that recommendation signal stays meaningful after revive.
     clear_reject_signals = from_status == "rejected" and to_state == "pending"
+    # `expired → pending` (user revive) clears the four interpretation columns
+    # (REQ-103). The row is going back through the recommender pipeline; any
+    # judgement attached to the previous shelf-life is no longer applicable.
+    clear_interpretation_signals = from_status == "expired" and to_state == "pending"
     # actor is enforced at the state-machine edge via ALLOWED_TRANSITIONS;
     # not persisted to a parallel log (REQ-1507).
     store.transition_status(
@@ -80,6 +94,7 @@ def transition(
         reject_reason=reject_reason,
         reject_note=reject_note,
         clear_reject_signals=clear_reject_signals,
+        clear_interpretation_signals=clear_interpretation_signals,
     )
     # PAT-702: any transition that adds to or removes from the `interested`
     # cohort must invalidate the cached centroid. The "remove" arm has no

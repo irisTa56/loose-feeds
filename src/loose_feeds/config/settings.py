@@ -51,6 +51,11 @@ class AppSettings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     ingest_interval_sec: int = 1800
+    # Cadence of the expiry sweep job (REQ-106). Cadence does not bound
+    # semantics — an item is "expired" the second its
+    # `interpreted_at + shelf_life_days * 86400` deadline passes; the
+    # sweep just makes that observable on the next tick.
+    expiry_sweep_interval_sec: int = 3600
     # Per-request HTTP timeout for outbound fetches (RSS feeds, article
     # bodies, submit-flow URLs). Single source of truth — every
     # `httpx.AsyncClient` constructed at an entry point reads this value

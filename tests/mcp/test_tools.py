@@ -67,7 +67,17 @@ def _seed_pending(
     text: str = "body content",
     *,
     body_in_vector: bool = True,
+    interpret: bool = False,
 ) -> str:
+    """Insert a pending article plus its vector. Optionally stamp interpretation.
+
+    `interpret` is opt-in (default `False`) so the seeded row mirrors a
+    fresh-ingest row at the moment before the interpretation job has run.
+    Tests that list under `mode="recommendation"` (the default mode) MUST
+    pass `interpret=True` so the seed surfaces in the judged-only pool —
+    review fix H2: silent default-to-judged hid which tests depended on
+    judgement vs. which would also accept unjudged rows.
+    """
     aid = article_id_for(url)
     components.meta.insert_article(
         id=aid,
@@ -79,6 +89,14 @@ def _seed_pending(
     if body_in_vector:
         [vec] = components.embedder.embed([text])
         components.vector.upsert(aid, vec, int(time.time()), content=text)
+    if interpret:
+        components.meta.set_interpretation(
+            aid,
+            interpretation_summary="s",
+            quality="concrete",
+            shelf_life_days=None,
+            interpreted_at=int(time.time()),
+        )
     return aid
 
 
@@ -86,7 +104,9 @@ async def test_list_pending_articles_returns_envelope(
     server_and_components: tuple[FastMCP, Components],
 ) -> None:
     mcp, components = server_and_components
-    _seed_pending(components, "https://example.com/x")
+    # Recommendation mode (default) returns only judged pending — seed with
+    # judgement stamped so the listing surfaces it.
+    _seed_pending(components, "https://example.com/x", interpret=True)
     components.meta.insert_article(
         id="b" * 32, canonical_url="https://example.com/r", status="recommended"
     )
@@ -133,6 +153,13 @@ def test_list_pending_articles_vector_topk_fallback_below_threshold(
     """Below HISTORY_THRESHOLD interested rows → strategy_applied flags the
     fallback so the recommender can detect an unbounded response."""
     components.meta.insert_article(id="a" * 32, canonical_url="https://t/a", status="pending")
+    components.meta.set_interpretation(
+        "a" * 32,
+        interpretation_summary="s",
+        quality="concrete",
+        shelf_life_days=None,
+        interpreted_at=int(time.time()),
+    )
     result = list_pending_articles_impl(components, prefilter_strategy="vector_topk")
     assert result["strategy_applied"] == "vector_topk_fallback_history"
     assert len(result["items"]) == 1
@@ -165,6 +192,13 @@ def test_list_pending_articles_vector_topk_centroid_path(
     # result is via the anchor floor. This makes anchor-firing observable.
     forced = aid_hex(201)
     components.meta.insert_article(id=forced, canonical_url=f"https://t/{forced}", status="pending")
+    components.meta.set_interpretation(
+        forced,
+        interpretation_summary="s",
+        quality="concrete",
+        shelf_life_days=None,
+        interpreted_at=int(time.time()),
+    )
     anchor_vec = axis_unit_vector(7, axis=7, dim=dim)
     components.vector.upsert(forced, anchor_vec, 1, content=None)
 
@@ -710,6 +744,13 @@ async def test_list_pending_articles_omits_summary(
         summary="paragraphs of summary text that must not be emitted",
         fetched_at=int(time.time()),
     )
+    components.meta.set_interpretation(
+        pending_id,
+        interpretation_summary="s",
+        quality="concrete",
+        shelf_life_days=None,
+        interpreted_at=int(time.time()),
+    )
     components.vector.upsert(pending_id, axis_unit_vector(50_000, axis=0, dim=dim), 1, content=None)
 
     triage_keys = {
@@ -813,7 +854,11 @@ async def test_search_articles_still_emits_summary(
 # ---------------------------------------------------------------------------
 
 
-def _seed_pending_at(components: Components, n: int, created_at: int) -> str:
+def _seed_pending_at(
+    components: Components, n: int, created_at: int, *, interpret: bool = False
+) -> str:
+    """Pending seed pinned to `created_at`. `interpret` opt-in for the same
+    reason as `_seed_pending` — see its docstring (review fix H2)."""
     aid = aid_hex(n)
     components.meta.insert_article(
         id=aid,
@@ -825,6 +870,14 @@ def _seed_pending_at(components: Components, n: int, created_at: int) -> str:
         "UPDATE articles SET created_at = ? WHERE id = ?", (created_at, aid)
     )
     components.meta.conn.commit()
+    if interpret:
+        components.meta.set_interpretation(
+            aid,
+            interpretation_summary="s",
+            quality="concrete",
+            shelf_life_days=None,
+            interpreted_at=created_at,
+        )
     return aid
 
 
@@ -858,7 +911,8 @@ def test_list_pending_articles_cursor_full_pass_no_duplicates(
     """REQ-1600 / REQ-1608: cursor iteration drains the pool without
     duplicates and terminates with `cursor == ""`."""
     n = 130
-    seeded = {_seed_pending_at(components, i, created_at=10 + i) for i in range(n)}
+    # Recommendation-mode default → must be judged to surface.
+    seeded = {_seed_pending_at(components, i, created_at=10 + i, interpret=True) for i in range(n)}
     page_ids, cursors = _drain_pass(components, limit=50, prefilter_strategy=prefilter_strategy)
     union: set[str] = set()
     total = 0
@@ -878,7 +932,7 @@ def test_list_pending_articles_cursor_handles_mid_pass_mutation(
     components: Components,
 ) -> None:
     """REQ-1605 bullets 1 and 2: mid-pass status transition and new ingest."""
-    ids = [_seed_pending_at(components, i, created_at=10 + i) for i in range(8)]
+    ids = [_seed_pending_at(components, i, created_at=10 + i, interpret=True) for i in range(8)]
     r1 = list_pending_articles_impl(components, limit=3, prefilter_strategy="none")
     page1 = {it["id"] for it in r1["items"]}
     pass_cursor = r1["cursor"]
@@ -892,7 +946,7 @@ def test_list_pending_articles_cursor_handles_mid_pass_mutation(
     components.meta.conn.commit()
 
     # Ingest a new pending row.
-    new_id = _seed_pending_at(components, 9999, created_at=10_000)
+    new_id = _seed_pending_at(components, 9999, created_at=10_000, interpret=True)
 
     # Track per-page batches so we can verify the transitioned id appears in
     # exactly one page (page 1) — the prior assertion `seen == set(ids) -
@@ -953,7 +1007,7 @@ def test_list_pending_articles_cursor_handles_phase_change(
     # Seed pending rows with vectors.
     pending: list[str] = []
     for i in range(20):
-        pid = _seed_pending_at(components, 500 + i, created_at=10 + i)
+        pid = _seed_pending_at(components, 500 + i, created_at=10 + i, interpret=True)
         components.vector.upsert(pid, axis_unit_vector(500 + i, axis=0, dim=dim), 1, content=None)
         pending.append(pid)
 
@@ -1028,7 +1082,7 @@ def test_list_pending_articles_two_concurrent_passes_are_independent(
     """Two passes minted via separate `cursor=""` calls have disjoint
     seen-sets; an item returned in pass A may still be returned in pass B."""
     for i in range(4):
-        _seed_pending_at(components, i, created_at=10 + i)
+        _seed_pending_at(components, i, created_at=10 + i, interpret=True)
     a1 = list_pending_articles_impl(components, limit=2, prefilter_strategy="none", cursor="")
     b1 = list_pending_articles_impl(components, limit=2, prefilter_strategy="none", cursor="")
     a_ids = {it["id"] for it in a1["items"]}
@@ -1072,7 +1126,7 @@ def test_list_pending_articles_mid_pass_drain_emits_empty_cursor_only_on_zero(
     emits `""`).
     """
     for i in range(7):
-        _seed_pending_at(components, i, created_at=10 + i)
+        _seed_pending_at(components, i, created_at=10 + i, interpret=True)
 
     page_ids, cursors = _drain_pass(components, limit=5, prefilter_strategy="none")
     # Three pages: 5 + 2 + 0.
@@ -1112,7 +1166,7 @@ def test_list_pending_articles_cursor_rejects_mid_pass_since_change(
     `none`-branch proof depends on the pool being the same `list_by_status`
     window across calls. The registry pins `since` and refuses a continuation
     call with a different value."""
-    _seed_pending_at(components, 1, created_at=10)
+    _seed_pending_at(components, 1, created_at=10, interpret=True)
     r1 = list_pending_articles_impl(components, limit=1, prefilter_strategy="none", since=5)
     cursor = r1["cursor"]
     assert cursor != ""
@@ -1128,7 +1182,7 @@ def test_list_pending_articles_cursor_rejects_mid_pass_strategy_change(
     """`prefilter_strategy` change mid-pass mixes incomparable candidate
     pools — the seen-set built under `none` is meaningless against the
     `vector_topk` candidate set. Refuse rather than silently degrade."""
-    _seed_pending_at(components, 1, created_at=10)
+    _seed_pending_at(components, 1, created_at=10, interpret=True)
     r1 = list_pending_articles_impl(components, limit=1, prefilter_strategy="none")
     cursor = r1["cursor"]
     assert cursor != ""

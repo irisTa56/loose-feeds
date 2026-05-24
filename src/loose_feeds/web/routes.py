@@ -91,6 +91,7 @@ _STATUS_DISPLAY_ORDER: tuple[Status, ...] = (
     "recommended",
     "interested",
     "rejected",
+    "expired",
 )
 
 

@@ -8,6 +8,7 @@ from loose_feeds.api.state import AppState, get_state
 from loose_feeds.domain.submit import (
     SubmitError,
     SubmitExcludedError,
+    SubmitExpiredError,
     SubmitInvalidURLError,
     SubmitRejectedError,
     submit_url,
@@ -23,6 +24,9 @@ class ArticleSubmitBody(BaseModel):
     # accidental re-paste of a rejected URL surfaces as a 409 — the
     # caller MUST set this explicitly after seeing the error.
     revive_rejected: bool = False
+    # Symmetric with `revive_rejected` (REQ-300). Default False so an
+    # accidental re-paste of an expired URL surfaces as a 409.
+    revive_expired: bool = False
 
 
 class ArticleSubmitResponse(BaseModel):
@@ -65,12 +69,22 @@ async def post_article(
             source_hint=body.source_hint,
             http_timeout_sec=state.settings.http_timeout_sec,
             revive_rejected=body.revive_rejected,
+            revive_expired=body.revive_expired,
         )
     except SubmitExcludedError as exc:
         # REQ-410: excluded URLs return 409, distinct from a 502
         # transient-failure submit. Subclass-first so the broader
         # `SubmitError` catch below doesn't shadow this branch.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SubmitExpiredError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "article_id": exc.article_id,
+                "expired_at": exc.expired_at,
+            },
+        )
     except SubmitRejectedError as exc:
         # Flat 409 body matching `ArticleSubmitRejectedResponse`. Using
         # `JSONResponse` rather than `HTTPException(detail={...})`

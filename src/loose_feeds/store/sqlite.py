@@ -27,6 +27,14 @@ class Article:
     published_at: int | None
     created_at: int
     updated_at: int
+    # Interpretation columns (v7). `interpreted_at` is the judged marker:
+    # NULL => unjudged; non-NULL with `shelf_life_days IS NULL` => evergreen;
+    # non-NULL with non-NULL `shelf_life_days` => finite (expires at
+    # `interpreted_at + shelf_life_days * 86400`).
+    interpretation_summary: str | None = None
+    quality: str | None = None
+    shelf_life_days: int | None = None
+    interpreted_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,24 @@ class AnchorNotFoundError(Exception):
 MAX_ANCHORS = 100
 
 
+class IllegalInterpretationStatusError(Exception):
+    """Raised by `set_interpretation` when the target row's status != 'pending'.
+
+    Interpretation is a `pending`-only write surface (REQ-016). A status
+    mismatch is structurally distinct from `IllegalTransitionError` (which
+    describes a state-machine edge) and from `ArticleNotFoundError` (which
+    describes a missing row), so it gets its own type.
+    """
+
+    def __init__(self, article_id: str, actual_status: str) -> None:
+        super().__init__(
+            f"article {article_id!r} is in status {actual_status!r}, "
+            "set_interpretation requires 'pending'"
+        )
+        self.article_id = article_id
+        self.actual_status = actual_status
+
+
 class AnchorLimitExceededError(Exception):
     """Raised by `add_anchor` when the row count would exceed `max_anchors`.
 
@@ -155,6 +181,7 @@ class AnchorLimitExceededError(Exception):
 
 
 def _row_to_article(row: sqlite3.Row) -> Article:
+    keys = row.keys()
     return Article(
         id=row["id"],
         canonical_url=row["canonical_url"],
@@ -169,6 +196,14 @@ def _row_to_article(row: sqlite3.Row) -> Article:
         published_at=row["published_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        # `keys` guard makes this resilient to pre-v7 test fixtures whose
+        # `articles` table is still on the v6 column set.
+        interpretation_summary=row["interpretation_summary"]
+        if "interpretation_summary" in keys
+        else None,
+        quality=row["quality"] if "quality" in keys else None,
+        shelf_life_days=row["shelf_life_days"] if "shelf_life_days" in keys else None,
+        interpreted_at=row["interpreted_at"] if "interpreted_at" in keys else None,
     )
 
 
@@ -325,6 +360,7 @@ class MetadataStore:
         reject_reason: str | None = None,
         reject_note: str | None = None,
         clear_reject_signals: bool = False,
+        clear_interpretation_signals: bool = False,
     ) -> None:
         """Atomically update article status with optimistic concurrency.
 
@@ -348,6 +384,11 @@ class MetadataStore:
                 "clear_reject_signals=True is mutually exclusive with "
                 "reject_reason / reject_note arguments"
             )
+        # `clear_interpretation_signals` parallels `clear_reject_signals`. The
+        # interpretation columns are only ever set via `set_interpretation`
+        # (not via `transition_status` kwargs), so the mutual-exclusion guard
+        # is just a future-proof — today no caller of `transition_status`
+        # accepts interpretation kwargs.
         now = int(time.time())
         sets = ["status = ?", "updated_at = ?"]
         params: list[Any] = [to_status, now]
@@ -366,6 +407,11 @@ class MetadataStore:
         if clear_reject_signals:
             sets.append("reject_reason = NULL")
             sets.append("reject_note = NULL")
+        if clear_interpretation_signals:
+            sets.append("interpretation_summary = NULL")
+            sets.append("quality = NULL")
+            sets.append("shelf_life_days = NULL")
+            sets.append("interpreted_at = NULL")
         params.extend([article_id, from_status])
         with self._conn:
             cur = self._conn.execute(
@@ -376,6 +422,118 @@ class MetadataStore:
                 raise StaleStateError(
                     f"article {article_id!r} not in expected status {from_status!r}"
                 )
+
+    def set_interpretation(
+        self,
+        article_id: str,
+        *,
+        interpretation_summary: str,
+        quality: str,
+        shelf_life_days: int | None,
+        interpreted_at: int,
+    ) -> bool:
+        """Atomically write the four interpretation columns on a pending row.
+
+        REQ-015 / REQ-016 / REQ-018. Returns `was_rejudgement` — True iff the
+        pre-update row already had `interpreted_at IS NOT NULL`. The pre-check
+        SELECT and the UPDATE share one `with self._conn:` block so the
+        read/write window cannot drift.
+
+        Raises:
+            ArticleNotFoundError: row does not exist.
+            IllegalInterpretationStatusError: row exists but status != 'pending'.
+        """
+        with self._conn:
+            cur = self._conn.execute(
+                "SELECT status, interpreted_at FROM articles WHERE id = ?",
+                (article_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise ArticleNotFoundError(article_id)
+            if row["status"] != "pending":
+                raise IllegalInterpretationStatusError(article_id, row["status"])
+            was_rejudgement = row["interpreted_at"] is not None
+            now = int(time.time())
+            self._conn.execute(
+                """
+                UPDATE articles
+                SET interpretation_summary = ?,
+                    quality = ?,
+                    shelf_life_days = ?,
+                    interpreted_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (
+                    interpretation_summary,
+                    quality,
+                    shelf_life_days,
+                    interpreted_at,
+                    now,
+                    article_id,
+                ),
+            )
+        return was_rejudgement
+
+    def list_expiry_candidates(self, now: int) -> list[Article]:
+        """Rows matching the expiry sweep predicate (REQ-104).
+
+        Returns pending rows that are judged-finite and past their deadline:
+        `interpreted_at IS NOT NULL AND shelf_life_days IS NOT NULL AND
+        interpreted_at + shelf_life_days * 86400 <= now`. Ordering by `id`
+        is enough — the sweep visits every candidate.
+        """
+        cur = self._conn.execute(
+            """
+            SELECT * FROM articles
+            WHERE status = 'pending'
+              AND interpreted_at IS NOT NULL
+              AND shelf_life_days IS NOT NULL
+              AND interpreted_at + shelf_life_days * 86400 <= ?
+            ORDER BY id ASC
+            """,
+            (now,),
+        )
+        return [_row_to_article(r) for r in cur.fetchall()]
+
+    def list_pending_unjudged(
+        self,
+        limit: int | None = None,
+        *,
+        since: int | None = None,
+    ) -> list[Article]:
+        """Pending rows with `interpreted_at IS NULL` (interpretation-mode listing)."""
+        sql = "SELECT * FROM articles WHERE status = 'pending' AND interpreted_at IS NULL"
+        params: list[Any] = []
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY created_at ASC, id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        cur = self._conn.execute(sql, params)
+        return [_row_to_article(r) for r in cur.fetchall()]
+
+    def list_pending_judged(
+        self,
+        limit: int | None = None,
+        *,
+        since: int | None = None,
+    ) -> list[Article]:
+        """Pending rows with `interpreted_at IS NOT NULL` (recommendation-mode pool)."""
+        sql = "SELECT * FROM articles WHERE status = 'pending' AND interpreted_at IS NOT NULL"
+        params: list[Any] = []
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY created_at ASC, id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        cur = self._conn.execute(sql, params)
+        return [_row_to_article(r) for r in cur.fetchall()]
 
     def refresh_article_body(self, article_id: str, fetched_at: int) -> None:
         """Update `fetched_at` and `updated_at` only — used by `re_extract`.

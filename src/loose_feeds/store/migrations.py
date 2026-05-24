@@ -441,6 +441,85 @@ def _apply_v6_sqlite(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS history")
 
 
+# --- v7: interpretation columns (summary / quality / shelf_life_days / interpreted_at) ---
+
+
+_V7_ARTICLE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("interpretation_summary", "TEXT"),
+    ("quality", "TEXT"),
+    ("shelf_life_days", "INTEGER"),
+    ("interpreted_at", "INTEGER"),
+)
+
+
+def _apply_v7_sqlite(conn: sqlite3.Connection) -> None:
+    """Add the four interpretation columns to `articles` and re-derive audit triggers.
+
+    See `plan/feature-interpretation-shelf-life-expiry-1.md` REQ-010..REQ-014.
+    DO NOT EDIT after landing — index DDL or trigger derivation can be added
+    in a later migration; the v7 entry itself is the historical record of
+    "introduce the four interpretation columns."
+
+    The three-state encoding: `interpreted_at IS NULL` is unjudged; non-NULL
+    with `shelf_life_days IS NULL` is judged-evergreen; non-NULL with non-NULL
+    `shelf_life_days` is judged-finite (expires at `interpreted_at +
+    shelf_life_days * 86400`).
+
+    Per PAT-1501, ends with `install_articles_audit_triggers(conn)` so the
+    trigger DDL is re-derived against the post-migration column list. The
+    helper internally no-ops when `articles` is absent (REQ-1502), so the
+    call is safe in every fixture shape.
+
+    Operator note (RISK-005): existing `pending` rows are unjudged after v7
+    applies (`interpreted_at IS NULL` is the default). The MCP
+    `list_pending_articles(mode="recommendation")` path — which is the
+    default `mode` — restricts to judged rows, so it will return zero items
+    until the interpretation job drains the unjudged backlog. The
+    `mode="interpretation"` path is the drain mechanism.
+    """
+    from loose_feeds.store.audit import install_articles_audit_triggers
+
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
+    if cols:
+        # Re-apply safety: ALTERs are guarded individually; CREATE INDEX uses
+        # IF NOT EXISTS. No state-changing work happens when every column is
+        # already present.
+        for name, decl in _V7_ARTICLE_COLUMNS:
+            if name in cols:
+                continue
+            conn.execute(f"ALTER TABLE articles ADD COLUMN {name} {decl}")
+
+        # Three indices cover the new read paths:
+        # - `idx_articles_interpreted_at` keeps `interpreted_at IS NOT NULL`
+        #   scans narrow when a future caller needs the full sorted view.
+        # - `idx_articles_unjudged_pending` narrows the interpretation-mode
+        #   listing once the backlog drains and the predicate becomes selective.
+        # - `idx_articles_judged_pending` narrows BOTH the expiry sweep
+        #   predicate and the recommendation-mode listing pool (M3 fix from
+        #   review): without it, both reads degrade to a status-prefixed scan
+        #   filtered by `interpreted_at IS NOT NULL` once judged rows
+        #   accumulate.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_interpreted_at ON articles(interpreted_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_unjudged_pending "
+            "ON articles(created_at, id) WHERE status='pending' AND interpreted_at IS NULL"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_judged_pending "
+            "ON articles(interpreted_at, shelf_life_days, created_at, id) "
+            "WHERE status='pending' AND interpreted_at IS NOT NULL"
+        )
+
+    # PAT-1501 unconditional call: trigger re-derivation is the contract
+    # for any migration that touches `articles` columns. The helper is a
+    # no-op when `articles` is absent, so guarding by `cols` is redundant
+    # and would inconsistently skip the helper in fixture shapes that
+    # legitimately reach v7 without an `articles` table.
+    install_articles_audit_triggers(conn)
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -488,6 +567,15 @@ MIGRATIONS: list[Migration] = [
         version=6,
         description="install articles_audit (triggers + baseline snapshot); drop history table",
         apply_sqlite=_apply_v6_sqlite,
+        apply_lance=None,
+    ),
+    Migration(
+        version=7,
+        description=(
+            "add interpretation columns to articles "
+            "(interpretation_summary / quality / shelf_life_days / interpreted_at)"
+        ),
+        apply_sqlite=_apply_v7_sqlite,
         apply_lance=None,
     ),
 ]

@@ -14,8 +14,15 @@ from loose_feeds.domain.anchors import create_anchor as create_anchor_domain
 from loose_feeds.domain.anchors import delete_anchor as delete_anchor_domain
 from loose_feeds.domain.components import Components
 from loose_feeds.domain.ids import validate_article_id
+from loose_feeds.domain.interpretation import set_interpretation as set_interpretation_domain
 from loose_feeds.domain.pass_registry import PassParameterMismatchError, UnknownPassError
 from loose_feeds.domain.prefilter import prefilter_vector_topk
+from loose_feeds.domain.quality import (
+    INTERPRETATION_SUMMARY_MAX_LEN,
+    IllegalInterpretationStatusError,
+    InterpretationValidationError,
+    Quality,
+)
 from loose_feeds.domain.reject_reason import (
     RecommenderRejectReason,
     validate_recommender_reject_reason,
@@ -32,6 +39,7 @@ from loose_feeds.domain.submit import submit_url as submit_url_domain
 from loose_feeds.store.sqlite import Article, StaleStateError
 
 PrefilterStrategy = Literal["none", "vector_topk", "hybrid"]
+PendingListMode = Literal["interpretation", "recommendation"]
 StrategyApplied = Literal[
     "none",
     "vector_topk_clusters",
@@ -41,12 +49,23 @@ StrategyApplied = Literal[
 
 
 def _history_item(article: Article) -> dict[str, Any]:
-    """Article projection for `get_user_history` (REQ-1101).
+    """Article projection for `get_user_history` (REQ-1101 / TASK-309).
 
-    Mirrors `_pending_listing_item` plus `summary`. The two helpers are kept
-    distinct so the per-tool projection contract (GUD-1100) is visible at
-    the call site rather than expressed as an opt-in flag. `search_articles`
+    Mirrors `_pending_listing_item` plus `summary`, the feedback signals,
+    and the four interpretation fields. The two helpers are kept distinct
+    so the per-tool projection contract (GUD-1100) is visible at the call
+    site rather than expressed as an opt-in flag. `search_articles`
     constructs its own dict (it carries `score`) but is the same contract.
+
+    The interpretation fields are included here — and explicitly NOT in
+    `_pending_listing_item` — because `get_user_history` is the read
+    surface that surfaces post-`pending` rows (recommended / interested /
+    rejected / expired). For `expired` rows the interpretation context is
+    the operator-relevant detail (why did this expire when it did?); for
+    rejected rows it is the cross-row context that lets a reviewer compare
+    the recommender's reject decision against the objective judgement.
+    Per-tool projection (PAT-1100) keeps the triage path (`list_pending`)
+    narrow while letting analytical reads carry richer context.
     """
     return {
         "id": article.id,
@@ -59,6 +78,13 @@ def _history_item(article: Article) -> dict[str, Any]:
         "reject_note": article.reject_note,
         "fetched_at": article.fetched_at,
         "created_at": article.created_at,
+        # Interpretation fields surface here so `expired` rows (which carry
+        # judgement context up to the moment of expiry) round-trip with
+        # their interpretation visible.
+        "interpretation_summary": article.interpretation_summary,
+        "quality": article.quality,
+        "shelf_life_days": article.shelf_life_days,
+        "interpreted_at": article.interpreted_at,
     }
 
 
@@ -127,6 +153,7 @@ def list_pending_articles_impl(
     since: int | None = None,
     prefilter_strategy: PrefilterStrategy = "none",
     cursor: str = "",
+    mode: PendingListMode = "recommendation",
 ) -> dict[str, Any]:
     """Dispatch to the configured prefilter strategy.
 
@@ -150,10 +177,10 @@ def list_pending_articles_impl(
     """
     if cursor == "":
         pass_id = components.pass_registry.start_pass(
-            since=since, prefilter_strategy=prefilter_strategy
+            since=since, prefilter_strategy=prefilter_strategy, mode=mode
         )
         excluded: frozenset[str] = components.pass_registry.seen(
-            pass_id, since=since, prefilter_strategy=prefilter_strategy
+            pass_id, since=since, prefilter_strategy=prefilter_strategy, mode=mode
         )
     else:
         # Shape pre-check before the registry lookup so a client-side typo
@@ -163,7 +190,7 @@ def list_pending_articles_impl(
         pass_id = cursor
         try:
             excluded = components.pass_registry.seen(
-                pass_id, since=since, prefilter_strategy=prefilter_strategy
+                pass_id, since=since, prefilter_strategy=prefilter_strategy, mode=mode
             )
         except UnknownPassError as exc:
             raise ValueError("cursor: unknown pass_id (server restarted?)") from exc
@@ -176,12 +203,19 @@ def list_pending_articles_impl(
 
     strategy_applied: StrategyApplied
     items: list[dict[str, Any]]
-    if prefilter_strategy == "none":
-        # Overfetch by `len(excluded)` so the filtered prefix still yields
-        # `limit` rows whenever the pool is large enough; when the pool is
-        # smaller the post-filter list naturally falls below `limit` and
-        # the next call's empty response is the drain signal (REQ-1608).
-        rows = components.meta.list_by_status("pending", limit=limit + len(excluded), since=since)
+    if mode == "interpretation":
+        # Cheap unjudged listing — no anchor / centroid / exploration logic.
+        # Constant wire shape with `_empty_prefilter_metadata` (REQ-201).
+        rows = components.meta.list_pending_unjudged(limit=limit + len(excluded), since=since)
+        if excluded:
+            rows = [a for a in rows if a.id not in excluded]
+        rows = rows[:limit]
+        strategy_applied = "none"
+        items = [{**_pending_listing_item(a), **_empty_prefilter_metadata()} for a in rows]
+    elif prefilter_strategy == "none":
+        # Recommendation mode + no prefilter: pool restricted to judged rows
+        # so unjudged pending never surfaces to the recommender (REQ-202).
+        rows = components.meta.list_pending_judged(limit=limit + len(excluded), since=since)
         if excluded:
             rows = [a for a in rows if a.id not in excluded]
         rows = rows[:limit]
@@ -189,7 +223,11 @@ def list_pending_articles_impl(
         items = [{**_pending_listing_item(a), **_empty_prefilter_metadata()} for a in rows]
     elif prefilter_strategy == "vector_topk":
         prefilter_items, strategy_applied = prefilter_vector_topk(
-            components, limit=limit, since=since, exclude_ids=excluded
+            components,
+            limit=limit,
+            since=since,
+            exclude_ids=excluded,
+            judged_only=True,
         )
         items = [
             {
@@ -250,6 +288,46 @@ def get_article_content_impl(components: Components, id: str) -> dict[str, Any]:
         "status": article.status,
         "summary": article.summary,
         "fetched_at": article.fetched_at,
+        # Recommendation job reads these alongside the body so it does not
+        # need a second tool call.
+        "interpretation_summary": article.interpretation_summary,
+        "quality": article.quality,
+        "shelf_life_days": article.shelf_life_days,
+        "interpreted_at": article.interpreted_at,
+    }
+
+
+def set_interpretation_impl(
+    components: Components,
+    id: str,
+    interpretation_summary: str,
+    quality: Quality,
+    shelf_life_days: int = -1,
+) -> dict[str, Any]:
+    """Atomically write the four interpretation columns on a pending article.
+
+    `shelf_life_days = -1` is the evergreen sentinel (GUD-002 / CON-001) —
+    decoded to store-side `None` so the wire schema stays flat (no
+    `int | None` `anyOf`).
+    """
+    validate_article_id(id)
+    decoded_shelf: int | None = None if shelf_life_days == -1 else shelf_life_days
+    try:
+        result = set_interpretation_domain(
+            components,
+            id,
+            interpretation_summary=interpretation_summary,
+            quality=quality,
+            shelf_life_days=decoded_shelf,
+        )
+    except ArticleNotFoundError as exc:
+        raise ValueError(f"article {id!r} not found") from exc
+    except (IllegalInterpretationStatusError, InterpretationValidationError) as exc:
+        raise ValueError(str(exc)) from exc
+    return {
+        "id": result.article_id,
+        "interpreted_at": result.interpreted_at,
+        "was_rejudgement": result.was_rejudgement,
     }
 
 
@@ -396,6 +474,7 @@ async def submit_url_impl(
     url: str,
     source_hint: str | None = None,
     revive_rejected: bool = False,
+    revive_expired: bool = False,
 ) -> dict[str, Any]:
     try:
         result = await submit_url_domain(
@@ -403,6 +482,7 @@ async def submit_url_impl(
             components,
             source_hint=source_hint,
             revive_rejected=revive_rejected,
+            revive_expired=revive_expired,
         )
     except SubmitError as exc:
         # All `SubmitError` subclasses (including `SubmitRejectedError`)
@@ -442,10 +522,24 @@ def build_mcp_server(components: Components) -> FastMCP:
         limit: int = 50,
         since: int | None = None,
         prefilter_strategy: PrefilterStrategy = "none",
+        mode: PendingListMode = "recommendation",
         *,
         cursor: Annotated[str, Field(default="")],
     ) -> dict[str, Any]:
         """List pending articles for recommender triage.
+
+        `mode` selects the candidate pool (REQ-200..REQ-204):
+
+        - `"recommendation"` (default) — judged pending rows only
+          (`interpreted_at IS NOT NULL`). The existing prefilter pipeline
+          runs over this pool.
+        - `"interpretation"` — unjudged pending rows
+          (`interpreted_at IS NULL`); the cheap listing path with no
+          anchor / centroid / exploration logic.
+
+        `mode` is pinned per pass alongside `since` / `prefilter_strategy`.
+        Changing it mid-pass raises `ValueError("cursor: ... — restart the
+        pass with cursor=\"\"")`.
 
         `cursor` is a server-issued opaque token threading the recommender's
         per-pass seen-set across pages.
@@ -454,7 +548,7 @@ def build_mcp_server(components: Components) -> FastMCP:
           `cursor` field carries the server-minted `pass_id`.
         - Continue: pass that `pass_id` back verbatim each call.
         - Terminate: when the response's `cursor == ""`, the pool reachable
-          under this strategy + `since` is drained for this pass.
+          under this strategy + `since` + `mode` is drained for this pass.
 
         Unknown cursor (server restart in mid-pass) → `ValueError` whose
         message names "server restarted"; retry with `cursor=""` to start
@@ -463,7 +557,38 @@ def build_mcp_server(components: Components) -> FastMCP:
         the server (`Components.pass_registry`); clients no longer carry
         an `exclude_ids` array on the wire.
         """
-        return list_pending_articles_impl(components, limit, since, prefilter_strategy, cursor)
+        return list_pending_articles_impl(
+            components, limit, since, prefilter_strategy, cursor, mode
+        )
+
+    @mcp.tool
+    def set_interpretation(
+        id: str,
+        interpretation_summary: Annotated[
+            str, Field(min_length=1, max_length=INTERPRETATION_SUMMARY_MAX_LEN)
+        ],
+        quality: Quality,
+        shelf_life_days: Annotated[int, Field(default=-1, ge=-1)],
+    ) -> dict[str, Any]:
+        """Write the three interpretation fields atomically on a pending article.
+
+        Encoding (REQ-014):
+
+        - `shelf_life_days = -1` → evergreen (no expiry).
+        - `shelf_life_days >= 0` → finite, expires at
+          `interpreted_at + shelf_life_days * 86400`.
+
+        The `-1` sentinel keeps the parameter type-flat (`int`) so the
+        rendered MCP schema does not carry an `anyOf` for nullability
+        (CON-001 / GUD-002). The setter is `pending`-only; calls on any
+        other status raise `ValueError`. Re-judging an already-judged
+        pending row overwrites the four columns and advances
+        `interpreted_at`; the response's `was_rejudgement` flag tells the
+        caller which path it took (REQ-018).
+        """
+        return set_interpretation_impl(
+            components, id, interpretation_summary, quality, shelf_life_days
+        )
 
     @mcp.tool
     def get_article_content(id: str) -> dict[str, Any]:
@@ -524,19 +649,18 @@ def build_mcp_server(components: Components) -> FastMCP:
         url: str,
         source_hint: str | None = None,
         revive_rejected: bool = False,
+        revive_expired: bool = False,
     ) -> dict[str, Any]:
         """Submit a URL into the recommender pipeline as `pending`.
 
         Re-submitting a known URL is a no-op for `pending` /
         `recommended` / `interested` rows. For `rejected` rows the
-        call raises unless `revive_rejected=True` is passed — the
-        explicit opt-in prevents a stray re-submit from silently
-        un-doing the prior rejection. Use `revive_rejected=True` only
-        when the agent has genuine new evidence that the previous
-        rejection was wrong (e.g., the title was missing at the time
-        and now is present).
+        call raises unless `revive_rejected=True` is passed. For
+        `expired` rows the call raises unless `revive_expired=True` is
+        passed; revive clears the four interpretation columns so the
+        recommender re-judges from scratch under current policy.
         """
-        return await submit_url_impl(components, url, source_hint, revive_rejected)
+        return await submit_url_impl(components, url, source_hint, revive_rejected, revive_expired)
 
     @mcp.tool
     def list_anchors() -> list[dict[str, Any]]:

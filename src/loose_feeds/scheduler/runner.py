@@ -7,10 +7,12 @@ from loose_feeds.config.settings import AppSettings
 from loose_feeds.config.sites import load_sites
 from loose_feeds.domain.components import Components
 from loose_feeds.ingest.pipeline import run_ingest
+from loose_feeds.scheduler.expiry import make_expiry_job
 
 logger = logging.getLogger(__name__)
 
 JOB_ID = "ingest"
+EXPIRY_JOB_ID = "expiry_sweep"
 
 
 def make_ingest_job(
@@ -63,6 +65,7 @@ class IngestScheduler:
         self._settings = settings
         self._scheduler = AsyncIOScheduler()
         self._job = make_ingest_job(settings, components)
+        self._expiry_job = make_expiry_job(components)
 
     def start(self) -> None:
         if not self._settings.scheduler_enabled:
@@ -73,6 +76,18 @@ class IngestScheduler:
             trigger="interval",
             seconds=self._settings.ingest_interval_sec,
             id=JOB_ID,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        # `replace_existing=True` matches the ingest job above so test
+        # fixtures that re-init `IngestScheduler` against the same APScheduler
+        # don't trip APScheduler's `ConflictingIdError`.
+        self._scheduler.add_job(
+            self._expiry_job,
+            trigger="interval",
+            seconds=self._settings.expiry_sweep_interval_sec,
+            id=EXPIRY_JOB_ID,
             replace_existing=True,
             max_instances=1,
             coalesce=True,

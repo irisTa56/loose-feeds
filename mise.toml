@@ -1,8 +1,7 @@
 [tools]
-gitleaks = "8"
-lychee = "0.24"
-python = "3.13"
-rumdl = "0.1"
+gitleaks = "latest"
+lychee = "latest"
+rumdl = "latest"
 uv = "latest"
 
 [env]

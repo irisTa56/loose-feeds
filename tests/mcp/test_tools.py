@@ -225,6 +225,12 @@ def test_list_pending_articles_vector_topk_centroid_path(
     assert item["centroid_distance"] is None
     assert item["nearest_interested_distance"] is not None  # interested non-empty
     assert item["is_exploration"] is False
+    # REQ-1100-A/B: interpretation scalars surface on the anchor-forced row.
+    # This is the only end-to-end coverage of `_collect_anchor_floor`'s
+    # projection — without it, REQ-1100-B's "anchor-forced rows are NOT
+    # exempt" guarantee is paper-only.
+    assert item["quality"] == "concrete"
+    assert item["shelf_life_days"] is None
 
 
 def test_list_pending_articles_vector_topk_clusters_strategy(
@@ -748,7 +754,13 @@ async def test_list_pending_articles_omits_summary(
         pending_id,
         interpretation_summary="s",
         quality="concrete",
-        shelf_life_days=None,
+        # Finite shelf life so the projection's `shelf_life_days` key is
+        # exercised on a non-null value — the evergreen-vs-finite branch
+        # called out in REQ-014 / REQ-1100-B. The unjudged (NULL) branch is
+        # covered by the dedicated interpretation-mode test below; the
+        # evergreen (judged, NULL) branch is covered by the anchor-forced
+        # row in `test_list_pending_articles_vector_topk_centroid_path`.
+        shelf_life_days=7,
         interpreted_at=int(time.time()),
     )
     components.vector.upsert(pending_id, axis_unit_vector(50_000, axis=0, dim=dim), 1, content=None)
@@ -765,7 +777,10 @@ async def test_list_pending_articles_omits_summary(
     assert none_result["items"]
     for item in none_result["items"]:
         assert "summary" not in item
+        assert "interpretation_summary" not in item
         assert triage_keys <= item.keys()
+        assert item["quality"] == "concrete"
+        assert item["shelf_life_days"] == 7
 
     # Seed enough interested rows to push `vector_topk` past the fallback path
     # so the centroid branch actually runs.
@@ -790,7 +805,35 @@ async def test_list_pending_articles_omits_summary(
     assert vtopk_result["items"]
     for item in vtopk_result["items"]:
         assert "summary" not in item
+        assert "interpretation_summary" not in item
         assert triage_keys <= item.keys()
+        assert item["quality"] == "concrete"
+        assert item["shelf_life_days"] == 7
+
+
+async def test_list_pending_articles_interpretation_mode_emits_null_scalars(
+    server_and_components: tuple[FastMCP, Components],
+) -> None:
+    """REQ-1100-B (null branch): in `mode="interpretation"`, the unjudged
+    listing path emits `quality is None` and `shelf_life_days is None`. By
+    the `set_interpretation` atomic-write invariant, an unjudged row
+    (`interpreted_at IS NULL`) has both interpretation scalars NULL."""
+    _, components = server_and_components
+    pending_id = aid_hex(60_000)
+    components.meta.insert_article(
+        id=pending_id,
+        canonical_url=f"https://t/{pending_id}",
+        status="pending",
+        title="t",
+        fetched_at=int(time.time()),
+    )
+
+    result = list_pending_articles_impl(components, mode="interpretation")
+    assert result["items"]
+    item = result["items"][0]
+    assert item["id"] == pending_id
+    assert item["quality"] is None
+    assert item["shelf_life_days"] is None
 
 
 async def test_get_user_history_still_emits_summary(

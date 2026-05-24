@@ -91,13 +91,21 @@ def _history_item(article: Article) -> dict[str, Any]:
 def _pending_listing_item(article: Article) -> dict[str, Any]:
     """Listing-only projection for `list_pending_articles` (REQ-1100).
 
-    Identical to `_history_item` minus `summary`. The triage-then-fetch
-    workflow (PAT-1100) treats `list_pending_articles` as the high-volume
-    triage surface — recommender shortlists on title + triage metadata, then
-    calls `get_article_content` for the bodies of items it chose to
-    investigate. Sending `summary` up-front pays per-row cost regardless of
-    which rows the recommender will act on. Per-tool projection is a
-    tool-level contract (GUD-1100); sibling tools keep the richer shape.
+    Carries the two objective interpretation scalars `quality` and
+    `shelf_life_days` so the subjective-recommendation job can make its two
+    triage decisions (surface-reject with anchor exception; shelf-life-gated
+    off-domain reject) without per-item `get_article_content` calls. In
+    `mode="recommendation"` both scalars are non-null (REQ-1100-B): the
+    row-source layer guarantees `interpreted_at IS NOT NULL`, and
+    `MetadataStore.set_interpretation` writes the four interpretation columns
+    atomically, so `shelf_life_days IS NULL` unambiguously encodes evergreen
+    vs finite per REQ-014. In `mode="interpretation"` both are NULL by the
+    same invariant. `interpretation_summary` is intentionally NOT in the
+    projection per REQ-1100-C — its 4096-char per-row cost would defeat the
+    triage-then-fetch rationale (PAT-1100); the recommendation job fetches
+    it via `get_article_content` only for items it acts on. Per-tool
+    projection is a tool-level contract (GUD-1100); sibling tools keep the
+    richer shape.
     """
     return {
         "id": article.id,
@@ -106,6 +114,8 @@ def _pending_listing_item(article: Article) -> dict[str, Any]:
         "status": article.status,
         "fetched_at": article.fetched_at,
         "created_at": article.created_at,
+        "quality": article.quality,
+        "shelf_life_days": article.shelf_life_days,
     }
 
 

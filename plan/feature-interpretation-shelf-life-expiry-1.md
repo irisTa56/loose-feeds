@@ -26,6 +26,8 @@ This plan delivers the server-side primitives the split needs:
 
 The recommender SKILL change (how quality / shelf-life are produced, the off-domain-by-shelf-life rule, surface-quality reject, cap logic) is **out of scope** — see Section 7. The negative ranking signal derived from `recommended → rejected` is also deferred (see ALT-002).
 
+> **Subsequent change:** TASK-309's "`_pending_listing_item` is **not** widened" decision was narrowly walked back for two scalars (`quality`, `shelf_life_days`) by [feature-pending-listing-interpretation-scalars-1.md](feature-pending-listing-interpretation-scalars-1.md). `interpretation_summary` remains fetch-on-demand.
+
 ## 1. Requirements & Constraints
 
 ### Interpretation fields

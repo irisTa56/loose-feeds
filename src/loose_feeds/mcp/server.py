@@ -302,23 +302,24 @@ def set_interpretation_impl(
     id: str,
     interpretation_summary: str,
     quality: Quality,
-    shelf_life_days: int = -1,
+    shelf_life_days: int | None = None,
 ) -> dict[str, Any]:
     """Atomically write the four interpretation columns on a pending article.
 
-    `shelf_life_days = -1` is the evergreen sentinel (GUD-002 / CON-001) —
-    decoded to store-side `None` so the wire schema stays flat (no
-    `int | None` `anyOf`).
+    `shelf_life_days=None` means evergreen — stored as SQL `NULL`, matching
+    the storage encoding 1:1 (REQ-014). The scalar `int | None` shape is
+    permitted by PAT-1400 / CON-1401 (only `list[T] | None` was flagged as
+    a client-compatibility symptom; scalar `T | None` is the established
+    repo idiom — e.g. `since: int | None`).
     """
     validate_article_id(id)
-    decoded_shelf: int | None = None if shelf_life_days == -1 else shelf_life_days
     try:
         result = set_interpretation_domain(
             components,
             id,
             interpretation_summary=interpretation_summary,
             quality=quality,
-            shelf_life_days=decoded_shelf,
+            shelf_life_days=shelf_life_days,
         )
     except ArticleNotFoundError as exc:
         raise ValueError(f"article {id!r} not found") from exc
@@ -568,23 +569,24 @@ def build_mcp_server(components: Components) -> FastMCP:
             str, Field(min_length=1, max_length=INTERPRETATION_SUMMARY_MAX_LEN)
         ],
         quality: Quality,
-        shelf_life_days: Annotated[int, Field(default=-1, ge=-1)],
+        shelf_life_days: Annotated[int | None, Field(default=None, ge=0)] = None,
     ) -> dict[str, Any]:
         """Write the three interpretation fields atomically on a pending article.
 
         Encoding (REQ-014):
 
-        - `shelf_life_days = -1` → evergreen (no expiry).
+        - `shelf_life_days=None` (default) → evergreen (no expiry).
         - `shelf_life_days >= 0` → finite, expires at
           `interpreted_at + shelf_life_days * 86400`.
 
-        The `-1` sentinel keeps the parameter type-flat (`int`) so the
-        rendered MCP schema does not carry an `anyOf` for nullability
-        (CON-001 / GUD-002). The setter is `pending`-only; calls on any
-        other status raise `ValueError`. Re-judging an already-judged
-        pending row overwrites the four columns and advances
-        `interpreted_at`; the response's `was_rejudgement` flag tells the
-        caller which path it took (REQ-018).
+        Scalar `int | None` is the repo's established idiom (PAT-1400 /
+        CON-1401) — the wire `anyOf` flatness exception applies only to
+        `list[T] | None`, which was the reported client-compatibility
+        symptom. The setter is `pending`-only; calls on any other status
+        raise `ValueError`. Re-judging an already-judged pending row
+        overwrites the four columns and advances `interpreted_at`; the
+        response's `was_rejudgement` flag tells the caller which path it
+        took (REQ-018).
         """
         return set_interpretation_impl(
             components, id, interpretation_summary, quality, shelf_life_days

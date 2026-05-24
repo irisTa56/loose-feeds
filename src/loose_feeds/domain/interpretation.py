@@ -48,8 +48,9 @@ def set_interpretation(
 
     Raises:
         InterpretationValidationError: any of the validation checks fail
-            (REQ-017). Also wraps the boundary's sentinel decoding errors
-            so the MCP layer only needs one `except ValueError` branch.
+            (REQ-017). All validation collapses to this one `ValueError`
+            subclass so the MCP layer only needs one `except ValueError`
+            branch.
         ArticleNotFoundError / IllegalInterpretationStatusError: from the
             store; passed through unchanged so the MCP boundary can map
             each to its own message.

@@ -74,24 +74,24 @@ def test_set_interpretation_impl_happy_path(components: Components) -> None:
         aid,
         interpretation_summary="hi",
         quality="concrete",
-        shelf_life_days=-1,  # sentinel evergreen
+        shelf_life_days=None,  # evergreen
     )
     assert out["id"] == aid
     assert out["was_rejudgement"] is False
     article = components.meta.get_article(aid)
     assert article is not None
-    assert article.shelf_life_days is None  # sentinel decoded
+    assert article.shelf_life_days is None
 
 
 def test_set_interpretation_impl_invalid_shelf_life_raises_value_error(
     components: Components,
 ) -> None:
-    """Defense-in-depth: pydantic `Field(ge=-1)` rejects at the FastMCP
-    schema layer, AND the domain layer (`set_interpretation`) independently
-    rejects `< 0` after sentinel decoding. This test calls `_impl` directly
+    """Defense-in-depth: pydantic `Field(ge=0)` rejects negative values at
+    the FastMCP schema layer, AND the domain layer (`set_interpretation`)
+    independently rejects `< 0`. This test calls `_impl` directly
     (bypassing the schema layer) to pin the domain-side check — so a future
     boundary refactor that loosens the schema rule cannot silently smuggle
-    `-2` through to the store."""
+    a negative value through to the store."""
     aid = _aid_hex(1)
     _seed_pending(components, aid, "https://t/1")
     with pytest.raises(ValueError):
@@ -111,7 +111,7 @@ def test_set_interpretation_impl_missing_article_raises(components: Components) 
             _aid_hex(99),
             interpretation_summary="hi",
             quality="concrete",
-            shelf_life_days=-1,
+            shelf_life_days=None,
         )
 
 
@@ -124,7 +124,7 @@ def test_set_interpretation_impl_status_guard_raises(components: Components) -> 
             aid,
             interpretation_summary="hi",
             quality="concrete",
-            shelf_life_days=-1,
+            shelf_life_days=None,
         )
 
 
@@ -160,21 +160,47 @@ def test_list_pending_mode_pinned_per_pass(components: Components) -> None:
         list_pending_articles_impl(components, mode="recommendation", cursor=cursor)
 
 
-async def test_mcp_set_interpretation_schema_flat(components: Components) -> None:
-    """CON-001 / TASK-607: rendered MCP schema has no `anyOf` for any
-    `set_interpretation` parameter."""
+async def test_mcp_set_interpretation_shelf_life_schema_shape(
+    components: Components,
+) -> None:
+    """REQ-014 / CON-001: `shelf_life_days` is `int | None` with default
+    `None` (evergreen). The scalar `T | None` `anyOf` shape is the repo's
+    established idiom (CON-1401 in `fix-list-pending-exclude-ids-flat-schema-1.md`
+    — only `list[T] | None` was flagged as the Cowork-incompatible symptom).
+
+    Test invariants pinned here:
+
+    - `shelf_life_days` MUST render as `anyOf(integer with minimum=0, null)`
+      with `default: null` and exactly two variants (catches an accidental
+      widening like `int | str | None`).
+    - Every other parameter MUST be flat (no `anyOf`). The full property-key
+      set is asserted explicitly so adding a new parameter forces the test
+      author to classify it as null vs non-null — without this, a future
+      `T | None` slip would silently bypass the flatness check.
+    """
     mcp = build_mcp_server(components)
     tools = await mcp.list_tools()
     tool = next(t for t in tools if t.name == "set_interpretation")
     schema = tool.parameters
-    for name, prop in schema.get("properties", {}).items():
-        assert "anyOf" not in prop, (
-            f"set_interpretation parameter {name!r} renders as anyOf — "
-            "violates CON-001 (Cowork client strips anyOf unions)"
+    props = schema["properties"]
+    assert set(props.keys()) == {"id", "interpretation_summary", "quality", "shelf_life_days"}, (
+        "set_interpretation property set changed — classify the new parameter and update this test"
+    )
+    for name in ("id", "interpretation_summary", "quality"):
+        assert "anyOf" not in props[name], (
+            f"non-nullable param {name!r} unexpectedly renders as anyOf"
         )
-    shelf = schema["properties"]["shelf_life_days"]
-    assert shelf["type"] == "integer"
-    assert shelf.get("default") == -1
+    shelf = props["shelf_life_days"]
+    assert shelf.get("default") is None
+    variants = shelf.get("anyOf")
+    assert variants is not None, "shelf_life_days should render as anyOf(int, null)"
+    assert len(variants) == 2, (
+        f"shelf_life_days should have exactly 2 anyOf variants, got {variants}"
+    )
+    types = {variant.get("type") for variant in variants}
+    assert types == {"integer", "null"}
+    integer_variant = next(variant for variant in variants if variant.get("type") == "integer")
+    assert integer_variant.get("minimum") == 0
 
 
 async def test_mcp_list_pending_articles_mode_schema_flat(
@@ -206,7 +232,7 @@ def test_set_interpretation_impl_blank_summary_raises_value_error(
             aid,
             interpretation_summary="   ",
             quality="concrete",
-            shelf_life_days=-1,
+            shelf_life_days=None,
         )
 
 
@@ -223,7 +249,7 @@ def test_set_interpretation_impl_over_length_summary_raises_value_error(
             aid,
             interpretation_summary="x" * (INTERPRETATION_SUMMARY_MAX_LEN + 1),
             quality="concrete",
-            shelf_life_days=-1,
+            shelf_life_days=None,
         )
 
 
@@ -238,7 +264,7 @@ def test_set_interpretation_impl_invalid_quality_raises_value_error(
             aid,
             interpretation_summary="hi",
             quality="bogus",  # type: ignore[arg-type]
-            shelf_life_days=-1,
+            shelf_life_days=None,
         )
 
 
